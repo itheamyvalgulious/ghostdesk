@@ -1,4 +1,4 @@
-# `computer_auto` 完整实现计划
+# `ghostdesk` 完整实现计划
 
 > 目标：构建一套基于容器的纯后台图形界面 Computer Use 工具，面向 AI 代理提供**真实浏览器（结构化优先 + 图形兜底）**、**通用桌面 GUI（`swaymsg` → AT-SPI2 → OCR → 视觉兜底）**、**防风控与输入真实化改造**、**远程 OAuth 2.1 Streamable HTTP MCP 网关**，以及内置于同一控制面的**轻量浏览器桌面前端（Web Desktop Console）**。
 
@@ -6,7 +6,7 @@
 
 | 维度 | 最终决策 | 说明与跨平台边界 |
 |---|---|---|
-| **目标工作区** | `/dat/projects/computer_auto` | 与 `/home/ithea/projects/computer_auto` 解析至同一 inode，当前为空白绿地仓库 |
+| **目标工作区** | `/dat/projects/ghostdesk` | 与 `/home/ithea/projects/ghostdesk` 解析至同一 inode，当前为空白绿地仓库 |
 | **容器与编排体系** | 主力复用 `/dat/projects/gemini-task-local-agent` 的 **Rootless Podman + Quadlet**；镜像与编排同时兼容 **Docker / Windows WSL2** | OCI `Containerfile` 100% 通用；Host 控制面通过薄抽象同时支持 Linux Quadlet 与 Docker/Podman Compose（含 WSL2 GPU overlay） |
 | **默认 GPU 方案** | 默认 **Intel 核显 `/dev/dri/renderD128`**（Mesa 硬件渲染，零占 GTX 1650 4GB 显存） | 通过 `GPU_MODE` 配置项一键切换 `intel` / `nvidia`（`renderD129` + CDI）/ `wsl2`（`/dev/dxg` + Mesa D3D12）/ `cpu` |
 | **对外 AI 协议** | **远程 OAuth 2.1 + Streamable HTTP MCP**（对齐 [MCP.md](file:///dat/projects/gemini-task-local-agent/docs/MCP.md)） | 提供 `/.well-known/oauth-protected-resource`、`/.well-known/oauth-authorization-server`、`/oauth/authorize`（PKCE）、`/oauth/token`（`authorization_code` / `client_credentials` / `refresh_token`）、`/mcp`、`/healthz`，支持 Cloudflare Tunnel / Tailscale Funnel；同网关下托管鉴权后的浏览器桌面前端（`/ui`、`/ws/vnc`、`/ws/events`），并保留本地 Stdio MCP 适配器 |
@@ -59,7 +59,7 @@
 └───────────────────────────────────────┬────────────────────────────────────┘
                                         │ HTTPS (Cloudflare Tunnel / Funnel) 或 127.0.0.1
 ┌───────────────────────────────────────▼────────────────────────────────────┐
-│  Host Control Plane (`computer_auto.host`)                                 │
+│  Host Control Plane (`ghostdesk.host`)                                 │
 │  ├─ gateway.py：统一 FastAPI 服务（OAuth 2.1 + Streamable HTTP MCP + Web UI）│
 │  ├─ container.py：RuntimeDriver（PodmanQuadletDriver / DockerComposeDriver）│
 │  ├─ profiles.py：Profile 卷管理、快照回滚、Singleton 锁清理与代理绑定        │
@@ -67,7 +67,7 @@
 └───────────────────────────────────────┬────────────────────────────────────┘
                                         │ 127.0.0.1 Loopback API + Token / Unix Socket
 ┌───────────────────────────────────────▼────────────────────────────────────┐
-│  Container Sandbox (`computer-auto-sandbox`: Ubuntu 24.04 + 2GB /dev/shm)  │
+│  Container Sandbox (`ghostdesk-sandbox`: Ubuntu 24.04 + 2GB /dev/shm)  │
 │                                                                            │
 │  ┌──────────────────── Agent Runtime Daemon (Python) ────────────────────┐ │
 │  │ 1. Coordinator & ActionLock（AI/人类三态仲裁 + 串行执行锁 + Trace 录制）│ │
@@ -138,7 +138,7 @@
   3. `pipewire` + `wireplumber` + `pipewire-pulse`（加载 `module-null-sink` 虚拟音频设备，确保 WebAudio 与媒体测试不报无设备异常）
   4. `sway -c /run/xdg/sway.conf`（支持环境变量选择 GPU render node 与初始分辨率）
   5. `wlr-inputd`（常驻 C 虚拟键鼠守护进程，监听 `$XDG_RUNTIME_DIR/wlr-inputd.sock`）
-  6. `computer-auto-daemon`（容器内 Agent Runtime 守护进程，默认绑 `127.0.0.1:44780`）
+  6. `ghostdesk-daemon`（容器内 Agent Runtime 守护进程，默认绑 `127.0.0.1:44780`）
   7. `wayvnc`：**默认不启动**，仅当宿主机网关有活跃 `/ws/vnc` 客户端连接时按需拉起，断开超空闲阈值（默认 60s）后自动退出。
 - **真实系统环境补齐**：
   - 共享内存强制 `ShmSize=2g`（彻底消除 `--disable-dev-shm-usage`）。
@@ -153,8 +153,8 @@
 
 镜像（`image/Containerfile`）完全遵守标准 OCI 规范，与 `Dockerfile` **100% 通用**。决定能否兼容 Windows（WSL2）的关键不在于镜像本身，而在于两点：**宿主机进程拉起方式**（Linux `systemd` Quadlet vs Docker/Podman Compose）与 **GPU 透传机制**（Linux `/dev/dri` 与 NVIDIA CDI vs Windows WSL2 `/dev/dxg` + Mesa D3D12）。为此控制面设计如下兼容层：
 
-1. **`RuntimeDriver` 薄抽象（`src/computer_auto/host/container.py`）**：
-   - `PodmanQuadletDriver`（Linux 主力）：直接复用 `gemini-task-local-agent` 的 `agentdev` Rootless Podman + Quadlet 体系（生成 `~/.config/containers/systemd/computer-auto-<env>.container`，配合 `loginctl enable-linger` 开机自启与 `nvidia-cdi-podman-fix`）。
+1. **`RuntimeDriver` 薄抽象（`src/ghostdesk/host/container.py`）**：
+   - `PodmanQuadletDriver`（Linux 主力）：直接复用 `gemini-task-local-agent` 的 `agentdev` Rootless Podman + Quadlet 体系（生成 `~/.config/containers/systemd/ghostdesk-<env>.container`，配合 `loginctl enable-linger` 开机自启与 `nvidia-cdi-podman-fix`）。
    - `DockerComposeDriver` / `PodmanComposeDriver`（Windows WSL2 + Docker Desktop / 通用 Linux / macOS）：统一调用 `docker compose` / `podman compose`，通过 `deploy/compose.yaml` + GPU overlay 管理生命周期，不依赖 `systemd`。
 2. **`GPU_MODE` 跨平台配置矩阵**：
 
@@ -166,7 +166,7 @@
 | `cpu` | 无核显/无直通环境（兜底） | 无 GPU 设备 | `WLR_BACKENDS=headless`、`WLR_RENDERER=pixman`、`LIBGL_ALWAYS_SOFTWARE=1` | 仅作测试兜底（会暴露软件渲染，风控站点不建议） |
 
 3. **编排文件矩阵**：
-   - `deploy/computer-auto.container`：Linux Rootless Podman Quadlet 模板（参考 [agent-dev.container](file:///dat/projects/gemini-task-local-agent/deploy/agent-dev.container)，补齐 `ShmSize=2g` 与 `SeccompProfile=...`）。
+   - `deploy/ghostdesk.container`：Linux Rootless Podman Quadlet 模板（参考 [agent-dev.container](file:///dat/projects/gemini-task-local-agent/deploy/agent-dev.container)，补齐 `ShmSize=2g` 与 `SeccompProfile=...`）。
    - `deploy/compose.yaml`：跨平台基础 Compose（`shm_size: 2g`、`security_opt: ["seccomp:./chrome-seccomp.json", "no-new-privileges:true"]`、ports 严格绑定 `127.0.0.1`）。
    - `deploy/compose.wsl2.yaml`：Windows WSL2 叠加文件（`devices: ["/dev/dxg:/dev/dxg"]`、volumes `["/usr/lib/wsl/lib:/usr/lib/wsl/lib:ro"]`、WSL2 GPU 环境变量）。
    - `deploy/compose.intel.yaml` / `deploy/compose.nvidia.yaml`：Linux Docker 环境对应叠加文件。
@@ -251,7 +251,7 @@
 #### 5.1 轻量传输链路
 - **WebSocket VNC 转发（`/ws/vnc`）**：容器内 `wayvnc` 仅监听容器回环 `127.0.0.1:5900`；宿主机 FastAPI 控制面直接桥接浏览器 WebSocket 与 `wayvnc` TCP（**免除额外的 `websockify` 进程**）。无任何浏览器客户端连接时，控制面通知容器挂起/停止 `wayvnc`，彻底归零后台编码 CPU 占用。
 - **实时状态与调试信道（`/ws/events`）**：推送 AI/人类控制权状态、当前正在执行的动作、目标 `@eN` 框坐标、鼠标规划轨迹点、`needs_human` 提醒与最新 Trace 日志。
-- **纯静态前端（`src/computer_auto/host/static/`）**：基于 Ubuntu `novnc` 包提取的最小 `core/rfb.js` ES Module，在 `<canvas>` 上叠放一层透明 `<svg>` 调试叠加层。
+- **纯静态前端（`src/ghostdesk/host/static/`）**：基于 Ubuntu `novnc` 包提取的最小 `core/rfb.js` ES Module，在 `<canvas>` 上叠放一层透明 `<svg>` 调试叠加层。
 
 #### 5.2 三态控制权仲裁（`ActionLock`）
 
@@ -266,7 +266,7 @@
 2. **剪贴板双向同步**：顶栏一键读写容器剪贴板（直通容器内 `wl-copy` / `wl-paste`），避免 VNC CutText 编码乱码。
 3. **缩放自适应但锁定实际分辨率**：前端画布按浏览器窗口等比缩放（`scaleViewport = true`），绝不因拖动浏览器窗口而高频篡改容器真实分辨率（防止破坏 AI 坐标快照与风控指纹）；需要改变物理分辨率时由顶栏下拉选择预设（`1280x720` / `1440x900` / `1920x1080`）。
 4. **文件抽屉与快捷栏**：可折叠极简顶栏包含 `[接管/交还]`、`[感知框叠加开关]`、`[启停 Chrome]`、`[开终端]`、`[中文输入]`、`[剪贴板]`、`[分辨率]`、`[截图]`、`[文件抽屉]`（双向直通 `/workspace/uploads` 与 `/workspace/downloads`）、`[Trace 侧栏]`。
-5. **严格默认边界**：网关默认仅绑定 `127.0.0.1`，访问 `/ui` 与 `/ws/*` 强制鉴权（CLI `computer-auto ui` 输出带一次性入口令牌的本地 URL，兑换 `HttpOnly` Session Cookie 后使用），需要远程访问时与 MCP 共用显式配置的隧道或内网穿透。
+5. **严格默认边界**：网关默认仅绑定 `127.0.0.1`，访问 `/ui` 与 `/ws/*` 强制鉴权（CLI `ghostdesk ui` 输出带一次性入口令牌的本地 URL，兑换 `HttpOnly` Session Cookie 后使用），需要远程访问时与 MCP 共用显式配置的隧道或内网穿透。
 
 ---
 
@@ -279,7 +279,7 @@
 - `GET/POST /oauth/authorize`（供支持浏览器登录的远端 MCP 客户端完成 PKCE 授权确认）。
 - `POST /oauth/token`（支持 `client_credentials`、`authorization_code` + PKCE、以及 `refresh_token` 续期）。
 - **最小权限与零明文落盘**：CLI 预置签发 `client_id` / `client_secret`（关闭公开自注册），每个 `client_id` 硬绑定单一沙箱环境（不可跨环境越权）；数据库仅存盐值哈希；支持吊销命令立即失效全部衍生令牌。
-- 同时保留 `computer-auto mcp-stdio` 本地 Stdio 入口，方便宿主机本地 CLI/IDE 客户端零配置调试。
+- 同时保留 `ghostdesk mcp-stdio` 本地 Stdio 入口，方便宿主机本地 CLI/IDE 客户端零配置调试。
 
 #### 6.2 AI 工具清单（高语义、低 Token、自带验证）
 
@@ -327,12 +327,12 @@
 
 ---
 
-## 五、完整目录结构规划（`/dat/projects/computer_auto`）
+## 五、完整目录结构规划（`/dat/projects/ghostdesk`）
 
 ```text
-/dat/projects/computer_auto/
+/dat/projects/ghostdesk/
 ├── PLAN.md                                 # 本实现计划文档
-├── pyproject.toml                          # Python 包管理与 CLI 入口 (computer-auto)
+├── pyproject.toml                          # Python 包管理与 CLI 入口 (ghostdesk)
 ├── image/
 │   ├── Containerfile                       # OCI 标准镜像 (Ubuntu 24.04 + sway + Chrome Stable + AT-SPI2 + PipeWire + RapidOCR + wayvnc)
 │   ├── chrome-policy.json                  # /etc/opt/chrome/policies/managed/policy.json (WebRTC 防泄漏等)
@@ -340,7 +340,7 @@
 │   └── entrypoint.sh                       # desktop 用户会话守护启动：dbus -> at-spi -> pipewire -> sway -> wlr-inputd -> daemon
 ├── deploy/
 │   ├── chrome-seccomp.json                 # 最小化 Chrome 沙箱兼容 seccomp 策略（允许 renderer userns）
-│   ├── computer-auto.container             # Linux Rootless Podman Quadlet 模板（参考 agent-dev.container）
+│   ├── ghostdesk.container             # Linux Rootless Podman Quadlet 模板（参考 agent-dev.container）
 │   ├── compose.yaml                        # 通用 Docker / Podman Compose 编排（含 ShmSize=2g 与 seccomp）
 │   ├── compose.intel.yaml                  # Linux Intel 核显 /dev/dri/renderD128 overlay（默认）
 │   ├── compose.nvidia.yaml                 # Linux NVIDIA CDI + renderD129 overlay
@@ -352,7 +352,7 @@
 │       └── protocols/                      # 仓库自带协议 XML（因 Ubuntu 24.04 apt 无 wlr-protocols）
 │           ├── wlr-virtual-pointer-unstable-v1.xml
 │           └── virtual-keyboard-unstable-v1.xml
-├── src/computer_auto/
+├── src/ghostdesk/
 │   ├── host/                               # 宿主机控制面 & 统一远程网关
 │   │   ├── cli.py                          # up / down / ui / mcp-client / profile / snapshot / doctor
 │   │   ├── config.py                       # 环境配置、GPU_MODE、OAuth/端口/隧道参数
@@ -395,7 +395,7 @@
 
 | 阶段 | 核心交付 | 可量化验收标准（Definition of Done） |
 |---|---|---|
-| **M0：容器 GPU 桌面基座 + 跨平台编排 + 基础浏览器桌面前端** | `image/Containerfile`、`deploy/chrome-seccomp.json`、`deploy/computer-auto.container`、`deploy/compose*.yaml`、`image/entrypoint.sh`、`desktop` UID 1000、`2GB /dev/shm`、Chrome Managed Policy；Host 网关 `/ui` + `/ws/vnc`（`wayvnc` 按需拉起/空闲退出）与静态前端（画面、键鼠、中文输入条、剪贴板同步、预设分辨率、文件抽屉基础） | 1. 宿主机浏览器打开 `http://127.0.0.1:<port>/ui` 可流畅操作后台桌面与有头 Chrome，关闭页面 60s 后容器内 `wayvnc` 进程自动退出；<br>2. 容器内 `df -h /dev/shm` 显示 2.0G，Chrome 命令行零 `--no-sandbox`、`--test-type`、`--disable-dev-shm-usage`、`--disable-gpu`；<br>3. 访问 `chrome://sandbox` 沙箱状态正常；WebGL `UNMASKED_RENDERER_WEBGL` 显示硬件 GPU（默认 Intel UHD 630，非 `SwiftShader`），`outerHeight > innerHeight`；<br>4. 重启容器后持久化 Profile 登录态完整保留；`docker compose -f deploy/compose.yaml -f deploy/compose.wsl2.yaml config` 校验无误 |
+| **M0：容器 GPU 桌面基座 + 跨平台编排 + 基础浏览器桌面前端** | `image/Containerfile`、`deploy/chrome-seccomp.json`、`deploy/ghostdesk.container`、`deploy/compose*.yaml`、`image/entrypoint.sh`、`desktop` UID 1000、`2GB /dev/shm`、Chrome Managed Policy；Host 网关 `/ui` + `/ws/vnc`（`wayvnc` 按需拉起/空闲退出）与静态前端（画面、键鼠、中文输入条、剪贴板同步、预设分辨率、文件抽屉基础） | 1. 宿主机浏览器打开 `http://127.0.0.1:<port>/ui` 可流畅操作后台桌面与有头 Chrome，关闭页面 60s 后容器内 `wayvnc` 进程自动退出；<br>2. 容器内 `df -h /dev/shm` 显示 2.0G，Chrome 命令行零 `--no-sandbox`、`--test-type`、`--disable-dev-shm-usage`、`--disable-gpu`；<br>3. 访问 `chrome://sandbox` 沙箱状态正常；WebGL `UNMASKED_RENDERER_WEBGL` 显示硬件 GPU（默认 Intel UHD 630，非 `SwiftShader`），`outerHeight > innerHeight`；<br>4. 重启容器后持久化 Profile 登录态完整保留；`docker compose -f deploy/compose.yaml -f deploy/compose.wsl2.yaml config` 校验无误 |
 | **M1：C 原生拟人化输入引擎 `wlr-inputd`** | `native/wlr-inputd/main.c`（`zwlr_virtual_pointer_v1` + `zwp_virtual_keyboard_v1`）、`input_client.py`（Fitts 律 + Bézier/WindMouse + Minimum-Jerk + 粉红噪声 + 60% 截断高斯落点 + 过冲回拉 + 惯性滚轮 + ex-Gaussian 击键 + 中文/剪贴板三段式策略） | 1. 在前端桌面肉眼可见连续平滑指针移动；测试页采样 `pointermove` 呈连续 60–125 Hz 曲线、零瞬移、`event.isTrusted === true`；<br>2. 随机 50 次点击同一按钮落点呈分散分布而非固定中心点；<br>3. ASCII 打字、组合键（`Ctrl+A/C/V`）、中文短语、长段落文本（原剪贴板自动恢复）、鼠标拖拽、惯性滚轮全部实测通过 |
 | **M2：真实浏览器驱动（Stealth Pipe CDP + Zero-CDP）** | `browser/launcher.py`、`browser/cdp.py`（零 `Runtime.enable` Pipe CDP）、`browser/adapter.py`、`coords.py`（四套坐标系与顶栏/DPR/iframe 校准） | 1. `ss -tlnp` 验证容器内无任何调试端口监听，协议抓包日志验证未发送 `Runtime.enable` / `Debugger.enable`；<br>2. 打通 Shadow DOM、跨域 iframe 与多 Tab 切换及下载监控；<br>3. `@eN` 结构化元素转合成器点击在 1920×1080 实测平均误差 $\le 1\text{ px}$；<br>4. 切换 `mode="zero_cdp"` 可在无调试标志下继续通过 AT-SPI2 + 拟人输入完成基础操作 |
 | **M3：桌面 GUI 三级链路 + 前端调试叠加层** | `desktop/sway.py`、`desktop/atspi.py`（1.5s 超时隔离 + Wayland 偏移修正 + XWayland 规则）、`desktop/ocr.py`（RapidOCR mobile + ROI + pHash）、`vision/som.py`；前端 SVG `@eN` 感知叠加层上线 | 1. 三类靶标全通：GTK/Chrome 原生文件框走 AT-SPI2 成功选择文件上传；无无障碍树的 Canvas/SDL 示例走 RapidOCR 点击成功；纯图标按钮走 SoM + `crop_zoom` 点击成功；<br>2. 构造一个模拟 D-Bus 假死的恶意窗口，AT-SPI2 在 1.5s 内超时熔断不影响主链路；<br>3. 前端开启叠加层可实时显示 `@eN` 框及 `cdp_ax`/`atspi`/`ocr`/`vision` 来源标记 |
