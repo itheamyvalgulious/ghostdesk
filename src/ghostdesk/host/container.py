@@ -267,6 +267,9 @@ class PodmanQuadletDriver(RuntimeDriver):
             "GHOSTDESK_VNC_HOST": "0.0.0.0",
             "GHOSTDESK_VNC_PORT": "5900",
             "GHOSTDESK_DAEMON_TOKEN": env.daemon_token,
+            # Optional wf-recorder 60s failure-replay ring buffer (PLAN 6.3); costs ~0.5 CPU core
+            # while idle on headless sway, so it follows the host env and can be disabled.
+            "GHOSTDESK_RING_RECORDER": os.environ.get("GHOSTDESK_RING_RECORDER", "1"),
             **gpu_env,
         }
         if meta.get("proxy"):
