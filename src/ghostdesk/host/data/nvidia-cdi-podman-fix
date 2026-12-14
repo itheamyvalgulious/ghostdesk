@@ -1,0 +1,35 @@
+#!/bin/sh
+# 把 nvidia-ctk 1.20 生成的 CDI 0.7.0 规范降级到 podman 4.9 能解析的 0.5.0。
+# 由 gemini-task-agent setup 安装；只在该机上 podman < 5 时需要。
+set -eu
+for f in /etc/cdi/nvidia.yaml /var/run/cdi/nvidia.yaml; do
+  [ -f "$f" ] || continue
+  tmp=$(mktemp)
+  python3 - "$f" >"$tmp" <<'PY'
+import re
+import sys
+
+out, skip = [], False
+for ln in open(sys.argv[1]).read().splitlines():
+    if re.match(r'^\s+additionalGids:\s*$', ln):
+        skip = True
+        continue
+    if skip:
+        if re.match(r'^\s+-\s+\d+\s*$', ln):
+            continue
+        skip = False
+    if ln.startswith('cdiVersion:'):
+        out.append('cdiVersion: 0.5.0')
+        continue
+    if re.match(r'^\s+gid:\s*\d+\s*$', ln):
+        continue
+    out.append(ln)
+print('\n'.join(out))
+PY
+  if cmp -s "$f" "$tmp"; then
+    rm -f "$tmp"
+  else
+    cat "$tmp" >"$f"
+    rm -f "$tmp"
+  fi
+done

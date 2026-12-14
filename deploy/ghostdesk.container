@@ -1,0 +1,73 @@
+# ~/.config/containers/systemd/ghostdesk.container
+#
+# Linux Rootless Podman Quadlet unit for GhostDesk sandbox container.
+# Modeled on gemini-task-local-agent's agent-dev.container, hardened for
+# non-root Chrome Stable (User Namespace + Seccomp-BPF sandbox enabled,
+# zero --no-sandbox / --test-type / --disable-dev-shm-usage).
+#
+# Install as dedicated unprivileged user (e.g. `agentdev` or current user, NOT root):
+#   install -d -m 755 ~/.config/containers/systemd ~/.config/ghostdesk
+#   install -m 644 deploy/chrome-seccomp.json ~/.config/ghostdesk/chrome-seccomp.json
+#   install -m 644 deploy/ghostdesk.container ~/.config/containers/systemd/ghostdesk.container
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now ghostdesk
+#
+# Auto-start on boot without active login session:
+#   loginctl enable-linger $(id -un)
+#
+# If switching to NVIDIA CDI on Podman < 5.0, run once as root after nvidia-ctk:
+#   sudo ./deploy/nvidia-cdi-podman-fix
+
+[Unit]
+Description=GhostDesk headless-GPU real desktop & browser sandbox
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+Image=localhost/ghostdesk:latest
+ContainerName=ghostdesk
+
+# Strictly loopback-only daemon port for Host Control Plane; never exposed externally
+PublishPort=127.0.0.1:44780:44780
+
+# 2 GiB /dev/shm eliminates Chrome tab OOMs and removes any need for --disable-dev-shm-usage
+ShmSize=2g
+
+# Custom OCI seccomp profile enabling non-root Chrome renderer User Namespace sandbox
+# under NoNewPrivileges=true while blocking kernel/module/kexec/bpf/ptrace abuse
+SeccompProfile=%h/.config/ghostdesk/chrome-seccomp.json
+NoNewPrivileges=true
+PidsLimit=4096
+
+# Keep supplementary video/render groups in rootless userns and cap CPU/RAM for 19 GiB host
+PodmanArgs=--cpus=4 --memory=6g --group-add=keep-groups
+
+# Isolated volumes ONLY: never mount host $HOME, /dat, docker.sock, ssh-agent, or /dev/uinput
+Volume=ghostdesk-workspace:/workspace
+Volume=ghostdesk-profile-default:/profiles/default
+
+# Default GPU_MODE=intel: passthrough Intel UHD 630 render node (zero GTX 1650 VRAM footprint)
+# For NVIDIA mode instead, comment renderD128 and uncomment:
+#   AddDevice=nvidia.com/gpu=all
+#   AddDevice=/dev/dri/renderD129
+AddDevice=/dev/dri/renderD128
+
+Environment=GPU_MODE=intel
+Environment=WLR_BACKENDS=headless
+Environment=WLR_RENDERER=gles2
+Environment=WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
+Environment=WLR_LIBINPUT_NO_DEVICES=1
+Environment=XDG_RUNTIME_DIR=/run/xdg
+Environment=LANG=zh_CN.UTF-8
+Environment=TZ=Asia/Shanghai
+Environment=GHOSTDESK_RESOLUTION=1920x1080
+Environment=GHOSTDESK_DAEMON_HOST=0.0.0.0
+Environment=GHOSTDESK_DAEMON_PORT=44780
+Environment=GHOSTDESK_DAEMON_TOKEN=REPLACE_ME
+
+[Service]
+Restart=on-failure
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
