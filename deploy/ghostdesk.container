@@ -40,7 +40,9 @@ NoNewPrivileges=true
 PidsLimit=4096
 
 # Keep supplementary video/render groups in rootless userns and cap CPU/RAM for 19 GiB host
-PodmanArgs=--cpus=4 --memory=6g --group-add=keep-groups
+# `--userns=keep-id` is required: default rootless mapping turns host UID 1000 into container
+# root, leaving the in-container `desktop` (UID 1000) unable to write mounted volumes.
+PodmanArgs=--cpus=4 --memory=6g --userns=keep-id --group-add=keep-groups
 
 # Isolated volumes ONLY: never mount host $HOME, /dat, docker.sock, ssh-agent, or /dev/uinput
 Volume=ghostdesk-workspace:/workspace

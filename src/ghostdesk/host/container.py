@@ -277,7 +277,10 @@ class PodmanQuadletDriver(RuntimeDriver):
 
         lines.extend(
             [
-                "PodmanArgs=--cpus=4 --memory=6g",
+                # Rootless Podman maps host UID 1000 to container root by default, so the
+                # in-container `desktop` user (UID 1000) cannot write the host-mounted
+                # /workspace and /profiles volumes. keep-id preserves 1:1 UID mapping.
+                "PodmanArgs=--cpus=4 --memory=6g --userns=keep-id",
                 "",
                 "[Install]",
                 "WantedBy=default.target",
