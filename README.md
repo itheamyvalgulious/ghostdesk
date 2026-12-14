@@ -11,7 +11,7 @@
 - **结构化优先 + 视觉兜底统一 `@eN` 闭环**：统一遵循 `Perceive → Ground (@eN) → Act → Verify`，签发 1k–3k token 紧凑 `@e1..@eN` 快照：
   - **Browser L0 / L0z**：`--remote-debugging-pipe` 原生客户端（零 TCP 9222 端口监听、永不发送 `Runtime.enable` / `Debugger.enable`），支持 Shadow DOM、多 Tab、iframe 与下载魔数嗅探，或切换 `zero_cdp` 零调试标志模式。
   - **Desktop L1 → L4**：`swaymsg` 窗口树 → 1.5s 独立子进程熔断隔离 AT-SPI2（含 Wayland 相对坐标修正）→ pHash 缓存 RapidOCR（PP-OCRv4 mobile）→ Set-of-Mark 叠加、`crop_zoom` 局部高分放大与 `batch_actions` 低延迟宏动作序列。
-- **OAuth 2.1 Streamable HTTP MCP & Web Desktop Console**：同一 FastAPI 网关托管 OAuth 2.1（PKCE `authorization_code`、`client_credentials`、`refresh_token`、环境硬绑定）、`POST /mcp`（Streamable HTTP）与 `/ui`（零构建 noVNC ES Module、AI/人类三态控制权仲裁、`needs_human` 高亮接管、SVG `@eN` 实时感知叠加层、中文直输条、双向文件抽屉、步级 Trace 与 `wf-recorder` 60s 环形 MP4 回放），同时支持 `ghostdesk mcp-stdio` 与内置 OpenAI 兼容多模态代理执行器 `ghostdesk agent-run`。
+- **OAuth 2.1 Streamable HTTP MCP & Web Desktop Console**：同一 FastAPI 网关托管 OAuth 2.1（PKCE `authorization_code`、`client_credentials`、`refresh_token`、环境硬绑定）、`POST /mcp`（Streamable HTTP）与 `/ui`（零构建 noVNC ES Module、AI/人类三态控制权仲裁、`needs_human` 高亮接管、SVG `@eN` 实时感知叠加层、中文直输条、双向文件抽屉、步级 Trace 与 `wf-recorder` 60s 环形 MP4 回放），同时支持 `ghostdesk mcp-stdio` 与内置 OpenAI 兼容多模态代理执行器 `ghostdesk agent-run`。MCP 内置环境管理：`env_list` 列出容器、端口与在线状态，`env_create` 新建独立环境（自动分配端口、独立 Profile/workspace，可选立即启动），`env_select` 换发目标环境的短期 Bearer token 实现无状态切换。
 - **安全隔离与持久化 Profile**：fail-closed `SafetyReviewer` 高危动作拦截、不可信屏幕文本边界隔离、宿主机 RFC1918/链路本地网段出网屏蔽，以及 Profile 原子快照、克隆与一键回滚。
 
 ## 快速开始

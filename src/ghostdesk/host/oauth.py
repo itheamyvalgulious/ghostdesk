@@ -222,6 +222,39 @@ def issue_token(cfg: GhostDeskConfig, client: dict[str, Any], ttl: int = TOKEN_T
     return token, ttl
 
 
+def issue_env_token(
+    cfg: GhostDeskConfig, client_id: str, env_name: str, ttl: int = TOKEN_TTL
+) -> tuple[str, int] | None:
+    """Issue an access token for `client_id` scoped to another environment (`env_select`).
+
+    The token row carries the target env; `verify_token` resolves env from the token row, so no
+    client-side rebinding is needed. Returns None when the client is unknown/disabled.
+    """
+    client = get_client(cfg, client_id)
+    if client is None:
+        return None
+    return issue_token(cfg, {"client_id": client["client_id"], "env": env_name}, ttl=ttl)
+
+
+def ensure_local_client(cfg: GhostDeskConfig, client_id: str = "local-stdio", env_name: str = "default") -> dict[str, Any]:
+    """Ensure a no-secret client row exists for local Stdio MCP `env_select` token issuance."""
+    conn = _db(cfg)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute(
+            "INSERT OR IGNORE INTO mcp_clients VALUES (?,?,?,?,?,1,?)",
+            (client_id, "", "", env_name, "local stdio", time.time()),
+        )
+        conn.commit()
+        row = conn.execute(
+            "SELECT client_id, env, label, enabled, created FROM mcp_clients WHERE client_id=?",
+            (client_id,),
+        ).fetchone()
+        return dict(row) if row else {"client_id": client_id, "env": env_name}
+    finally:
+        conn.close()
+
+
 def verify_token(cfg: GhostDeskConfig, token: str) -> dict[str, Any] | None:
     """Verify Bearer access token; returns `{client_id, env, expires_at}` or `None`."""
     if not token:

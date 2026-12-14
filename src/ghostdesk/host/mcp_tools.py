@@ -13,9 +13,9 @@ import httpx
 
 from ..models import UIElement, VerifyResult, sniff_file_mime as _sniff_file_mime
 from .config import GhostDeskConfig, SandboxEnvConfig
+from . import oauth as _oauth
 from .profiles import ProfileManager
 from .reviewer import SafetyReviewer
-
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAX_OBSERVE_CHARS = 8800  # ~2.2k tokens hard budget for compact @eN table
 MAX_STAGE_BYTES = 32 * 1024 * 1024
@@ -393,6 +393,37 @@ TOOLS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "env_list",
+        "description": "List sandbox environments (containers), their ports/GPU/profile, daemon reachability, and which MCP clients are bound. Never returns secrets.",
+        "inputSchema": _schema({}),
+    },
+    {
+        "name": "env_create",
+        "description": "Create a new isolated sandbox environment (separate container, Chrome profile, workspace, auto-assigned daemon/VNC ports) and optionally start it now.",
+        "inputSchema": _schema(
+            {
+                "name": {"type": "string", "description": "Environment name: 1-32 chars of [a-z0-9][a-z0-9_-]*."},
+                "profile": {"type": "string", "description": "Browser profile name (defaults to environment name)."},
+                "gpu_mode": {"type": "string", "enum": ["intel", "nvidia", "wsl2", "cpu"]},
+                "resolution": {"type": "string", "description": "Screen resolution such as 1920x1080."},
+                "start": {"type": "boolean", "description": "Start the sandbox container immediately (default: true)."},
+            },
+            ["name"],
+        ),
+    },
+    {
+        "name": "env_select",
+        "description": "Switch the active environment by issuing a new short-lived Bearer token scoped to it; call /mcp again with that token. Optionally starts the target environment if it is down.",
+        "inputSchema": _schema(
+            {
+                "env": {"type": "string", "description": "Target environment name (from env_list)."},
+                "ttl": {"type": "integer", "description": "Token lifetime in seconds (default 3600)."},
+                "start_if_down": {"type": "boolean", "description": "Start the environment when its daemon is unreachable (default: false)."},
+            },
+            ["env"],
+        ),
+    },
+    {
         "name": "profile_list",
         "description": "List persistent browser/desktop profiles, fingerprint metadata, lock status, and snapshot counts.",
         "inputSchema": _schema({}),
@@ -656,12 +687,148 @@ async def dispatch_mcp_tool(
     arguments: dict[str, Any] | None = None,
     reviewer: SafetyReviewer | None = None,
     daemon_client: httpx.AsyncClient | None = None,
+    client_id: str | None = None,
 ) -> dict[str, Any]:
     """Validate via `SafetyReviewer` and dispatch an MCP tool call for bound environment `env_name`."""
     args = dict(arguments or {})
     env = cfg.get_env(env_name)
     if env is None or not env.enabled:
         return _text_block({"error": f"Environment {env_name!r} is unavailable or disabled"}, is_error=True)
+
+    # --- Environment management tools (host-level, work across environments) ---
+    if tool_name == "env_list":
+        from .container import resolve_driver  # local import to avoid import cycle
+        from .container import _probe_daemon_health  # noqa: PLC0415
+
+        envs_out: list[dict[str, Any]] = []
+        clients = _oauth.list_clients(cfg)
+        for name, item in sorted(cfg.envs.items()):
+            health = _probe_daemon_health(item, timeout=1.0)
+            envs_out.append(
+                {
+                    "name": name,
+                    "profile": item.profile,
+                    "enabled": item.enabled,
+                    "gpu_mode": item.gpu_mode,
+                    "resolution": item.resolution,
+                    "daemon_endpoint": f"{item.daemon_host}:{item.daemon_port}",
+                    "vnc_port": item.vnc_port,
+                    "daemon_online": health is not None,
+                    "chrome_running": bool(health.get("chrome_running")) if health else None,
+                    "control_mode": health.get("control_mode") if health else None,
+                    "clients_bound": sum(1 for c in clients if c["env"] == name),
+                    "is_current": name == env_name,
+                }
+            )
+        return _text_block(
+            {
+                "environments": envs_out,
+                "count": len(envs_out),
+                "current_env": env_name,
+                "runtime_driver": resolve_driver(cfg).driver_name,
+            }
+        )
+
+    if tool_name == "env_create":
+        from .container import resolve_driver  # local import to avoid import cycle
+
+        name = str(args.get("name") or "").strip().lower()
+        if not name:
+            return _text_block({"error": "name is required"}, is_error=True)
+        try:
+            target, created = cfg.create_env(
+                name,
+                profile=(str(args.get("profile")).strip() or None) if args.get("profile") else None,
+                gpu_mode=(str(args.get("gpu_mode")).strip() or None) if args.get("gpu_mode") else None,
+                resolution=(str(args.get("resolution")).strip() or None) if args.get("resolution") else None,
+            )
+        except Exception as exc:
+            return _text_block({"error": str(exc)}, is_error=True)
+
+        start = bool(args.get("start", True))
+        result: dict[str, Any] = {
+            "ok": True,
+            "created": created,
+            "env": target.name,
+            "profile": target.profile,
+            "gpu_mode": target.gpu_mode,
+            "resolution": target.resolution,
+            "daemon_endpoint": f"{target.daemon_host}:{target.daemon_port}",
+            "vnc_port": target.vnc_port,
+            "workspace": str(target.workspace_dir),
+        }
+        if start:
+            driver = resolve_driver(cfg)
+            up_res = await asyncio.to_thread(driver.up, target.name)
+            result["started"] = bool(up_res.get("ok"))
+            result["start_result"] = {
+                "ok": up_res.get("ok"),
+                "service": up_res.get("service"),
+                "error": up_res.get("error", ""),
+                "daemon_health": up_res.get("daemon_health"),
+            }
+            if not result["started"]:
+                result["hint"] = (
+                    f"Environment config persisted; retry with env_select(start_if_down=true) "
+                    f"or inspect driver logs for env {target.name!r}."
+                )
+        result["next_step"] = (
+            f"Call env_select with env={target.name!r} to get a token scoped to it."
+        )
+        return _text_block(result, is_error=start and not result.get("started", True))
+
+    if tool_name == "env_select":
+        from .container import _probe_daemon_health, resolve_driver  # noqa: PLC0415
+
+        target_name = str(args.get("env") or "").strip().lower()
+        if not target_name:
+            return _text_block({"error": "env is required"}, is_error=True)
+        target = cfg.get_env(target_name)
+        if target is None or not target.enabled:
+            return _text_block(
+                {
+                    "error": f"Unknown or disabled environment {target_name!r}",
+                    "hint": "Use env_list to see available environments or env_create to add one.",
+                },
+                is_error=True,
+            )
+
+        health = _probe_daemon_health(target, timeout=1.5)
+        started_now = False
+        if health is None and bool(args.get("start_if_down", False)):
+            up_res = await asyncio.to_thread(resolve_driver(cfg).up, target_name)
+            started_now = bool(up_res.get("ok"))
+            health = _probe_daemon_health(target, timeout=2.5)
+        if health is None:
+            return _text_block(
+                {
+                    "error": f"Environment {target_name!r} daemon unreachable at {target.daemon_host}:{target.daemon_port}",
+                    "hint": "Retry with start_if_down=true or start it on the host via `ghostdesk up --env`.",
+                },
+                is_error=True,
+            )
+
+        cid = client_id or "local-stdio"
+        if client_id is None:
+            _oauth.ensure_local_client(cfg, client_id=cid, env_name=env_name)
+        ttl = int(args.get("ttl") or _oauth.TOKEN_TTL)
+        ttl = max(60, min(ttl, 86400))
+        issued = _oauth.issue_env_token(cfg, cid, target_name, ttl=ttl)
+        if issued is None:
+            return _text_block({"error": f"MCP client {cid!r} is unknown or disabled"}, is_error=True)
+        token, expires_in = issued
+        return _text_block(
+            {
+                "ok": True,
+                "env": target_name,
+                "previous_env": env_name,
+                "started_now": started_now,
+                "access_token": token,
+                "token_type": "Bearer",
+                "expires_in": expires_in,
+                "usage": "Send subsequent /mcp requests with this Bearer token to operate on the selected environment.",
+            }
+        )
 
     active_reviewer = reviewer or SafetyReviewer(cfg)
     decision = await active_reviewer.review(tool_name, args)
@@ -1003,6 +1170,7 @@ async def handle_jsonrpc_message(
     msg: dict[str, Any],
     reviewer: SafetyReviewer,
     daemon_client: httpx.AsyncClient | None = None,
+    client_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Process a single MCP JSON-RPC 2.0 request dict; returns `None` for notifications."""
     method = str(msg.get("method") or "")
@@ -1042,6 +1210,7 @@ async def handle_jsonrpc_message(
                 arguments=t_args,
                 reviewer=reviewer,
                 daemon_client=daemon_client,
+                client_id=client_id,
             )
         except Exception as exc:
             result = _text_block({"error": str(exc)[:1000]}, is_error=True)

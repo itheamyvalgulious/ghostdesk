@@ -412,7 +412,9 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             responses: list[dict[str, Any]] = []
             for item in msg:
                 if isinstance(item, dict):
-                    r = await handle_jsonrpc_message(c, env_name, item, reviewer)
+                    r = await handle_jsonrpc_message(
+                        c, env_name, item, reviewer, client_id=str(tok_info["client_id"])
+                    )
                     if r is not None:
                         responses.append(r)
             if not responses:
@@ -429,7 +431,9 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
         if method.startswith("notifications/") or (msg.get("id") is None and method):
             return Response(status_code=202)
 
-        resp_obj = await handle_jsonrpc_message(c, env_name, msg, reviewer)
+        resp_obj = await handle_jsonrpc_message(
+            c, env_name, msg, reviewer, client_id=str(tok_info["client_id"])
+        )
         if resp_obj is None:
             return Response(status_code=202)
         return JSONResponse(resp_obj)
