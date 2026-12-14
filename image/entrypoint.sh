@@ -191,7 +191,18 @@ EOF
 fi
 
 rm -f "${XDG_RUNTIME_DIR}"/wayland-* "${XDG_RUNTIME_DIR}"/sway-ipc.*.sock 2>/dev/null || true
-sway -c "${SWAY_CONF}" &
+
+# sway 通过扫描 /proc/modules 判断专有 NVIDIA 驱动并直接退出。容器与宿主共享内核，
+# 只要宿主加载了 nvidia 模块就会误判，即使实际渲染设备是 Intel (i915) / Mesa。
+# 非 nvidia 模式下显式传入官方逃生参数 --unsupported-gpu，保留误判告警但不阻断启动。
+SWAY_EXTRA_ARGS=()
+if [ "${GPU_MODE}" != "nvidia" ] && grep -qE '^nvidia ' /proc/modules 2>/dev/null; then
+  echo "[ghostdesk-entrypoint] host proprietary nvidia module detected but GPU_MODE=${GPU_MODE};" \
+    "passing --unsupported-gpu to sway (rendering on ${WLR_RENDER_DRM_DEVICE:-pixman})" >&2
+  SWAY_EXTRA_ARGS+=("--unsupported-gpu")
+fi
+
+sway -c "${SWAY_CONF}" "${SWAY_EXTRA_ARGS[@]}" &
 SWAY_PID="$!"
 CHILD_PIDS+=("${SWAY_PID}")
 
