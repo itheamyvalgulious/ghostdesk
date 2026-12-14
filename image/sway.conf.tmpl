@@ -1,0 +1,39 @@
+# GhostDesk Headless Sway Configuration Template
+# Rendered at container startup into ${XDG_RUNTIME_DIR}/sway.conf
+
+set $mod Mod4
+
+font pango:Noto Sans CJK SC, DejaVu Sans 10
+
+# Enable XWayland for Qt / legacy Electron / X11 / Wine compatibility
+xwayland enable
+
+# Critical for humanized pointer movement: moving the cursor across windows
+# must NEVER steal focus unless explicitly clicked or focused via swaymsg.
+focus_follows_mouse no
+mouse_warping none
+
+# Keep real window frame metrics (outerHeight > innerHeight) without clutter
+default_border normal 2
+default_floating_border normal 2
+hide_edge_borders none
+titlebar_padding 4 2
+
+# Ensure native GTK / Portal file-chooser & modal dialogs always float over browser windows
+for_window [window_role="pop-up"] floating enable
+for_window [window_role="bubble"] floating enable
+for_window [window_role="dialog"] floating enable
+for_window [window_type="dialog"] floating enable
+for_window [title="^(Open File|Open Files|Save File|Save As|Choose File|All Files|打开文件|保存文件|选择文件)"] floating enable
+
+# Clean solid dark desktop background (no swaybar clutter)
+output * bg #1e1e2e solid_color
+output HEADLESS-1 resolution ${GHOSTDESK_RESOLUTION} position 0,0 scale 1
+
+# Minimal Super-only administrative shortcuts (never collide with app/browser Ctrl/Alt keys)
+bindsym $mod+Return exec foot
+bindsym $mod+Shift+q kill
+bindsym $mod+f fullscreen toggle
+bindsym $mod+Shift+space floating toggle
+
+floating_modifier $mod normal

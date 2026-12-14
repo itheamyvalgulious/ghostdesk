@@ -1,0 +1,12 @@
+{
+  "WebRtcIPHandlingPolicy": "disable_non_proxied_udp",
+  "BrowserSignin": 0,
+  "SyncDisabled": true,
+  "DefaultBrowserSettingEnabled": false,
+  "MetricsReportingEnabled": false,
+  "PromotionalTabsEnabled": false,
+  "BackgroundModeEnabled": false,
+  "TranslateEnabled": false,
+  "PasswordManagerEnabled": false,
+  "PrivacySandboxPromptEnabled": false
+}

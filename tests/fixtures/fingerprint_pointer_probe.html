@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>GhostDesk Fingerprint &amp; Kinematics Probe</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: "Noto Sans CJK SC", "Liberation Sans", sans-serif;
+      background: #111827;
+      color: #f3f4f6;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    .card {
+      background: #1f2937;
+      border: 1px solid #374151;
+      border-radius: 8px;
+      padding: 14px;
+    }
+    #hit-target {
+      width: 200px;
+      height: 80px;
+      background: #2563eb;
+      color: #ffffff;
+      border: none;
+      border-radius: 8px;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .drag-zone {
+      display: flex;
+      gap: 24px;
+      margin-top: 12px;
+      align-items: center;
+    }
+    #drag-src, #drag-dst {
+      width: 110px;
+      height: 54px;
+      display: grid;
+      place-items: center;
+      border-radius: 6px;
+      user-select: none;
+    }
+    #drag-src { background: #059669; cursor: grab; }
+    #drag-dst { background: #374151; border: 2px dashed #9ca3af; }
+    #scroll-box {
+      height: 110px;
+      overflow-y: scroll;
+      background: #111827;
+      padding: 8px;
+      border: 1px solid #4b5563;
+    }
+    .spacer { height: 1200px; }
+    input, textarea {
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 6px;
+      padding: 8px;
+      border-radius: 6px;
+      border: 1px solid #4b5563;
+      background: #0f172a;
+      color: #f8fafc;
+    }
+    iframe {
+      width: 100%;
+      height: 100px;
+      border: 1px solid #4b5563;
+      border-radius: 6px;
+      background: #0f172a;
+    }
+  </style>
+</head>
+<body>
+  <h1 id="page-title">GhostDesk M0-M2 Probe</h1>
+  <div class="grid">
+    <div class="card">
+      <h3>1. Environment &amp; Fingerprint</h3>
+      <pre id="fp-json">collecting...</pre>
+      <a id="download-btn" href="data:text/plain;charset=utf-8,GhostDesk%20Download%20OK" download="probe_artifact.txt"
+         style="display:inline-block;padding:8px 14px;background:#7c3aed;color:#fff;border-radius:6px;text-decoration:none;">
+        下载测试文件
+      </a>
+      <div style="margin-top:10px;">
+        <label for="file-upload">原生文件上传: </label>
+        <input type="file" id="file-upload" aria-label="原生文件上传" />
+        <div id="uploaded-name">no-file</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>2. Pointer Kinematics &amp; Click Dispersion</h3>
+      <button id="hit-target" type="button">点击采样靶标 (Hit Target)</button>
+      <div id="click-stats" style="margin-top:8px;font-family:monospace;">clicks=0 trusted=true</div>
+      <div class="drag-zone">
+        <div id="drag-src" role="button" aria-label="拖拽源">拖拽源</div>
+        <div id="drag-dst" role="region" aria-label="拖拽终点">拖拽终点</div>
+      </div>
+      <div id="drag-status" style="margin-top:6px;font-family:monospace;">drag=idle</div>
+    </div>
+
+    <div class="card">
+      <h3>3. Keyboard &amp; 3-Tier Text Input</h3>
+      <input id="ascii-input" type="text" aria-label="短文本输入框" placeholder="Short ASCII / Unicode..." />
+      <textarea id="long-input" rows="3" aria-label="长段落输入框" placeholder="Long paragraph paste test..."></textarea>
+      <div id="input-stats" style="margin-top:6px;font-family:monospace;">keydowns=0</div>
+    </div>
+
+    <div class="card">
+      <h3>4. Shadow DOM, Iframe &amp; Scroll</h3>
+      <div id="shadow-host"></div>
+      <iframe id="child-frame" title="Nested Frame" srcdoc="
+        <!doctype html><html><body style='margin:8px;background:#0f172a;color:#fff;font-family:sans-serif;'>
+          <button id='iframe-btn' onclick='this.textContent=&quot;IFRAME_CLICKED&quot;' style='padding:8px 14px;background:#d97706;color:#fff;border:none;border-radius:4px;'>Iframe 内部按钮</button>
+        </body></html>
+      "></iframe>
+      <div id="scroll-box" aria-label="滚动测试区">
+        <div>顶部区域 Top</div>
+        <div class="spacer"></div>
+        <button id="offscreen-btn" type="button" onclick="this.textContent='OFFSCREEN_CLICKED'">底部隐藏按钮</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    window.__probe = {
+      moves: [],
+      clicks: [],
+      wheels: [],
+      keys: [],
+      dragging: false,
+      dragCompleted: false,
+      shadowClicked: false
+    };
+
+    function collectFingerprint() {
+      const canvas = document.createElement('canvas');
+      const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
+      let vendor = 'none', renderer = 'none';
+      if (gl) {
+        const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+        if (dbg) {
+          vendor = gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL);
+          renderer = gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL);
+        } else {
+          vendor = gl.getParameter(gl.VENDOR);
+          renderer = gl.getParameter(gl.RENDERER);
+        }
+      }
+      let audioOk = false;
+      try {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (AudioCtx) {
+          const ctx = new AudioCtx();
+          audioOk = ctx.destination && ctx.destination.maxChannelCount >= 0;
+          ctx.close();
+        }
+      } catch (e) {}
+
+      const fp = {
+        webdriver: navigator.webdriver === true,
+        outerWidth: window.outerWidth,
+        outerHeight: window.outerHeight,
+        innerWidth: window.innerWidth,
+        innerHeight: window.innerHeight,
+        hasWindowChrome: window.outerHeight > window.innerHeight,
+        dpr: window.devicePixelRatio,
+        languages: navigator.languages,
+        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        webglVendor: vendor,
+        webglRenderer: renderer,
+        audioDeviceOk: audioOk
+      };
+      window.__probe.fingerprint = fp;
+      document.getElementById('fp-json').textContent = JSON.stringify(fp, null, 2);
+    }
+    collectFingerprint();
+
+    document.addEventListener('pointermove', (e) => {
+      window.__probe.moves.push({
+        t: performance.now(),
+        x: e.clientX,
+        y: e.clientY,
+        trusted: e.isTrusted
+      });
+      if (window.__probe.moves.length > 2000) window.__probe.moves.shift();
+    });
+
+    const hitBtn = document.getElementById('hit-target');
+    hitBtn.addEventListener('click', (e) => {
+      const rect = hitBtn.getBoundingClientRect();
+      const relX = e.clientX - rect.left;
+      const relY = e.clientY - rect.top;
+      window.__probe.clicks.push({
+        x: e.clientX,
+        y: e.clientY,
+        relX: Number(relX.toFixed(2)),
+        relY: Number(relY.toFixed(2)),
+        trusted: e.isTrusted
+      });
+      const allTrusted = window.__probe.clicks.every(c => c.trusted);
+      document.getElementById('click-stats').textContent =
+        `clicks=${window.__probe.clicks.length} last=(${relX.toFixed(1)},${relY.toFixed(1)}) trusted=${allTrusted}`;
+    });
+
+    const dragSrc = document.getElementById('drag-src');
+    const dragDst = document.getElementById('drag-dst');
+    dragSrc.addEventListener('pointerdown', (e) => {
+      if (e.isTrusted) {
+        window.__probe.dragging = true;
+        document.getElementById('drag-status').textContent = 'drag=started';
+      }
+    });
+    document.addEventListener('pointerup', (e) => {
+      if (window.__probe.dragging) {
+        const r = dragDst.getBoundingClientRect();
+        if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) {
+          window.__probe.dragCompleted = true;
+          dragDst.style.background = '#2563eb';
+          dragDst.textContent = 'DRAG_OK';
+          document.getElementById('drag-status').textContent = 'drag=completed';
+        } else {
+          document.getElementById('drag-status').textContent = 'drag=dropped_outside';
+        }
+        window.__probe.dragging = false;
+      }
+    });
+
+    document.addEventListener('wheel', (e) => {
+      window.__probe.wheels.push({ t: performance.now(), dx: e.deltaX, dy: e.deltaY, trusted: e.isTrusted });
+    });
+
+    document.addEventListener('keydown', (e) => {
+      window.__probe.keys.push({ t: performance.now(), key: e.key, trusted: e.isTrusted });
+      document.getElementById('input-stats').textContent =
+        `keydowns=${window.__probe.keys.length} lastKey=${e.key} trusted=${e.isTrusted}`;
+    });
+
+    document.getElementById('file-upload').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      document.getElementById('uploaded-name').textContent = f ? f.name : 'no-file';
+    });
+
+    // Shadow DOM button
+    const shadowRoot = document.getElementById('shadow-host').attachShadow({ mode: 'open' });
+    shadowRoot.innerHTML = `
+      <button id="shadow-btn" style="margin-bottom:8px;padding:8px 14px;background:#0d9488;color:#fff;border:none;border-radius:6px;cursor:pointer;">
+        Shadow DOM 按钮
+      </button>
+    `;
+    shadowRoot.getElementById('shadow-btn').addEventListener('click', function(e) {
+      window.__probe.shadowClicked = e.isTrusted;
+      this.textContent = 'SHADOW_CLICKED';
+    });
+  </script>
+</body>
+</html>

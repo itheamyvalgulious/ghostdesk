@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GhostDesk — Web Desktop Console</title>
+  <link rel="stylesheet" href="/ui/static/style.css">
+</head>
+<body>
+  <!-- Collapsible Sleek Top Control Bar -->
+  <header id="topbar" class="topbar">
+    <div class="topbar-left">
+      <span class="brand">GhostDesk</span>
+      <span id="vnc-conn-dot" class="conn-dot offline" title="VNC 未连接"></span>
+      <div id="status-badge" class="status-badge mode-standalone" data-mode="standalone">
+        <span class="status-dot"></span>
+        <span id="status-text">自由桌面</span>
+      </div>
+      <button id="btn-takeover" class="btn btn-primary" type="button" title="切换 AI / 人工控制权">
+        接管桌面
+      </button>
+      <button id="btn-standalone" class="btn btn-ghost" type="button" title="设为自由桌面模式 (standalone)">
+        自由模式
+      </button>
+    </div>
+
+    <div class="topbar-center">
+      <form id="chinese-form" class="chinese-box" autocomplete="off">
+        <input
+          id="chinese-input"
+          type="text"
+          placeholder="中文直输：输入中文/Emoji 回车无损上屏..."
+          aria-label="中文直输"
+        >
+        <label class="submit-chk" title="输入后自动按回车提交">
+          <input id="chinese-submit-enter" type="checkbox">
+          <span>+回车</span>
+        </label>
+      </form>
+    </div>
+
+    <div class="topbar-right">
+      <button id="btn-overlay" class="btn btn-toggle" type="button" aria-pressed="false" title="显示/隐藏 @eN 结构化感知框与拟人轨迹">
+        感知框叠加
+      </button>
+      <button id="btn-chrome" class="btn" type="button" title="启动或停止有头 Google Chrome">
+        启停 Chrome
+      </button>
+      <button id="btn-terminal" class="btn" type="button" title="在桌面打开 foot Wayland 终端">
+        开终端
+      </button>
+      <button id="btn-clipboard" class="btn" type="button" title="双向同步容器 wl-copy / wl-paste 剪贴板">
+        剪贴板
+      </button>
+      <select id="select-resolution" class="res-select" aria-label="容器物理分辨率预设" title="锁定容器物理分辨率（窗口仅等比缩放）">
+        <option value="1920x1080" selected>1920×1080</option>
+        <option value="1440x900">1440×900</option>
+        <option value="1280x720">1280×720</option>
+      </select>
+      <button id="btn-screenshot" class="btn" type="button" title="抓取无损 PNG 截图">
+        截图
+      </button>
+      <button id="btn-files" class="btn" type="button" title="打开 /workspace 文件双向抽屉">
+        文件抽屉
+      </button>
+      <button id="btn-traces" class="btn" type="button" title="打开执行 Trace 与 60s 失败录屏回放侧栏">
+        Trace 侧栏
+      </button>
+      <button id="btn-collapse-bar" class="btn btn-icon" type="button" title="折叠顶栏">
+        ▲
+      </button>
+    </div>
+  </header>
+
+  <!-- Floating tab shown when topbar is collapsed -->
+  <button id="btn-expand-bar" class="expand-pill hidden" type="button" title="展开 GhostDesk 控制栏">
+    ▼ GhostDesk 控制台
+  </button>
+
+  <!-- Pulsing HITL Alert Banner when control_mode == 'needs_human' -->
+  <div id="needs-human-banner" class="needs-human-banner hidden" role="alert">
+    <div class="nh-content">
+      <span class="nh-badge">需人工协助 (HITL)</span>
+      <span id="needs-human-reason" class="nh-reason">检测到登录验证或高危确认动作，已自动解除只读供您直接操作桌面。</span>
+    </div>
+    <div class="nh-actions">
+      <button id="btn-nh-takeover" class="btn btn-warn" type="button">确认接管处理</button>
+      <button id="btn-nh-handback" class="btn btn-success" type="button">处理完毕，交还 AI</button>
+    </div>
+  </div>
+
+  <!-- Clipboard 2-way Popover Modal -->
+  <div id="clipboard-popover" class="popover hidden" role="dialog" aria-label="容器剪贴板双向同步">
+    <div class="popover-header">
+      <span>容器剪贴板 (wl-copy / wl-paste)</span>
+      <button id="btn-close-clipboard" class="btn-close" type="button">✕</button>
+    </div>
+    <textarea id="clipboard-textarea" rows="5" placeholder="读取或写入容器内 Wayland 剪贴板文本..."></textarea>
+    <div class="popover-actions">
+      <button id="btn-clip-pull" class="btn" type="button">从容器读取</button>
+      <button id="btn-clip-copy-local" class="btn" type="button">复制到宿主机</button>
+      <button id="btn-clip-push" class="btn btn-primary" type="button">写入容器</button>
+    </div>
+  </div>
+
+  <!-- Main VNC Desktop Viewport + Pixel-Aligned SVG Perception Overlay -->
+  <main id="stage-container" class="stage-container">
+    <div id="vnc-screen" class="vnc-screen"></div>
+    <svg
+      id="perception-overlay"
+      class="perception-overlay hidden"
+      xmlns="http://www.w3.org/2000/svg"
+      viewBox="0 0 1920 1080"
+      preserveAspectRatio="none"
+    >
+      <g id="overlay-boxes"></g>
+      <g id="overlay-trajectory"></g>
+    </svg>
+    <div id="overlay-legend" class="overlay-legend hidden">
+      <span class="leg cdp"><i class="dot"></i>L0 CDP AX</span>
+      <span class="leg atspi"><i class="dot"></i>L2 AT-SPI2</span>
+      <span class="leg ocr"><i class="dot"></i>L3 RapidOCR</span>
+      <span class="leg vision"><i class="dot"></i>L4 Vision/SoM</span>
+      <span class="leg traj"><i class="dot"></i>拟人鼠标轨迹</span>
+      <button id="btn-refresh-overlay" class="btn-mini" type="button">刷新 @eN</button>
+    </div>
+    <div id="toast" class="toast hidden"></div>
+  </main>
+
+  <!-- Slide-over Drawer: /workspace/uploads & /workspace/downloads -->
+  <aside id="drawer-files" class="drawer hidden" aria-label="文件抽屉">
+    <div class="drawer-header">
+      <h3>工作区文件桥接 (/workspace)</h3>
+      <div class="drawer-hdr-btns">
+        <button id="btn-refresh-files" class="btn btn-sm" type="button">刷新</button>
+        <button id="btn-close-files" class="btn-close" type="button">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <div id="upload-dropzone" class="dropzone">
+        <p>拖拽文件到此处，或点击上传至 <code>/workspace/uploads</code></p>
+        <input id="file-upload-input" type="file" multiple>
+      </div>
+
+      <section class="file-section">
+        <h4>下载目录 (<code>/workspace/downloads</code>)</h4>
+        <ul id="downloads-list" class="file-list"></ul>
+      </section>
+
+      <section class="file-section">
+        <h4>上传目录 (<code>/workspace/uploads</code>)</h4>
+        <ul id="uploads-list" class="file-list"></ul>
+      </section>
+    </div>
+  </aside>
+
+  <!-- Slide-over Drawer: Step Traces & 60s Failure MP4 Replay -->
+  <aside id="drawer-traces" class="drawer hidden" aria-label="Trace 与录屏回放侧栏">
+    <div class="drawer-header">
+      <h3>执行 Trace &amp; 60s 环形录屏</h3>
+      <div class="drawer-hdr-btns">
+        <button id="btn-refresh-traces" class="btn btn-sm" type="button">刷新</button>
+        <button id="btn-close-traces" class="btn-close" type="button">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <section id="recording-section" class="recording-box">
+        <div class="rec-header">
+          <h4>失败现场 60s MP4 回放</h4>
+          <select id="recording-select" class="rec-select">
+            <option value="">-- 选择录屏片段 --</option>
+          </select>
+        </div>
+        <video id="trace-video" class="trace-video" controls preload="metadata"></video>
+      </section>
+
+      <section class="trace-section">
+        <h4>最近动作步级 Trace</h4>
+        <div id="trace-list" class="trace-list"></div>
+      </section>
+    </div>
+  </aside>
+
+  <script type="module" src="/ui/static/app.js"></script>
+</body>
+</html>

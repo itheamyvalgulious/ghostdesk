@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>GhostDesk Canvas OCR &amp; SoM Icon Probe</title>
+  <style>
+    body { margin: 0; background: #0b1120; color: #e2e8f0; font-family: "Noto Sans CJK SC", sans-serif; display: grid; place-items: center; height: 100vh; }
+    canvas { border: 2px solid #334155; border-radius: 10px; background: #1e293b; }
+  </style>
+</head>
+<body>
+  <canvas id="game-canvas" width="900" height="520"></canvas>
+  <script>
+    const canvas = document.getElementById('game-canvas');
+    const ctx = canvas.getContext('2d');
+    const state = { started: false, iconToggled: false, lastClick: null };
+    window.__canvasState = state;
+
+    const buttons = {
+      ocrBtn: { x: 120, y: 210, w: 260, h: 68, label: '启动战役 START' },
+      iconBtn: { x: 830, y: 26, w: 40, h: 40 } // Pure icon button (no text!)
+    };
+
+    function drawGear(cx, cy, r) {
+      ctx.save();
+      ctx.strokeStyle = state.iconToggled ? '#22c55e' : '#f8fafc';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.55, 0, Math.PI * 2);
+      ctx.stroke();
+      for (let i = 0; i < 8; i++) {
+        const a = (i * Math.PI) / 4;
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(a) * r * 0.6, cy + Math.sin(a) * r * 0.6);
+        ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    function render() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, canvas.width, 84);
+
+      ctx.fillStyle = '#f8fafc';
+      ctx.font = 'bold 26px "Noto Sans CJK SC", sans-serif';
+      ctx.fillText('纯 Canvas 零无障碍树测试面板', 32, 52);
+
+      // Pure icon button box (no text)
+      const ib = buttons.iconBtn;
+      ctx.fillStyle = state.iconToggled ? '#14532d' : '#334155';
+      ctx.strokeStyle = '#94a3b8';
+      ctx.lineWidth = 2;
+      ctx.fillRect(ib.x, ib.y, ib.w, ib.h);
+      ctx.strokeRect(ib.x, ib.y, ib.w, ib.h);
+      drawGear(ib.x + ib.w / 2, ib.y + ib.h / 2, 13);
+
+      // OCR target button
+      const ob = buttons.ocrBtn;
+      ctx.fillStyle = state.started ? '#059669' : '#2563eb';
+      ctx.fillRect(ob.x, ob.y, ob.w, ob.h);
+      ctx.strokeStyle = '#93c5fd';
+      ctx.strokeRect(ob.x, ob.y, ob.w, ob.h);
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 24px "Noto Sans CJK SC", sans-serif';
+      ctx.fillText(state.started ? '战役已启动 RUNNING' : ob.label, ob.x + 26, ob.y + 43);
+
+      // Status readout on canvas
+      ctx.fillStyle = '#cbd5e1';
+      ctx.font = '20px monospace';
+      ctx.fillText(`OCR_BTN=${state.started ? 'OK' : 'WAIT'}  ICON_BTN=${state.iconToggled ? 'OK' : 'WAIT'}`, 120, 360);
+    }
+
+    canvas.addEventListener('click', (e) => {
+      const r = canvas.getBoundingClientRect();
+      const x = e.clientX - r.left;
+      const y = e.clientY - r.top;
+      state.lastClick = { x, y, trusted: e.isTrusted };
+      const ob = buttons.ocrBtn;
+      if (x >= ob.x && x <= ob.x + ob.w && y >= ob.y && y <= ob.y + ob.h) {
+        state.started = true;
+      }
+      const ib = buttons.iconBtn;
+      if (x >= ib.x && x <= ib.x + ib.w && y >= ib.y && y <= ib.y + ib.h) {
+        state.iconToggled = !state.iconToggled;
+      }
+      render();
+    });
+
+    render();
+  </script>
+</body>
+</html>

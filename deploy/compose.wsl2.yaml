@@ -1,0 +1,16 @@
+# Windows 10/11 WSL2 (Docker Desktop) GPU overlay (/dev/dxg + Mesa Direct3D 12 Gallium bridge)
+# Usage:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.wsl2.yaml up -d
+
+services:
+  ghostdesk:
+    devices:
+      - "/dev/dxg:/dev/dxg"
+    volumes:
+      - "/usr/lib/wsl/lib:/usr/lib/wsl/lib:ro"
+    environment:
+      GPU_MODE: "wsl2"
+      LD_LIBRARY_PATH: "/usr/lib/wsl/lib"
+      GALLIUM_DRIVER: "d3d12"
+      WLR_BACKENDS: "headless"
+      WLR_RENDERER: "gles2"

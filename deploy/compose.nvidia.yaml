@@ -1,0 +1,25 @@
+# Linux NVIDIA dGPU overlay (CDI / nvidia-container-toolkit + /dev/dri/renderD129)
+# Usage:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.nvidia.yaml up -d
+
+services:
+  ghostdesk:
+    devices:
+      - "/dev/dri/renderD129:/dev/dri/renderD129"
+    group_add:
+      - "video"
+      - "render"
+    environment:
+      GPU_MODE: "nvidia"
+      WLR_BACKENDS: "headless"
+      WLR_RENDERER: "gles2"
+      WLR_RENDER_DRM_DEVICE: "/dev/dri/renderD129"
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "graphics,utility,video,compute"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu, graphics, utility, video]

@@ -1,0 +1,46 @@
+# Base cross-platform Docker / Podman Compose specification for GhostDesk.
+# Combine with a platform GPU overlay:
+#   Linux Intel iGPU (default):
+#     docker compose -f deploy/compose.yaml -f deploy/compose.intel.yaml up -d
+#   Linux NVIDIA dGPU:
+#     docker compose -f deploy/compose.yaml -f deploy/compose.nvidia.yaml up -d
+#   Windows 10/11 WSL2 (Docker Desktop):
+#     docker compose -f deploy/compose.yaml -f deploy/compose.wsl2.yaml up -d
+
+services:
+  ghostdesk:
+    image: ${GHOSTDESK_IMAGE:-localhost/ghostdesk:latest}
+    build:
+      context: ..
+      dockerfile: image/Containerfile
+    container_name: ${GHOSTDESK_CONTAINER_NAME:-ghostdesk}
+    init: true
+    shm_size: "2g"
+    security_opt:
+      - "no-new-privileges:true"
+      - "seccomp:./chrome-seccomp.json"
+    pids_limit: 4096
+    cpus: 4.0
+    mem_limit: 6g
+    ports:
+      - "127.0.0.1:${GHOSTDESK_HOST_DAEMON_PORT:-44780}:44780"
+    environment:
+      LANG: "${GHOSTDESK_LANG:-zh_CN.UTF-8}"
+      TZ: "${GHOSTDESK_TZ:-Asia/Shanghai}"
+      XDG_RUNTIME_DIR: "/run/xdg"
+      GPU_MODE: "${GPU_MODE:-cpu}"
+      WLR_BACKENDS: "headless"
+      WLR_LIBINPUT_NO_DEVICES: "1"
+      GHOSTDESK_RESOLUTION: "${GHOSTDESK_RESOLUTION:-1920x1080}"
+      GHOSTDESK_DAEMON_HOST: "0.0.0.0"
+      GHOSTDESK_DAEMON_PORT: "44780"
+      GHOSTDESK_DAEMON_TOKEN: "${GHOSTDESK_DAEMON_TOKEN:-}"
+    # Strictly isolated workspace & profile volumes (no host $HOME, docker.sock, ssh-agent, or /dev/uinput)
+    volumes:
+      - ghostdesk_workspace:/workspace
+      - ghostdesk_profile_default:/profiles/default
+    restart: unless-stopped
+
+volumes:
+  ghostdesk_workspace:
+  ghostdesk_profile_default:
