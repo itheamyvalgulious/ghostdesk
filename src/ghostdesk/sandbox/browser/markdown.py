@@ -11,6 +11,7 @@ untrusted-text sanitizers; never imports `adapter`.
 from __future__ import annotations
 
 import collections
+import math
 import re
 from typing import Any, Callable
 
@@ -25,6 +26,67 @@ _SKIP_RENDER_TAGS = frozenset(
 def _markdown_escape(text: str) -> str:
     """Escape table-breaking pipes and collapse whitespace inside a rendered fragment."""
     return sanitize_untrusted_text(text, 4000).replace("|", "\\|")
+
+
+# Lightweight pure-Python BM25 for `observe(mode="markdown", query=...)`.
+# Same idea as Crawl4AI's `BM25ContentFilter` (document-frequency IDF over the
+# candidate blocks + block-length normalization) but dependency-free
+# (`math.log` only) and order-preserving: blocks are scored, zero-score blocks
+# are dropped, and the survivors keep their document order so the rendered
+# page stays readable instead of being re-ranked into an unreadable soup.
+_BM25_K1 = 1.2
+_BM25_B = 0.75
+
+
+def _bm25_tokenize(text: str) -> list[str]:
+    """Lowercased `\\w+` word tokens (matches the previous substring matcher's alphabet)."""
+    return [t for t in re.findall(r"\w+", str(text).lower()) if t]
+
+
+def _bm25_block_scores(blocks: list[str], query_tokens: list[str]) -> list[float]:
+    """BM25 relevance of each block for `query_tokens` (`k1=1.2`, `b=0.75`).
+
+    IDF is computed across the candidate blocks themselves (positive-smoothed
+    `log(1 + (N - df + 0.5) / (df + 0.5))`, so a term present in every block
+    still scores above zero instead of going negative), and the per-block
+    length normalization (`b=0.75`) keeps a short focused block ahead of a
+    long block that happens to mention the term once. A block scores exactly
+    `0.0` when no query token occurs in it, which is the filter predicate.
+    """
+    tokenized = [_bm25_tokenize(b) for b in blocks]
+    total = len(tokenized)
+    if total == 0 or not query_tokens:
+        return [0.0] * total
+    doc_freq: dict[str, int] = dict.fromkeys(query_tokens, 0)
+    for toks in tokenized:
+        present = set(toks)
+        for token in query_tokens:
+            if token in present:
+                doc_freq[token] += 1
+    avg_len = sum(len(toks) for toks in tokenized) / total
+    idf = {
+        token: math.log(1.0 + (total - df + 0.5) / (df + 0.5))
+        for token, df in doc_freq.items()
+    }
+    scores: list[float] = []
+    for toks in tokenized:
+        doc_len = len(toks)
+        if not doc_len:
+            scores.append(0.0)
+            continue
+        # Never divide by zero on a corpus of empty blocks.
+        length_norm = _BM25_K1 * (
+            1.0 - _BM25_B + _BM25_B * (doc_len / avg_len if avg_len else 0.0)
+        )
+        counts = collections.Counter(toks)
+        score = 0.0
+        for token in query_tokens:
+            tf = counts.get(token, 0)
+            if not tf:
+                continue
+            score += idf[token] * (tf * (_BM25_K1 + 1.0)) / (tf + length_norm)
+        scores.append(score)
+    return scores
 
 
 def _paginate_text_lines(
@@ -124,7 +186,9 @@ def render_page_markdown(
       covers most of the visible text.
     * ``scope="document"`` keeps boilerplate but still hides visually hidden bait subtrees.
     * ``scope="viewport"`` additionally drops blocks outside ``viewport=(top_doc_y, bottom_doc_y)``.
-    * ``query`` keeps only blocks matching any keyword token (plus their section heading).
+    * ``query`` keeps only blocks with positive BM25 relevance to the query tokens
+      (`k1=1.2`, `b=0.75` IDF + length normalization; plus their section heading),
+      preserving document order so the result stays readable.
     * ``include_controls`` inlines live form state and `@eN` handles via ``ref_factory``.
     * ``offset``/``max_chars`` paginate on whole-block (line) boundaries.
     """
@@ -521,6 +585,14 @@ def render_page_markdown(
     if query:
         tokens = [t for t in re.findall(r"\w+", query.lower()) if len(t) >= 1]
         if tokens:
+            # Dedupe while preserving order: BM25 already weights a term's
+            # in-document frequency, so repeating the same query word must not
+            # multiply its weight.
+            query_tokens = list(dict.fromkeys(tokens))
+            # Score every block once, on placeholder-free text so a query
+            # token can never hit the internal ref placeholders.
+            block_texts = [_placeholder_re.sub(" ", str(ln["text"])) for ln in lines]
+            block_scores = _bm25_block_scores(block_texts, query_tokens)
             kept: list[dict[str, Any]] = []
             last_heading = ""
             keep_controls = False
@@ -528,10 +600,8 @@ def render_page_markdown(
             # (all query tokens present in the heading), keep that heading and
             # every following block until a heading of the same or higher level.
             section_level: int | None = None
-            for line in lines:
-                # Match on placeholder-free text so a query token can never
-                # hit the internal ref placeholders.
-                text_low = _placeholder_re.sub(" ", line["text"].lower())
+            for idx, line in enumerate(lines):
+                text_low = block_texts[idx].lower()
                 if line["text"].startswith("#"):
                     level = len(line["text"]) - len(line["text"].lstrip("#"))
                     heading_hits_all = all(tok in text_low for tok in tokens)
@@ -556,8 +626,11 @@ def render_page_markdown(
                     kept.append(line)
                     continue
                 is_control_line = bool(re.match(r"^\s*-\s*\[[ x]\]", line["text"]))
-                score = sum(text_low.count(tok) for tok in tokens)
-                if score > 0:
+                # BM25 relevance: strictly positive only when at least one
+                # query token occurs in the block (IDF + length normalization
+                # handle the ranking, the order stays document order).
+                score = block_scores[idx]
+                if score > 0.0:
                     if last_heading and (not kept or kept[-1]["text"] != last_heading):
                         kept.append({"text": last_heading, "y0": line["y0"], "y1": line["y1"]})
                     kept.append(line)

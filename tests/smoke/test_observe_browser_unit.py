@@ -106,6 +106,7 @@ from ghostdesk.sandbox.browser.adapter import (  # noqa: E402
     _parse_dom_snapshot_info,
 )
 from ghostdesk.sandbox.browser.adapter import BrowserAdapter
+from ghostdesk.sandbox.browser.markdown import _bm25_block_scores
 
 
 # ============================================================================
@@ -2313,6 +2314,112 @@ def test_query_block_match_still_keeps_only_block_and_heading_context() -> None:
     assert "gravity and motion" in text
     assert "Detail block inside the same section" not in text
     assert "Option Alpha" not in text
+
+# ---------------------------------------------------------------------------
+# BM25 query relevance (k1=1.2, b=0.75): IDF across candidate blocks + block
+# length normalization, zero-score blocks dropped, document order preserved.
+# ---------------------------------------------------------------------------
+
+def test_bm25_block_scores_idf_length_norm_and_zero_filter() -> None:
+    # Rare term (df=1) must outscore a common term (df=3) at equal length:
+    # the smoothed IDF `log(1 + (N-df+0.5)/(df+0.5))` shrinks for spread terms.
+    common = _bm25_block_scores(
+        ["alpha shared", "beta shared", "gamma shared", "delta only"],
+        ["shared"],
+    )
+    rare = _bm25_block_scores(
+        ["alpha shared", "beta shared", "gamma shared", "delta only"],
+        ["only"],
+    )
+    assert rare[3] > common[0] > 0.0
+    assert common[3] == 0.0 and rare[0] == 0.0
+
+    # Length normalization: same tf=1, the shorter block wins.
+    short_long = _bm25_block_scores(
+        ["gravity", "gravity " + "filler " * 40], ["gravity"]
+    )
+    assert short_long[0] > short_long[1] > 0.0
+
+    # Token-boundary matching: a substring inside a longer word never scores.
+    assert _bm25_block_scores(["gravitywell"], ["gravity"])[0] == 0.0
+    # No query tokens / no blocks stay trivially zero instead of raising.
+    assert _bm25_block_scores(["anything"], [])[0] == 0.0
+    assert _bm25_block_scores([], ["anything"]) == []
+
+def _bm25_builder__r2() -> _PageBuilder:
+    b = _PageBuilder()
+    body = _shell__r2(b)
+    b.add(10, "P", body, rect=[100, 200, 900, 30])
+    b.text(11, 10, "Rare banana note")
+    b.add(12, "P", body, rect=[100, 240, 900, 30])
+    b.text(13, 12, "banana " + "filler " * 40 + "tail")
+    b.add(14, "P", body, rect=[100, 280, 900, 30])
+    b.text(15, 14, "unrelated kiwi text")
+    return b
+
+def test_markdown_query_filter_bm25_keeps_document_order() -> None:
+    b = _bm25_builder__r2()
+    rendered, _r, _s = _render__r2(
+        b, scope="document", query="banana", include_controls=False
+    )
+    text = rendered["text"]
+    # Both positive-score blocks survive (short + long), the zero-score one
+    # does not, and the survivors keep source order instead of BM25 rank order.
+    assert "Rare banana note" in text
+    assert "filler" in text
+    assert "unrelated kiwi" not in text
+    assert text.index("Rare banana note") < text.index("filler")
+    assert rendered["blocks_matched"] < rendered["blocks_total"]
+
+    # The same blocks scored directly: the short block ranks higher.
+    scores = _bm25_block_scores(
+        ["Rare banana note", "banana " + "filler " * 40 + "tail", "unrelated kiwi text"],
+        ["banana"],
+    )
+    assert scores[0] > scores[1] > 0.0
+    assert scores[2] == 0.0
+
+def _bm25_control_builder__r2() -> _PageBuilder:
+    b = _PageBuilder()
+    body = _shell__r2(b)
+    b.add(10, "H2", body, rect=[100, 200, 900, 30])
+    b.text(11, 10, "Banana section")
+    b.add(12, "P", body, rect=[100, 240, 900, 30])
+    b.text(13, 12, "Pick one fruit")
+    b.add(
+        14,
+        "INPUT",
+        12,
+        attrs={"type": "radio", "name": "banana", "value": "ripe"},
+        rect=[110, 245, 12, 12],
+    )
+    b.text(15, 12, "Ripe")
+    b.add(20, "H2", body, rect=[100, 300, 900, 30])
+    b.text(21, 20, "Kiwi section")
+    b.add(22, "P", body, rect=[100, 340, 900, 30])
+    b.text(23, 22, "Pick one berry")
+    b.add(
+        24,
+        "INPUT",
+        22,
+        attrs={"type": "radio", "name": "kiwi", "value": "sour"},
+        rect=[110, 345, 12, 12],
+    )
+    b.text(25, 22, "Sour")
+    return b
+
+def test_markdown_query_filter_bm25_never_registers_filtered_controls() -> None:
+    rendered, _refs, specs = _render__r2(
+        _bm25_control_builder__r2(), scope="document", query="banana"
+    )
+    text = rendered["text"]
+    assert "## Banana section" in text
+    assert "Kiwi section" not in text
+    # Only the retained section's control reached `ref_factory`; the
+    # BM25-filtered-out control never entered the caller's registry.
+    assert [str(spec.get("role") or "") for spec in specs] == ["radio"]
+    assert text.count("(@e") == 1
+    assert "[ ]" in text and "Ripe" in text
 
 def test_near_text_anchor_split_by_strong_matches_and_ranks() -> None:
     b = _PageBuilder()
