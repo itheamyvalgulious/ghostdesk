@@ -1088,24 +1088,22 @@ class GhostDeskDaemon:
     ) -> dict[str, Any] | None:
         """Container-口径 scroll metrics for one detected container (pure-ish).
 
-        The fresh adapter `scroll_containers` list is matched by backend id
-        first (the live offsets win over the observe-time copy); the target
-        dict itself is the fallback source. Returns `scroll_y` / `doc_height`
-        (= `scroll_height`) / `viewport_h` (= `client_height`) plus the matched
-        backend id, or `None` when neither source carries metrics.
+        A *present* adapter `scroll_containers` list is authoritative: the
+        target is matched by backend id and its live offsets win. When the
+        target is absent from that list (removed/re-scrolled out, or an
+        empty list from a fresh probe), `None` is returned instead of
+        replaying the observe-time copy of the container — recycling its
+        stale `scroll_y` would masquerade as a live container reading.
+        Only without any list (legacy/non-fresh caller) does the target
+        dict itself serve as the metrics source. Returns `scroll_y` /
+        `doc_height` (= `scroll_height`) / `viewport_h` (= `client_height`)
+        plus the matched backend id, or `None` when no metrics are known.
         """
         if not isinstance(container, dict):
             return None
         bid = cls._container_backend_id(container)
-        match: dict[str, Any] | None = None
-        if bid is not None and isinstance(containers, list):
-            for cand in containers:
-                if isinstance(cand, dict) and cls._container_backend_id(cand) == bid:
-                    match = cand
-                    break
-        src: dict[str, Any] = {**container, **match} if match is not None else container
 
-        def _f(key: str) -> float | None:
+        def _f(src: dict[str, Any], key: str) -> float | None:
             value = src.get(key)
             if value is None:
                 return None
@@ -1114,13 +1112,30 @@ class GhostDeskDaemon:
             except (TypeError, ValueError):
                 return None
 
-        scroll_y = _f("scroll_y")
-        doc_h = _f("scroll_height")
+        if isinstance(containers, list):
+            match: dict[str, Any] | None = None
+            if bid is not None:
+                for cand in containers:
+                    if isinstance(cand, dict) and cls._container_backend_id(cand) == bid:
+                        match = cand
+                        break
+            if match is None:
+                return None
+            src: dict[str, Any] = {**container, **match}
+            if _f(match, "scroll_y") is None:
+                # The fresh dict has no live offset: the observe-time
+                # `scroll_y` in `container` must not survive the merge.
+                src.pop("scroll_y", None)
+        else:
+            src = container
+
+        scroll_y = _f(src, "scroll_y")
+        doc_h = _f(src, "scroll_height")
         if doc_h is None:
-            doc_h = _f("doc_height")
-        vp_h = _f("client_height")
+            doc_h = _f(src, "doc_height")
+        vp_h = _f(src, "client_height")
         if vp_h is None:
-            vp_h = _f("viewport_h")
+            vp_h = _f(src, "viewport_h")
         if scroll_y is None and doc_h is None:
             return None
         return {
@@ -1292,6 +1307,9 @@ class GhostDeskDaemon:
         A container hit without metrics keeps the main-document values but
         is explicitly labelled `scroll_mode="container_no_metrics"` (never
         silently presented as main-document口径 for a container wheel).
+        The same label applies when a present fresh `scroll_containers`
+        list no longer contains the target: its observe-time `scroll_y` is
+        not recycled as a live container reading.
         The snapshot fallback is channel-gated: a Chrome snapshot never
         supplies geometry for a native target (and vice versa).
         """

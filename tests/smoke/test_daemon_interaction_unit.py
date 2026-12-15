@@ -2863,6 +2863,82 @@ def test_scroll_fresh_probe_requests():
     assert detail["mode"] == "percent"
 
 
+class _FreshContainersBrowser:
+    """Fresh probe replaying an explicit `scroll_containers` list (possibly
+    empty or naming other containers than the observe-time target)."""
+
+    is_running = True
+    mode = "stealth_cdp"
+
+    def __init__(self, containers):
+        self.launcher = SimpleNamespace(pid=4242, cdp=None)
+        self.containers = [dict(c) for c in containers]
+        self.main_y = 500.0
+
+    async def get_browser_state(self, fresh=False):
+        return {
+            "running": True,
+            "url": "https://a.test/",
+            "title": "T",
+            "tab_id": "t1",
+            "scroll_y": self.main_y,
+            "scroll_height": 2000.0,
+            "viewport_h": 800.0,
+            "viewport_css": [1280, 800],
+            "scroll_containers": [dict(c) for c in self.containers],
+        }
+
+    async def viewport_css_size(self):
+        return (1280.0, 800.0)
+
+
+def test_capture_scroll_state_missing_container_in_fresh_list_degrades():
+    # (r28) A present fresh `scroll_containers` list is authoritative: when
+    # the targeted container is absent (re-captured index names another
+    # container, or the list is empty), the observe-time copy's `scroll_y`
+    # must NOT be recycled as a live container reading — the capture keeps
+    # the main-document values but is labelled `container_no_metrics`.
+    observe_time = {
+        "backendNodeId": 77,
+        "bbox_doc": [0, 0, 400, 400],
+        "scroll_y": 100.0,
+        "scroll_height": 1200.0,
+        "client_height": 400.0,
+    }
+    other = {
+        "backendNodeId": 88,
+        "bbox_doc": [500, 900, 300, 300],
+        "scroll_y": 40.0,
+        "scroll_height": 900.0,
+        "client_height": 300.0,
+    }
+
+    for fresh_containers in ([other], []):
+        browser = _FreshContainersBrowser(fresh_containers)
+        rt = _bare_daemon(windows=[_chrome_win()], browser=browser)
+        state = asyncio.run(rt._capture_scroll_state(dict(observe_time)))
+        assert state["scroll_mode"] == "container_no_metrics", fresh_containers
+        assert state["scroll_y"] == 500.0, fresh_containers
+        assert state["main_scroll_y"] == 500.0, fresh_containers
+        assert state["scroll_container_id"] == 77
+        assert state["container_id"] == 77
+
+        # No list at all (legacy caller): the observe-time copy is still the
+        # only source, so the previous fallback behaviour is preserved.
+        rt2 = _bare_daemon(windows=[_chrome_win()], browser=browser)
+        metrics = rt2._resolve_container_scroll_metrics(dict(observe_time), None)
+        assert metrics is not None and metrics["scroll_y"] == 100.0
+
+    # A fresh match without a usable `scroll_y` must not inherit the stale
+    # observe-time offset through the merge (heights still come from match).
+    partial = {"backendNodeId": 77, "scroll_height": 1200.0, "client_height": 400.0}
+    metrics = _bare_daemon()._resolve_container_scroll_metrics(dict(observe_time), [partial])
+    assert metrics is not None
+    assert metrics["scroll_y"] is None
+    assert metrics["doc_height"] == 1200.0
+    assert metrics["backend_id"] == 77
+
+
 def test_horizontal_viewport_scroll_uses_css_width():
     # (r1 client-level + r20 daemon-level merged) dx scales by viewport
     # WIDTH, dy by height, at both layers; explicit width wins.
