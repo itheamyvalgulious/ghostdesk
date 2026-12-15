@@ -235,17 +235,6 @@ def _rect_intersects(a: Any, b: Any) -> bool:
     return ax + aw > bx and bx + bw > ax and ay + ah > by and by + bh > ay
 
 
-def js_eval_allowed_from_env(raw: str | None = None) -> bool:
-    """Sandbox-side `browser_eval` switch (pure given `raw`).
-
-    The container passes `GHOSTDESK_ALLOW_JS_EVAL=1|0` from the host env config
-    (see `host/container.py`); only an explicit truthy value enables the
-    low-risk eval track. Anything else (unset, `0`, garbage) is disabled.
-    """
-    value = os.environ.get("GHOSTDESK_ALLOW_JS_EVAL") if raw is None else raw
-    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
-
-
 def filter_elements_by_region(
     elements: list[UIElement],
     region: list[int] | tuple[int, ...] | None,

@@ -96,7 +96,6 @@ from ghostdesk.sandbox.daemon_helpers import (
     filter_text_by_query,
     is_chrome_window_dict,
     is_terminal_window_dict,
-    js_eval_allowed_from_env,
     needs_visual_blind_spot,
     normalize_observe_request,
     normalize_verify_mode,
@@ -593,10 +592,15 @@ class GhostDeskDaemon:
                 return
 
         _harvest(getattr(self, "_external_children", None))
-        for ctrl_name in ("sway", "input_client"):
+        for ctrl_name in ("sway", "input_client", "atspi"):
             ctrl = getattr(self, ctrl_name, None)
             _harvest(getattr(ctrl, "child_tracker", None))
             _harvest(getattr(ctrl, "_inflight_child_pids", None))
+            # AT-SPI collector one-shot children (spawned in-process by the
+            # collector): their exit codes belong to the collector's await,
+            # so the subreaper must never waitpid them either.
+            _harvest(getattr(ctrl, "_inflight_one_shot_pids", None))
+            _harvest(getattr(ctrl, "_inflight_one_shot_child_pids", None))
             tracked_fn = getattr(ctrl, "tracked_child_pids", None)
             if callable(tracked_fn):
                 try:
@@ -612,8 +616,9 @@ class GhostDeskDaemon:
         reaper stole its exit, the collector could never `wait()` it cleanly.
         Also includes launched desktop apps (`app_launcher._spawned_procs`,
         aligned with Native R16's launcher tracking table) and every
-        in-flight one-shot child registered by the sway/input spawn points
-        plus the daemon's own terminal procs (shared external tracker).
+        in-flight one-shot child registered by the sway/input/atspi spawn
+        points (the AT-SPI collector's `_inflight_one_shot_pids`) plus the
+        daemon's own terminal procs (shared external tracker).
         """
         tracked: set[int] = set()
         bg_procs = [
@@ -3069,37 +3074,16 @@ class GhostDeskDaemon:
         world: str = "isolated",
         timeout_s: float = 10.0,
     ) -> dict[str, Any]:
-        """Sandbox gate for the low-risk JS track; refusal here never touches CDP.
+        """Execute `browser_eval` with no JS content screening (R26).
 
-        Second layer of the dual switch: the host already checked the env's
-        `allow_js_eval` config, but the daemon independently requires
-        `GHOSTDESK_ALLOW_JS_EVAL` (container-passed `1`/`0`) to be truthy.
+        The agent has full browser control once the desktop ActionLock
+        passes: there is no allow_js_eval/env-var switch at this layer.
+        Only the desktop lock, serialisation, structured error handling
+        and result sanitisation/truncation apply below.
         """
-        if not js_eval_allowed_from_env():
-            return {
-                "ok": False,
-                "status": "error",
-                "error_code": "js_eval_disabled",
-                "error": (
-                    "browser_eval is disabled for this environment (GHOSTDESK_ALLOW_JS_EVAL is off). "
-                    "Enable allow_js_eval for the env on the host, or use the zero-JS track: "
-                    "observe(mode='markdown') + ui_find + batch_actions."
-                ),
-                "allow_js_eval": False,
-                "world": str(world or "isolated"),
-            }
         lock = getattr(self, "action_lock", None)
         if lock is not None and getattr(lock, "blocks_ai_actions", False):
-            reason = getattr(lock, "needs_human_reason", "") or f"Desktop is in {getattr(lock, 'mode', '?')} mode"
-            return {
-                "ok": False,
-                "status": "needs_human",
-                "error_code": "desktop_locked",
-                "error": reason,
-                "needs_human": True,
-                "control_mode": getattr(lock, "mode", None),
-                **(lock.lock_diagnostics if isinstance(getattr(lock, "lock_diagnostics", None), dict) else {}),
-            }
+            return self._desktop_locked_result()
         browser = getattr(self, "browser", None)
         eval_fn = getattr(browser, "browser_eval", None) if browser is not None else None
         if eval_fn is None:
@@ -3132,16 +3116,7 @@ class GhostDeskDaemon:
         if serial is not None:
             async with serial:
                 if lock is not None and getattr(lock, "blocks_ai_actions", False):
-                    reason = getattr(lock, "needs_human_reason", "") or f"Desktop is in {getattr(lock, 'mode', '?')} mode"
-                    return {
-                        "ok": False,
-                        "status": "needs_human",
-                        "error_code": "desktop_locked",
-                        "error": reason,
-                        "needs_human": True,
-                        "control_mode": getattr(lock, "mode", None),
-                        **(lock.lock_diagnostics if isinstance(getattr(lock, "lock_diagnostics", None), dict) else {}),
-                    }
+                    return self._desktop_locked_result()
                 result = await _run_eval()
         else:
             result = await _run_eval()
@@ -3767,7 +3742,7 @@ class GhostDeskDaemon:
                 near_low = str(near_text).strip().lower()
                 anchors = [
                     (float(e.center[0]), float(e.center[1]))
-                    for e in self.latest_snapshot.elements
+                    for e in search_snap.elements
                     if near_low in str(e.name or "").lower()
                     or near_low in str((e.backend_handle or {}).get("group_name") or "").lower()
                     or near_low in str((e.backend_handle or {}).get("group_title") or "").lower()
@@ -4412,40 +4387,12 @@ class GhostDeskDaemon:
         actions could slip through).
         """
         if self.action_lock.blocks_ai_actions and not allow_during_human_takeover:
-            reason = self.action_lock.needs_human_reason or f"Desktop is currently in {self.action_lock.mode} mode"
-            verify = VerifyResult(
-                settled=True,
-                changed=False,
-                warnings=[reason],
-                needs_human=True,
-                needs_human_reason=reason,
-                # Locked-class口径 (cf. `_desktop_locked_result`): rejected
-                # before any capture, so the URL is unknown (`None`).
-                url_before=None,
-                url_after=None,
-            )
-            return {
-                "ok": False,
-                "status": "needs_human",
-                "needs_human": True,
-                "control_mode": self.action_lock.mode,
-                "reason": reason,
-                "verify": verify.to_dict(),
-                **self.action_lock.lock_diagnostics,
-            }
+            return self._desktop_locked_result()
 
         _held_by_batch = _serial_held or _SERIAL_HELD_BY_BATCH.get()
         async with contextlib.nullcontext() if _held_by_batch else self.action_lock.serial_lock:
             if self.action_lock.blocks_ai_actions and not allow_during_human_takeover:
-                reason = self.action_lock.needs_human_reason or f"Desktop is in {self.action_lock.mode} mode"
-                return {
-                    "ok": False,
-                    "status": "needs_human",
-                    "needs_human": True,
-                    "control_mode": self.action_lock.mode,
-                    "reason": reason,
-                    **self.action_lock.lock_diagnostics,
-                }
+                return self._desktop_locked_result()
 
             t0 = time.perf_counter()
             cadence = str(args.get("cadence") or "normal")
@@ -4819,14 +4766,18 @@ class GhostDeskDaemon:
                 # a pre-state exists: preserve the `None` sentinel instead
                 # of collapsing unknown into a real empty `""`.
                 _none_url = getattr(pre_state, "url", None)
+                _none_title_raw = getattr(pre_state, "title", None)
+                _none_title = None if _none_title_raw is None else str(_none_title_raw)
                 verify_res = VerifyResult(
                     settled=True,
                     changed=False,
                     warnings=["verify=none: post-action verification skipped"],
                     url_before=_none_url,
                     url_after=_none_url,
-                    title_before=str(getattr(pre_state, "title", "") or ""),
-                    title_after=str(getattr(pre_state, "title", "") or ""),
+                    # Same None-unknown口径 as the engine for titles: a
+                    # missing title stays `None`, never a fake empty `""`.
+                    title_before=_none_title,
+                    title_after=_none_title,
                     active_window_before=str(getattr(pre_state, "active_window", "") or ""),
                     active_window_after=str(getattr(pre_state, "active_window", "") or ""),
                     focused_before=str(getattr(pre_state, "focused", "") or ""),
@@ -5032,53 +4983,34 @@ class GhostDeskDaemon:
                         break
                     continue
 
-                def _wait_lock_reason() -> str:
-                    if not self.action_lock.blocks_ai_actions:
-                        return ""
-                    return (
-                        getattr(self.action_lock, "needs_human_reason", "")
-                        or f"Desktop is in {getattr(self.action_lock, 'mode', '?')} mode"
-                    )
-
-                def _wait_lock_diag() -> dict[str, Any]:
-                    _diag = getattr(self.action_lock, "lock_diagnostics", None)
-                    return dict(_diag) if isinstance(_diag, dict) else {}
-
                 # Re-check the lock before waiting and between chunks of a
                 # long wait: a human takeover engaged mid-wait must abort
                 # the remaining steps instead of sleeping through it and
                 # then executing the next AI action.
-                _lock_reason = _wait_lock_reason()
-                if _lock_reason:
+                _locked_now = bool(getattr(self.action_lock, "blocks_ai_actions", False))
+                if _locked_now:
                     batch_lock_aborted = True
                     results.append(
                         {
                             "step": idx,
                             "action": "wait",
-                            "ok": False,
-                            "status": "needs_human",
-                            "error_code": "desktop_locked",
-                            "error": _lock_reason,
-                            "reason": _lock_reason,
-                            "needs_human": True,
-                            "control_mode": getattr(self.action_lock, "mode", None),
                             "wait_ms": wait_ms,
                             "waited_ms": 0,
-                            **_wait_lock_diag(),
+                            **self._desktop_locked_result(),
                         }
                     )
                     break
                 _waited_s = 0.0
                 _remaining_s = wait_ms / 1000.0
-                _lock_reason = ""
+                _locked_now = False
                 _wait_timed_out = False
                 while _remaining_s > 1e-9:
                     _chunk_s = min(0.2, _remaining_s)
                     await asyncio.sleep(_chunk_s)
                     _waited_s += _chunk_s
                     _remaining_s -= _chunk_s
-                    _lock_reason = _wait_lock_reason()
-                    if _lock_reason:
+                    _locked_now = bool(getattr(self.action_lock, "blocks_ai_actions", False))
+                    if _locked_now:
                         break
                     # Segment-level deadline check (same 200ms cadence as
                     # the lock re-check): a 15s wait must not sleep through
@@ -5103,22 +5035,15 @@ class GhostDeskDaemon:
                         }
                     )
                     break
-                if _lock_reason:
+                if _locked_now:
                     batch_lock_aborted = True
                     results.append(
                         {
                             "step": idx,
                             "action": "wait",
-                            "ok": False,
-                            "status": "needs_human",
-                            "error_code": "desktop_locked",
-                            "error": _lock_reason,
-                            "reason": _lock_reason,
-                            "needs_human": True,
-                            "control_mode": getattr(self.action_lock, "mode", None),
                             "wait_ms": wait_ms,
                             "waited_ms": int(round(_waited_s * 1000)),
-                            **_wait_lock_diag(),
+                            **self._desktop_locked_result(),
                         }
                     )
                     break

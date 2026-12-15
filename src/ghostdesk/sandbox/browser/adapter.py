@@ -2251,7 +2251,9 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
         shortlist = main_candidates[: max_candidates * 2]
         shortlist.extend(side_candidates[: max(2, sidebar_cap * 2)])
 
-        # Batch-pipeline `DOM.getBoxModel` over pipe CDP (~3-6 ms total for ~80 nodes)
+        # Batch-pipeline `DOM.getBoxModel` over pipe CDP (~3-6 ms total for ~80 nodes);
+        # R23 item 4: session-main-doc candidates with a snapshot layout box
+        # skip the live fetch entirely (see `_snapshot_box_for`).
         # Fusion boxes are keyed by (frame session, frameId, doc_index,
         # real backend id): DOM candidates carry doc-sharded internal bids
         # (synthetic on cross-document collision) while AX candidates carry
@@ -2267,6 +2269,83 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
         # two paths never double-offset.
         sem = asyncio.Semaphore(24)
         _target_sessions = getattr(cdp, "target_to_session", None) or {}
+
+        # R23 item 4: snapshot-first boxing for the shortlist. Candidates in
+        # this session's main document (doc 0, default frame, call session)
+        # with an unambiguous DOMSnapshot layout rect reuse that rect
+        # (converted doc -> session viewport by subtracting the session
+        # scroll) instead of a `DOM.getBoxModel` round-trip each — at
+        # max_elements=120 the live batch was ~288 calls, while click-time
+        # `prepare_element_for_action` still re-resolves the exact live box.
+        # Candidates without a usable snapshot box (AX-only / no layout /
+        # zero-size rect) and sub-document candidates keep the live fetch:
+        # for doc>0 the snapshot rect is in the node's own document, which
+        # does not compose with `_append_element`'s calibrated eff_offset
+        # the way a live box does, so those stay live by design.
+        _own_session_scroll_y_cache: list[float | None] = [None]
+        _own_session_scroll_y_done = False
+
+        def _own_session_scroll_y() -> float | None:
+            """This (child) session's own doc-0 scrollTop, or None if unknown."""
+            nonlocal _own_session_scroll_y_done
+            if _own_session_scroll_y_done:
+                return _own_session_scroll_y_cache[0]
+            _own_session_scroll_y_done = True
+            _scroll_rects = getattr(dom_index, "scroll_rects", {}) or {}
+            for _rbid, _sr in _scroll_rects.items():
+                if int(_node_doc_map.get(int(_rbid), 0)) != 0:
+                    continue
+                if str(dom_index.node_tag(int(_rbid)) or "").upper() in ("HTML", "BODY"):
+                    if isinstance(_sr, (list, tuple)) and len(_sr) >= 2:
+                        _own_session_scroll_y_cache[0] = float(_sr[1])
+                        return _own_session_scroll_y_cache[0]
+            return None
+
+        def _snapshot_box_for(
+            cand: dict[str, Any], doc_idx_c: Any, fid_c: str, box_session: str
+        ) -> list[float] | None:
+            """Session-viewport box from DOMSnapshot layout, or None (-> live)."""
+            if doc_idx_c != 0 or fid_c != str(default_frame_id or ""):
+                return None
+            if box_session != session_id:
+                return None
+            _bid_c = int(cand["backendNodeId"])
+            _internal: int | None = None
+            if _bid_c in dom_layout and int(_node_doc_map.get(_bid_c, 1)) == 0:
+                _internal = _bid_c
+            else:
+                _real_c = cand.get("real_backend_node_id")
+                _real_int = int(_real_c) if isinstance(_real_c, int) and _real_c > 0 else _bid_c
+                _internals = [
+                    _i
+                    for _i in _real_to_internals.get(_real_int, [])
+                    if int(_node_doc_map.get(int(_i), 1)) == 0 and int(_i) in dom_layout
+                ]
+                if len(_internals) == 1:
+                    _internal = int(_internals[0])
+                else:
+                    return None  # AX-only / ambiguous: live fetch below
+            if _internal is None:
+                return None
+            _rect = dom_layout.get(_internal)
+            if not _rect or len(_rect) < 4 or float(_rect[2]) <= 0 or float(_rect[3]) <= 0:
+                return None  # no box / zero-size snapshot box: live fetch
+            if float(base_offset[0]) == 0.0 and float(base_offset[1]) == 0.0:
+                _sess_scroll = float(scroll_y or 0.0)
+            else:
+                # OOPIF child-session extract: the `scroll_y` caller param is
+                # the *main* session's scroll, so derive this session's own
+                # from its snapshot root scrollRect (None -> live fetch).
+                _sess_scroll_opt = _own_session_scroll_y()
+                if _sess_scroll_opt is None:
+                    return None
+                _sess_scroll = float(_sess_scroll_opt)
+            return [
+                float(_rect[0]),
+                float(_rect[1]) - _sess_scroll,
+                float(_rect[2]),
+                float(_rect[3]),
+            ]
 
         async def _fetch_box(cand: dict[str, Any]) -> tuple[dict[str, Any], list[float] | None]:
             async with sem:
@@ -2291,6 +2370,11 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
                     cand["_box_frame_session_unresolved"] = True
                 if doc_idx_c is None:
                     cand["_box_doc_ambiguous"] = True
+                _snap_box = _snapshot_box_for(cand, doc_idx_c, fid_c, box_session)
+                if _snap_box is not None:
+                    cand["_box_source"] = "snapshot"
+                    return (cand, _snap_box)
+                cand["_box_source"] = "live"
                 try:
                     res = await cdp.get_box_model(box_session, backend_node_id=int(real_bid_c))
                     model = res.get("model") or {}
@@ -2400,11 +2484,36 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
                 round(vw, 2),
                 round(vh, 2),
             ]
+            # R24 coord provenance: describes the coordinate space of the
+            # live box `prepare_element_for_action` re-queries on the handle
+            # session, so prepare can decide whether the stored calibrated
+            # `eff_offset` applies (see prepare). Cross-session boxes (child
+            # extract base offset, or a box fetched on a resolved OOPIF
+            # session) are `oopif_session`; a same-session subframe in the
+            # calibrated-local branch (eff non-zero) and snapshot-sourced
+            # boxes are `dom_snapshot_local`; everything else on the main
+            # session is already main-document coords (`live_main_document`).
+            _box_session_h = str(cand.get("_box_session_id") or session_id)
+            if (
+                float(base_offset[0]) != 0.0
+                or float(base_offset[1]) != 0.0
+                or _box_session_h != str(session_id)
+            ):
+                _coord_prov = "oopif_session"
+            elif (
+                float(eff_offset[0]) != 0.0
+                or float(eff_offset[1]) != 0.0
+                or cand.get("_box_source") == "snapshot"
+            ):
+                _coord_prov = "dom_snapshot_local"
+            else:
+                _coord_prov = "live_main_document"
             handle: dict[str, Any] = {
                 "backendNodeId": b_id,
                 "sessionId": str(cand.get("_box_session_id") or session_id),
                 "frameId": fid,
                 "frameOffsetCss": [round(eff_offset[0], 2), round(eff_offset[1], 2)],
+                "coord_provenance": _coord_prov,
             }
             _real_bid_h = cand.get("real_backend_node_id")
             if (
@@ -2735,11 +2844,33 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
         input_bid = int(spec.get("backend_node_id") or 0)
         emit_bid = int(spec.get("emit_bid") or input_bid)
         _frame_off = spec.get("frame_offset") or [0.0, 0.0]
+        # R24 coord provenance (see `_append_element` / prepare): a spec on
+        # a foreign (OOPIF child) session is `oopif_session`; main-session
+        # specs are `live_main_document` — the stored `frameOffsetCss` here
+        # is the raw `PageDomIndex` synthesis already baked into `bbox_doc`
+        # (not a calibrated eff), and the R23 premise is that a main-session
+        # live box is already main-document coords, so it must not be
+        # re-added at prepare time.
+        _main_sid_spec: str | None = None
+        _cdp_spec = getattr(getattr(self, "launcher", None), "cdp", None)
+        _t2s_spec = getattr(_cdp_spec, "target_to_session", None)
+        _active_spec = getattr(self, "active_target_id", None)
+        if isinstance(_t2s_spec, dict) and _active_spec:
+            _main_sid_spec = _t2s_spec.get(str(_active_spec))
+        if _main_sid_spec is not None and str(sid) != str(_main_sid_spec):
+            _coord_prov_spec = "oopif_session"
+        elif spec.get("geometry_unknown") and spec.get("session_id") and (
+            spec.get("frame_id") or frame_id
+        ):
+            _coord_prov_spec = "oopif_session"
+        else:
+            _coord_prov_spec = "live_main_document"
         handle: dict[str, Any] = {
             "backendNodeId": emit_bid,
             "sessionId": sid,
             "frameId": frame_id,
             "frameOffsetCss": [float(_frame_off[0]), float(_frame_off[1])],
+            "coord_provenance": _coord_prov_spec,
             "control_type": spec.get("role"),
             "source": "dom_snapshot",
         }
@@ -3596,6 +3727,38 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
         frame_off_list = handle.get("frameOffsetCss") or [0.0, 0.0]
         frame_off = (float(frame_off_list[0]), float(frame_off_list[1]))
 
+        # R23/R24 — coordinate provenance decides whether the stored
+        # `frameOffsetCss` is added to the LIVE box exactly once:
+        # (a) `live_main_document`: modern Blink `DOM.getBoxModel` on the
+        #     main session (including same-origin iframe nodes) already
+        #     returns main-document viewport coordinates, so the stored
+        #     offset must NOT be added again (e.g. (110,210) -> (210,410)).
+        # (b) `dom_snapshot_local` / `oopif_session`: the live box is in a
+        #     local (own-document / own-session) space, so the stored
+        #     calibrated eff offset applies exactly once. This covers the
+        #     fusion calibrated-local branch on the main session (eff
+        #     non-zero, session == main) that the R23 session-only rule
+        #     wrongly dropped. R23's cross-session OOPIF rule is unchanged.
+        # (c) No/unknown marker (handles registered before R24): fall back
+        #     to the R23 session rule — foreign session adds, main adds 0.
+        # (d) SNAPSHOT fallback (no live box): the element is returned
+        #     unchanged below — its snapshot bbox already carries exactly
+        #     one frame-offset synthesis from observe time
+        #     (`PageDomIndex.doc_rect` / fusion eff_offset), so adding
+        #     `frame_off` here would double-count it.
+        _coord_prov = handle.get("coord_provenance")
+        if _coord_prov in ("dom_snapshot_local", "oopif_session"):
+            _live_frame_off = frame_off
+        elif _coord_prov == "live_main_document":
+            _live_frame_off = (0.0, 0.0)
+        else:
+            _main_sid: str | None = None
+            _t2s = getattr(cdp, "target_to_session", None)
+            _active_tid = getattr(self, "active_target_id", None)
+            if isinstance(_t2s, dict) and _active_tid:
+                _main_sid = _t2s.get(str(_active_tid))
+            _live_frame_off = frame_off if (_main_sid is not None and str(sid) != str(_main_sid)) else (0.0, 0.0)
+
         async def _query_live() -> tuple[list[int], list[float], bool] | None:
             try:
                 chrome_win = await self.sway.find_chrome_window(self.launcher.pid)
@@ -3608,7 +3771,7 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
                     return None
                 sbox, offscreen = self.coords.cdp_viewport_to_screen(
                     bbox_viewport=vbox,
-                    frame_offset_css=frame_off,
+                    frame_offset_css=_live_frame_off,
                     calibration=cal,
                 )
                 return (sbox, vbox, offscreen)
@@ -3617,6 +3780,9 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
 
         live = await _query_live()
         if live is None:
+            # Branch (b): snapshot fallback — bbox_screen/bbox_viewport/center
+            # already include the single observe-time frame-offset synthesis;
+            # never add `frame_off` a second time here.
             return element
 
         sbox, vbox, is_offscreen = live
@@ -3624,7 +3790,7 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
             # Scroll humanly toward target first, and ensure nested scroll containers bring node into view
             if self.input_client is not None and self.coords.last_browser_calibration is not None:
                 cal = self.coords.last_browser_calibration
-                target_cy = vbox[1] + frame_off[1] + vbox[3] * 0.5
+                target_cy = vbox[1] + _live_frame_off[1] + vbox[3] * 0.5
                 desired_cy = cal.css_viewport_height * 0.5
                 delta_y = target_cy - desired_cy
                 if abs(delta_y) > 24.0:
@@ -3653,8 +3819,8 @@ class BrowserAdapter(BrowserEvalMixin, BrowserFinderMixin):
 
         element.bbox_screen = sbox
         element.bbox_viewport = [
-            round(vbox[0] + frame_off[0], 2),
-            round(vbox[1] + frame_off[1], 2),
+            round(vbox[0] + _live_frame_off[0], 2),
+            round(vbox[1] + _live_frame_off[1], 2),
             round(vbox[2], 2),
             round(vbox[3], 2),
         ]

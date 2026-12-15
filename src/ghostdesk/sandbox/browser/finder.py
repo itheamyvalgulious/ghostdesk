@@ -482,12 +482,26 @@ class BrowserFinderMixin:
         # misses those. Entry candidate keys therefore include both the
         # internal bid and its real bid (plus spec real/emit-real ids), and
         # synthetic entries participate via their real bid.
-        selector_keys: set[tuple[str, int]] | None = (
-            {(sid, int(b)) for b in selector_bids} if selector_bids is not None else None
-        )
         _real_to_internal: dict[int, list[int]] = {}
         for _internal_bid, _real_bid in (getattr(index, "node_real_bid", {}) or {}).items():
             _real_to_internal.setdefault(int(_real_bid), []).append(int(_internal_bid))
+        # R23 item 3 (residual-path hardening): expand the *selector* side
+        # symmetrically — each hit bid contributes its internal equivalents
+        # (`_real_to_internal`) and its real equivalent (`node_real_bid`), so
+        # a builtin-fallback hit carrying a synthetic internal id also
+        # intersects entries keyed only by the real bid (and vice versa).
+        # Candidate keys (`_bid_composite_keys` below) already include the
+        # spec's `real_backend_node_id` / `emit_real_backend_node_id`.
+        selector_keys: set[tuple[str, int]] | None = None
+        if selector_bids is not None:
+            _node_real_map = getattr(index, "node_real_bid", {}) or {}
+            selector_keys = set()
+            for _b in selector_bids:
+                _bi = int(_b)
+                selector_keys.add((sid, _bi))
+                selector_keys.add((sid, int(_node_real_map.get(_bi, _bi))))
+                for _internal in _real_to_internal.get(_bi, []):
+                    selector_keys.add((sid, int(_internal)))
 
         def _bid_composite_keys(
             internal_bids: Any,

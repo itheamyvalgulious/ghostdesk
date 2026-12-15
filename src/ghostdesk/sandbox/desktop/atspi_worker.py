@@ -1490,7 +1490,7 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
                     # holds the streamed node lines and builds its structured
                     # timeout partial from them (previously extract_text
                     # passed no callback, so the parent partial was empty).
-                    _records, _meta = _traverse_desktop(
+                    _records, meta = _traverse_desktop(
                         desktop, Atspi,
                         max_depth=_resolve_eff_max_depth(
                             rargs.get("max_depth"), rargs.get("max_nodes"), DEFAULT_MAX_DEPTH
@@ -1514,9 +1514,16 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
                     # text the parent discards when records are present.
                     # The parent's payload-only fallback remains for
                     # workers that deliver no node lines at all.
+                    # (R23) The `done` frame DOES carry the traversal
+                    # `meta` flattened, exactly like the collect `done`
+                    # below (`truncated`/`traversal_truncated`/caps/
+                    # counts/...): previously it was discarded, so a
+                    # legitimately empty (0-node) window looked like a
+                    # failed resident RPC and the parent re-ran a full
+                    # collect() traversal before falling back to OCR.
                     rpc_out.write(
                         json.dumps(
-                            {"id": req_id, "kind": "done", "ok": True},
+                            {"id": req_id, "kind": "done", "ok": True, **meta},
                             ensure_ascii=False,
                         )
                         + "\n"

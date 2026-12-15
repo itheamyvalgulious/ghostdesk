@@ -222,6 +222,27 @@ class DesktopAppLauncher:
 
         return (cmd_list, env, mode)
 
+    @staticmethod
+    def _resolve_work_dir(cwd: str | None) -> str:
+        """Resolve the launch `cwd` and create it (sync; run off-loop).
+
+        (R23) The `os.path.isdir` probes + `os.makedirs` were the last
+        loop-thread filesystem stalls after R20 offloaded
+        `prepare_launch_spec`; keep them in this sync helper so `launch`
+        can `asyncio.to_thread` the whole resolution.
+        """
+        ws_fallback = os.environ.get("GHOSTDESK_WORKSPACE_DIR") or os.getcwd()
+        if not cwd:
+            work_dir = "/workspace" if os.path.isdir("/workspace") else ws_fallback
+        elif cwd == "/workspace" and not os.path.isdir("/workspace"):
+            work_dir = ws_fallback
+        elif cwd.startswith("/workspace/") and not os.path.isdir("/workspace"):
+            work_dir = os.path.join(ws_fallback, cwd[len("/workspace/") :])
+        else:
+            work_dir = cwd
+        os.makedirs(work_dir, exist_ok=True)
+        return work_dir
+
     async def launch(
         self,
         command: str | None = None,
@@ -251,16 +272,9 @@ class DesktopAppLauncher:
             app_type=app_type,
             extra_env=dict(env) if env else None,
         )
-        ws_fallback = os.environ.get("GHOSTDESK_WORKSPACE_DIR") or os.getcwd()
-        if not cwd:
-            work_dir = "/workspace" if os.path.isdir("/workspace") else ws_fallback
-        elif cwd == "/workspace" and not os.path.isdir("/workspace"):
-            work_dir = ws_fallback
-        elif cwd.startswith("/workspace/") and not os.path.isdir("/workspace"):
-            work_dir = os.path.join(ws_fallback, cwd[len("/workspace/") :])
-        else:
-            work_dir = cwd
-        os.makedirs(work_dir, exist_ok=True)
+        # (R23) Work-dir resolution/mkdir is sync filesystem work; run
+        # it off the event loop alongside the (R20) spec build above.
+        work_dir = await asyncio.to_thread(self._resolve_work_dir, cwd)
 
         try:
             proc = await asyncio.create_subprocess_exec(

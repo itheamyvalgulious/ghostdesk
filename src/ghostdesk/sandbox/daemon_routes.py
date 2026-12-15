@@ -24,7 +24,6 @@ from fastapi.responses import FileResponse, JSONResponse
 from ghostdesk.models import ControlMode
 from ghostdesk.sandbox.daemon_helpers import (
     compute_snapshot_freshness,
-    js_eval_allowed_from_env,
     parse_http_window_id,
     validate_daemon_token,
 )
@@ -119,7 +118,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             "screen_size": [sw, sh],
             "chrome_running": rt.browser.is_running,
             "browser_mode": rt.browser.mode,
-            "allow_js_eval": js_eval_allowed_from_env(),
+            "allow_js_eval": True,  # deprecated恒true: no JS gate (R26)
             "wayvnc_running": rt.wayvnc.is_running,
             "active_profile": os.path.basename(rt.chrome_launcher.profile_dir),
         }

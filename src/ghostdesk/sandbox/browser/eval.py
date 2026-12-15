@@ -191,9 +191,10 @@ class BrowserEvalMixin:
                 continue
             cache.pop(key, None)
 
-    # -- Phase 3 low-risk track: gated `browser_eval` -------------------------
-    # Callers (daemon/host) enforce the `allow_js_eval` switch before reaching
-    # here; this method itself never sends `Runtime.enable` (enforced by the
+    # -- Phase 3 low-risk track: `browser_eval` (no JS content screening) -----
+    # There is no allow_js_eval switch or content review at any layer: the
+    # agent has full browser control once the env/desktop locks pass. This
+    # method itself never sends `Runtime.enable` (enforced by the
     # PipeCDPClient guard) and defaults to an isolated world so page main-world
     # detection/behavior is not disturbed.
 
@@ -209,8 +210,55 @@ class BrowserEvalMixin:
         return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
     @staticmethod
-    def _eval_context_is_stale(text: str) -> bool:
-        low = str(text or "").lower()
+    def _eval_context_is_stale(error: Any) -> bool:
+        """True only for *protocol-layer* execution-context loss (R23 item 2).
+
+        Accepted shapes (the discrimination is by source shape, not by text
+        alone, so a user script that throws `Error("execution context
+        destroyed")` can never be mistaken for a dead context):
+
+        - a protocol error dict (`result["error"]` / CDP `{code, message}`),
+          optionally nested under an `"error"` key;
+        - a transport `Exception` raised by the CDP client (e.g.
+          `RuntimeError("CDP error (-32000): Cannot find context ...")`
+          from `PipeCDPClient`), including exceptions carrying
+          `code`/`message` attributes;
+        - the stringified transport form `"CDP error (<code>): <message>"`.
+
+        Plain arbitrary strings (e.g. JS exception text) return False.
+        `exceptionDetails` are never passed here: a JS exception means the
+        script already ran (with side effects) and must not be replayed.
+        """
+        message = ""
+        if isinstance(error, dict):
+            err: Any = error.get("error") if "error" in error else error
+            if isinstance(err, dict):
+                if "message" not in err and "code" not in err and "error" not in err:
+                    return False
+                nested = err.get("error")
+                message = str(err.get("message") or nested or "")
+            elif isinstance(err, str):
+                return BrowserEvalMixin._eval_context_is_stale(err)
+            else:
+                return False
+        elif isinstance(error, Exception):
+            code_attr = getattr(error, "code", None)
+            msg_attr = getattr(error, "message", None)
+            if msg_attr:
+                message = str(msg_attr)
+            elif code_attr is not None and not str(error):
+                message = str(code_attr)
+            else:
+                message = str(error)
+        elif isinstance(error, str):
+            # Only the PipeCDPClient transport stringification is protocol
+            # shaped; bare user/JS text is not.
+            if not error.startswith("CDP error ("):
+                return False
+            message = error
+        else:
+            return False
+        low = message.lower()
         return any(
             marker in low
             for marker in (
@@ -258,9 +306,10 @@ class BrowserEvalMixin:
     ) -> dict[str, Any]:
         """Evaluate JS in an isolated world (default) or, explicitly, the main world.
 
-        Gatekeeping (`allow_js_eval` host config + sandbox env var) and static
-        JS review happen in the daemon/host layers *before* this is called; any
-        refusal there never touches CDP. Here: resolve the active page session,
+        No JS content screening or allow_js_eval gatekeeping happens at any
+        layer (host or daemon); execution is bounded only by the timeout
+        clamp, isolated-world/main-world selection, and the result cap/sanitiser
+        in this method. Here: resolve the active page session,
         optionally `Page.createIsolatedWorld` on the main frame, then
         `Runtime.evaluate(returnByValue=True, awaitPromise=True)`. JS exceptions
         (`exceptionDetails`) and transport errors return structured dicts instead
@@ -471,7 +520,7 @@ class BrowserEvalMixin:
                     and context_from_cache
                     and _attempt == 0
                     and eval_cache_key is not None
-                    and self._eval_context_is_stale(str(exc))
+                    and self._eval_context_is_stale(exc)
                 ):
                     # Navigation destroyed the cached context between evals:
                     # drop it, recreate the world once, and retry (the stale
@@ -498,33 +547,48 @@ class BrowserEvalMixin:
                 }
             if not isinstance(result, dict):
                 result = {}
-            if (
-                world_norm == "isolated"
-                and context_from_cache
-                and _attempt == 0
-                and eval_cache_key is not None
-            ):
-                _details = result.get("exceptionDetails")
-                if isinstance(_details, dict) and _details:
-                    _blob = " ".join(
-                        str(_details.get(k) or "")
-                        for k in ("text", "description")
-                    ) + " " + str(
-                        (_details.get("exception") or {}).get("description")
-                        if isinstance(_details.get("exception"), dict)
-                        else ""
+            # R23 item 2: retry ONLY on protocol-layer context loss, i.e. a
+            # returned `result["error"]` ({code, message}) indicating the
+            # cached context no longer exists (the expression never ran).
+            # `exceptionDetails` are JS exceptions: the script already ran
+            # and may have had side effects, so they are NEVER replayed here
+            # (they fall through to the structured `js_exception` return
+            # below) — even when the thrown text contains context markers.
+            _proto_error = result.get("error")
+            if isinstance(_proto_error, (dict, str)) and _proto_error:
+                if (
+                    world_norm == "isolated"
+                    and context_from_cache
+                    and _attempt == 0
+                    and eval_cache_key is not None
+                    and self._eval_context_is_stale(_proto_error)
+                ):
+                    self._clear_eval_worlds(
+                        session_id=eval_cache_key[0], frame_id=eval_cache_key[1]
                     )
-                    if self._eval_context_is_stale(_blob):
-                        self._clear_eval_worlds(
-                            session_id=eval_cache_key[0], frame_id=eval_cache_key[1]
-                        )
-                        context_from_cache = False
-                        context_id, _world_error = await _create_fresh_isolated_world()
-                        if _world_error is not None:
-                            return _world_error
-                        assert context_id is not None
-                        self._eval_world_cache()[eval_cache_key] = context_id
-                        continue
+                    context_from_cache = False
+                    context_id, _world_error = await _create_fresh_isolated_world()
+                    if _world_error is not None:
+                        return _world_error
+                    assert context_id is not None
+                    self._eval_world_cache()[eval_cache_key] = context_id
+                    continue
+                if isinstance(_proto_error, dict):
+                    _perr_text = str(
+                        _proto_error.get("message") or _proto_error.get("error") or _proto_error
+                    )
+                else:
+                    _perr_text = str(_proto_error)
+                return {
+                    "ok": False,
+                    "error_code": "eval_failed",
+                    "error": f"Runtime.evaluate failed: {_perr_text}",
+                    "world": world_norm,
+                    "frame_id": frame_id,
+                    "world_name": world_name,
+                    "execution_context_id": context_id,
+                    "timeout_s": timeout_eff,
+                }
             break
 
         exception_details = result.get("exceptionDetails")

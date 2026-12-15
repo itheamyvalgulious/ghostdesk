@@ -161,6 +161,13 @@ class AtspiCollector:
         # `worker_args` are appended. Default: the `atspi_worker` module's `--worker` mode.
         self._one_shot_cmd: list[str] | None = list(one_shot_cmd) if one_shot_cmd else None
         self._proc: asyncio.subprocess.Process | None = None
+        # (R23) Pids of one-shot `--worker` children currently in flight
+        # (`_run_one_shot_stream` registers on spawn, unregisters in its
+        # `finally`). The daemon's subreaper reads this exact attribute
+        # to reap one-shot helpers without mistaking them for stray
+        # processes; it must therefore exist from construction and hold
+        # ONLY live one-shot pids (never the resident serve pid).
+        self._inflight_one_shot_pids: set[int] = set()
         self._rpc_lock = asyncio.Lock()
         self._req_seq = 0
         # Last worker stream failure (e.g. a >limit NDJSON line) seen by the
@@ -184,6 +191,15 @@ class AtspiCollector:
         # (e.g. callers of `_run_one_shot_worker` / `_call_worker`).
         self._stream_error_lock = threading.Lock()
         self._last_stream_error_value: str | None = None
+
+    def _inflight_one_shot_pids_set(self) -> set[int]:
+        """The live `_inflight_one_shot_pids` set, lazily created for bare
+        instances (tests constructing via `__new__` without `__init__`)."""
+        pids = self.__dict__.get("_inflight_one_shot_pids")
+        if pids is None:
+            pids = set()
+            self.__dict__["_inflight_one_shot_pids"] = pids
+        return pids
 
     def _stream_error_guard(self) -> threading.Lock:
         lock = self.__dict__.get("_stream_error_lock")
@@ -700,6 +716,13 @@ class AtspiCollector:
             result["spawn_error"] = f"{type(exc).__name__}: {exc}"
             return result
         result["pid"] = getattr(proc, "pid", None)
+        # (R23) Register the freshly spawned one-shot child BEFORE any
+        # reading happens (the daemon subreaper may scan the set the
+        # moment the child exists); unregistered in the `finally` below
+        # on every exit path (normal/timeout/stream-error/cancel).
+        _one_shot_pid = result["pid"] if isinstance(result["pid"], int) and result["pid"] > 0 else None
+        if _one_shot_pid is not None:
+            self._inflight_one_shot_pids_set().add(_one_shot_pid)
 
         async def _consume() -> None:
             nonlocal stream_error, bad_line_count, bad_line_preview
@@ -758,35 +781,41 @@ class AtspiCollector:
                     )
 
         try:
-            await asyncio.wait_for(_consume(), timeout=max(float(timeout_sec), 0.01))
-        except asyncio.CancelledError:
-            # Caller cancellation (BaseException): the generic handlers below
-            # never see it, so without this the child is orphaned (never
-            # killed/reaped). Kill+wait shielded (same口径 as the resident
-            # _call_worker/_reap_after_cancel path and _finalize_one_shot_proc
-            # with kill_needed=True), then re-raise unchanged.
-            await asyncio.shield(self._finalize_one_shot_proc(proc, kill_needed=True))
-            raise
-        except asyncio.TimeoutError:
-            timed_out = True
-        except Exception as exc:
-            logger.debug("AT-SPI one-shot stream error: %s", exc)
-            if stream_error is None:
-                stream_error = f"{type(exc).__name__}: {exc}"
-        # Every exit path (normal EOF, timeout, stream error, exception)
-        # reaps the child here; previously the action path leaked the
-        # process on the stream-error return.
-        await self._finalize_one_shot_proc(proc, kill_needed=bool(timed_out or stream_error is not None))
-        result["timed_out"] = timed_out
-        result["stream_error"] = stream_error
-        result["bad_line_count"] = bad_line_count
-        result["bad_line_error"] = (
-            f"unparsable_worker_lines: {bad_line_count} (first: {bad_line_preview!r})"
-            if bad_line_count
-            else None
-        )
-        result["returncode"] = getattr(proc, "returncode", None)
-        return result
+            try:
+                await asyncio.wait_for(_consume(), timeout=max(float(timeout_sec), 0.01))
+            except asyncio.CancelledError:
+                # Caller cancellation (BaseException): the generic handlers below
+                # never see it, so without this the child is orphaned (never
+                # killed/reaped). Kill+wait shielded (same口径 as the resident
+                # _call_worker/_reap_after_cancel path and _finalize_one_shot_proc
+                # with kill_needed=True), then re-raise unchanged.
+                await asyncio.shield(self._finalize_one_shot_proc(proc, kill_needed=True))
+                raise
+            except asyncio.TimeoutError:
+                timed_out = True
+            except Exception as exc:
+                logger.debug("AT-SPI one-shot stream error: %s", exc)
+                if stream_error is None:
+                    stream_error = f"{type(exc).__name__}: {exc}"
+            # Every exit path (normal EOF, timeout, stream error, exception)
+            # reaps the child here; previously the action path leaked the
+            # process on the stream-error return.
+            await self._finalize_one_shot_proc(proc, kill_needed=bool(timed_out or stream_error is not None))
+            result["timed_out"] = timed_out
+            result["stream_error"] = stream_error
+            result["bad_line_count"] = bad_line_count
+            result["bad_line_error"] = (
+                f"unparsable_worker_lines: {bad_line_count} (first: {bad_line_preview!r})"
+                if bad_line_count
+                else None
+            )
+            result["returncode"] = getattr(proc, "returncode", None)
+            return result
+        finally:
+            # (R23) Unregister on EVERY exit (incl. cancellation re-raise
+            # above): the set holds only genuinely in-flight one-shots.
+            if _one_shot_pid is not None:
+                self._inflight_one_shot_pids_set().discard(_one_shot_pid)
 
     async def _run_one_shot_worker_with_meta(
         self,
@@ -1791,7 +1820,40 @@ class AtspiCollector:
                 "error_code": "worker_eof_partial",
                 "source": "atspi_text",
             }
-        if _records:
+        # (R23) A CLEANLY completed RPC — terminal `done` with `ok`, the
+        # traversal meta flattened into the frame (same口径 as collect's
+        # `done`), and no error/stream markers — makes even a 0-record /
+        # 0-text outcome a legitimate EMPTY result (empty windows such
+        # as Wine/Canvas expose no text nodes): return it directly and
+        # NEVER re-run collect() (previously that stacked up to three
+        # full traversals before the OCR fallback). Only an RPC failure
+        # (no `done`, `ok` false, stream error, EOF/timeout above) may
+        # fall through to the legacy payload/collect fallback below.
+        # A bare legacy `{"kind": "done", "ok": True}` with NO meta keys
+        # is not clean by this口径, so payload-only legacy workers keep
+        # their existing path.
+        _rpc_meta_keys = (
+            "app_count", "raw_count", "truncated", "traversal_truncated",
+            "visited_nodes", "max_visited_nodes", "max_nodes", "max_depth",
+            "max_raw_depth", "raw_depth_capped", "eff_depth_capped",
+            "raw_depth_pruned_count", "eff_depth_pruned_count",
+            "records_capped", "visited_capped", "child_truncated",
+            "child_truncated_count", "child_capped", "max_children_per_node",
+            "cycle_skipped", "frame_title_missing", "partial",
+            "partial_count", "text_truncated", "node_text_truncated",
+        )
+        _payload_dict = payload if isinstance(payload, dict) else {}
+        rpc_clean_done = bool(
+            any(k in _payload_dict for k in _rpc_meta_keys)
+            and _payload_dict.get("ok")
+            and _payload_dict.get("kind") in (None, "done")
+            and not _payload_dict.get("error_code")
+            and not _payload_dict.get("stream_error")
+            and not _payload_dict.get("bad_line_count")
+            and not _payload_dict.get("timed_out")
+            and not _payload_dict.get("drain_timed_out")
+        )
+        if _records or rpc_clean_done:
             # (R17, Item4; R19 wire contract) The serve worker streams
             # every node line into this parent's `_records` and its
             # `done` frame carries no `text_payload` at all. Assemble
@@ -1803,17 +1865,46 @@ class AtspiCollector:
             # payload a legacy worker still sends, which is ignored
             # whenever records are present).
             result = _text_segments_from_accessible(
-                _records, offset=offset, max_chars=max_chars
+                _records or [], offset=offset, max_chars=max_chars
             )
-            node_trunc = bool(result.get("text_truncated"))
-            return {
+            # (R23) Fold the RPC done meta into the result: per-node
+            # text truncation from the payload itself, and traversal
+            # truncation (caps/pruning) that the records alone cannot
+            # express — previously discarded entirely.
+            node_trunc = bool(
+                result.get("text_truncated")
+                or _payload_dict.get("text_truncated")
+                or _payload_dict.get("node_text_truncated")
+            )
+            try:
+                _child_trunc_count = int(_payload_dict.get("child_truncated_count") or 0)
+            except (TypeError, ValueError):
+                _child_trunc_count = 0
+            _traversal_trunc = bool(
+                _payload_dict.get("truncated")
+                or _payload_dict.get("traversal_truncated")
+                or _payload_dict.get("raw_depth_capped")
+                or _payload_dict.get("eff_depth_capped")
+                or _payload_dict.get("records_capped")
+                or _payload_dict.get("visited_capped")
+                or _payload_dict.get("child_truncated")
+                or _child_trunc_count > 0
+            )
+            clean_out: dict[str, Any] = {
                 **result,
                 "text_truncated": node_trunc,
                 "node_text_truncated": node_trunc,
-                "truncated": bool(result.get("truncated") or node_trunc),
+                "truncated": bool(result.get("truncated") or node_trunc or _traversal_trunc),
                 "timed_out": False,
                 "source": "atspi_text",
             }
+            if _payload_dict.get("partial"):
+                clean_out["partial"] = True
+                if _payload_dict.get("error_code"):
+                    clean_out["error_code"] = _payload_dict["error_code"]
+                elif _payload_dict.get("partial_count") is not None:
+                    clean_out["partial_count"] = _payload_dict["partial_count"]
+            return clean_out
         if isinstance(text_payload, dict) and text_payload.get("total_chars") is not None:
             node_trunc = bool(text_payload.get("text_truncated") or text_payload.get("node_text_truncated"))
             return {

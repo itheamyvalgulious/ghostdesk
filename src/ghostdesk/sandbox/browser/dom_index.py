@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from ghostdesk.sandbox.browser.eval import (
     INVISIBLE_CHARS_RE,
@@ -591,14 +591,38 @@ def _parse_dom_snapshot_info(
             ]
             _host: int | None = None
             if _sub_doc_url and _candidates:
-                _host = next(
-                    (
-                        h
-                        for h in _candidates
-                        if str((attrs_map.get(h) or {}).get("src") or "") == _sub_doc_url
-                    ),
-                    None,
-                )
+                # R23 item 7: host `src` attributes are frequently relative
+                # ("/quiz", "frame.html") while the sub-document URL is the
+                # resolved absolute URL, so exact string equality misses and
+                # the by-order fallback below misattributes the frame offset
+                # to the first iframe. Normalize with urljoin against the
+                # host node's own document URL (the main document for a
+                # top-level iframe; the containing sub-document for a nested
+                # one) and compare absolute URLs. Absolute `src` values pass
+                # through urljoin unchanged, and a cross-origin sub-document
+                # URL can never equal a same-origin joined src, so the
+                # same-origin gate above is unaffected. If normalization
+                # still matches nothing (or several hosts), the existing
+                # by-order fallback (`_candidates[0]`) is kept as-is.
+                def _host_src_matches_subdoc(_h: int) -> bool:
+                    _src = str((attrs_map.get(_h) or {}).get("src") or "")
+                    if not _src:
+                        return False
+                    if _src == _sub_doc_url:
+                        return True
+                    _host_doc = int(node_doc_map.get(_h, 0))
+                    _host_doc_urls = info.get("document_urls") or []
+                    _base_url = (
+                        str(_host_doc_urls[_host_doc])
+                        if 0 <= _host_doc < len(_host_doc_urls)
+                        else ""
+                    ) or _main_doc_url
+                    try:
+                        return urljoin(_base_url, _src) == _sub_doc_url
+                    except Exception:
+                        return False
+
+                _host = next((h for h in _candidates if _host_src_matches_subdoc(h)), None)
             if _host is None and _candidates:
                 _host = _candidates[0]
             if _host is not None:
@@ -700,6 +724,18 @@ class PageDomIndex:
     Strictly zero-JS: everything here is derived from DOMSnapshot node tree, computed styles,
     layout bounds, live input state (`inputValue` / `inputChecked`), attributes and text nodes.
     """
+
+    # R23 item 5: cap on full-traversal (`limit=None`) descendants memo
+    # entries per index (one snapshot lifetime). Without a cap, a large DOM
+    # queried from many ancestors caches one overlapping subtree tuple per
+    # ancestor — O(N x depth) retained ints. At the cap the bid is simply
+    # not cached (no eviction: the first entries keep their slots for this
+    # snapshot's lifetime) and `descendants()` recomputes on demand, so
+    # results are identical either way, only repeated walks differ.
+    _DESCENDANTS_CACHE_MAX_ENTRIES = 256
+    # Per-entry size guard: a single huge subtree tuple is also not memoized
+    # (the caller still receives the full list; it is just not retained).
+    _DESCENDANTS_CACHE_MAX_ENTRY_NODES = 4096
 
     def __init__(self, info: dict[str, Any]) -> None:
         self.info = info or {}
@@ -827,8 +863,14 @@ class PageDomIndex:
                 if child not in seen:
                     stack.append(child)
         if limit is None:
-            # Complete traversal (stack exhausted): safe to memoize in full.
-            self._descendants_cache[int(bid)] = tuple(out)
+            # Complete traversal (stack exhausted): safe to memoize in full,
+            # subject to the R23 item 5 caps (entry count + per-entry size).
+            # Over-cap results are returned uncached and recomputed per call.
+            if (
+                len(out) <= self._DESCENDANTS_CACHE_MAX_ENTRY_NODES
+                and len(self._descendants_cache) < self._DESCENDANTS_CACHE_MAX_ENTRIES
+            ):
+                self._descendants_cache[int(bid)] = tuple(out)
         return out
 
     def own_text(self, bid: int, max_len: int = 4000) -> str:
