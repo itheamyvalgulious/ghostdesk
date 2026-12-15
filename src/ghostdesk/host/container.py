@@ -445,7 +445,6 @@ class PodmanQuadletDriver(RuntimeDriver):
             # Optional wf-recorder 60s failure-replay ring buffer (PLAN 6.3); costs ~0.5 CPU core
             # while idle on headless sway, so it follows the host env and can be disabled.
             "GHOSTDESK_RING_RECORDER": os.environ.get("GHOSTDESK_RING_RECORDER", "1"),
-            "GHOSTDESK_ALLOW_JS_EVAL": "1" if env.allow_js_eval else "0",
             "GHOSTDESK_CHROME_RESTORE_ON_STARTUP": "1" if self.cfg.chrome_restore_on_startup else "0",
             **gpu_env,
         }
@@ -779,7 +778,6 @@ class ComposeDriver(RuntimeDriver):
             "GHOSTDESK_ACCEPT_LANGUAGE": meta["accept_language"],
             "GHOSTDESK_LANG": meta["lang"],
             "GHOSTDESK_TZ": meta["tz"],
-            "GHOSTDESK_ALLOW_JS_EVAL": "1" if env.allow_js_eval else "0",
             "GHOSTDESK_CHROME_RESTORE_ON_STARTUP": "1" if self.cfg.chrome_restore_on_startup else "0",
             "LANG": meta["lang"],
             "TZ": meta["tz"],
@@ -1049,7 +1047,6 @@ class LocalProcessDriver(RuntimeDriver):
             "GHOSTDESK_ACCEPT_LANGUAGE": meta["accept_language"],
             "GHOSTDESK_INPUTD_SOCK": str(wlr_sock),
             "GHOSTDESK_INPUTD_SOCKET": str(wlr_sock),
-            "GHOSTDESK_ALLOW_JS_EVAL": "1" if env.allow_js_eval else "0",
             "GHOSTDESK_CHROME_RESTORE_ON_STARTUP": "1" if self.cfg.chrome_restore_on_startup else "0",
             **build_gpu_env(effective_gpu),
             # R21: default to headless so sway starts on GPU-less /

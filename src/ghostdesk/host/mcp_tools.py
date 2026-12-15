@@ -434,16 +434,6 @@ async def _dispatch_mcp_tool_inner(
             # falling through grants nothing by itself. The bound env's
             # state gates only every other tool.
             if tool_name not in ("env_list", "env_select", "env_unlock"):
-                if tool_name == "env_select" and env is not None and not env.enabled:
-                    return _text_block(
-                        {
-                            "error": "env_disabled",
-                            "detail": f"Environment {env_name!r} is unavailable or disabled",
-                            "env": env_name,
-                            "hint": "Use env_list to see available environments or env_create to add one.",
-                        },
-                        is_error=True,
-                    )
                 return _text_block({"error": f"Environment {env_name!r} is unavailable or disabled"}, is_error=True)
 
     # --- Environment management tools (host-level, work across environments) ---
@@ -484,36 +474,10 @@ async def _dispatch_mcp_tool_inner(
 
     # --- Unified exclusive-lock gate (all non-env-management tools) ---
     # Lock gate stays FIRST (R4 order): a caller without the env lock gets
-    # env_not_locked/env_locked, never the js_eval refusal below.
+    # env_not_locked/env_locked.
     lock_block = _env_lock_gate(cfg, env_name, cid)
     if lock_block is not None:
         return lock_block
-
-    def _js_eval_disabled_block() -> dict[str, Any]:
-        return _text_block(
-            {
-                "ok": False,
-                "status": "error",
-                "error": "js_eval_disabled",
-                "error_code": "js_eval_disabled",
-                "env": env.name,
-                "allow_js_eval": False,
-                "hint": (
-                    "browser_eval is disabled for this environment. Enable it with "
-                    "env_create(allow_js_eval=true) or config.toml [envs.<name>] allow_js_eval=true "
-                    "and restart the env, or use the zero-JS track: "
-                    "observe(mode='markdown') + ui_find + batch_actions."
-                ),
-            },
-            is_error=True,
-        )
-
-    # `browser_eval` env gate runs BEFORE `reviewer.review()` (R14): in a
-    # disabled env, review() would hit the prompt-injection guard when
-    # injections are active and latch the desktop into needs_human,
-    # masking the real refusal. Disabled means disabled, directly.
-    if tool_name == "browser_eval" and not bool(env.allow_js_eval):
-        return _js_eval_disabled_block()
 
     active_reviewer = reviewer or SafetyReviewer(cfg)
     decision = await active_reviewer.review(tool_name, args)
@@ -587,15 +551,11 @@ async def _dispatch_mcp_tool_inner(
             is_error=False,
         )
 
-    # --- Phase 3 low-risk track: gated browser_eval (host switch layer) ---
+    # --- Phase 3 low-risk track: browser_eval (no JS content screening) ---
+    # Once the env exclusive lock (above) and the desktop ActionLock pass,
+    # the expression executes as-is; there is no allow_js_eval switch and
+    # no static JS review at any layer.
     if tool_name == "browser_eval":
-        # Host layer of the dual switch (sandbox daemon re-checks its env var).
-        # The env gate now runs before `review()` above (after the lock
-        # gate); this re-check is defensive only. The SafetyReviewer static
-        # JS screen already ran inside review(); either refusal returns
-        # before any daemon/CDP traffic.
-        if not bool(env.allow_js_eval):
-            return _js_eval_disabled_block()
         expression = str(args.get("expression") or "")
         if not expression.strip():
             return _text_block({"ok": False, "error": "expression is required", "error_code": "empty_expression"}, is_error=True)

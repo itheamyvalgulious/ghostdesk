@@ -436,7 +436,10 @@ def main(argv: list[str] | None = None) -> int:
                     "label": args.label,
                     "client_id": cid,
                     "client_secret": secret,
-                    "allowed_envs": allowed or [args.env],
+                    # R23: mirror `oauth.create_client`'s final stored
+                    # list (bound home env always first/included).
+                    "allowed_envs": [args.env]
+                    + [a for a in (allowed or []) if a != args.env],
                     "mcp_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/mcp",
                     "token_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/oauth/token",
                     "note": "client_secret is shown ONLY once and stored solely as a salted SHA-256 hash.",
@@ -476,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
                     "gpu_mode": env.gpu_mode,
                     "daemon_endpoint": f"{env.daemon_host}:{env.daemon_port}",
                     "vnc_port": env.vnc_port,
-                    "allow_js_eval": bool(env.allow_js_eval),
+                    "allow_js_eval": True,  # deprecated恒true: no JS gate (R26)
                     "lock": locks.get(env.name),
                 }
                 for env in sorted(cfg.envs.values(), key=lambda e: e.name)

@@ -6,9 +6,12 @@ Modeled on `Gemini-Task-Auto/daemon/reviewer.js` + `PLAN.md` §6.3 & §4.B.10:
 3. Optional OpenAI-compatible LLM reviewer (`call_llm_reviewer`) for medium/ambiguous confirmation steps,
    strictly **fail-closed** (`needs_human`) on API timeout, HTTP error, or JSON parse error.
 
-The static JS screen for `browser_eval` lives in `reviewer_js.py`
-(authoritative implementation; positioning documented there);
-`SafetyReviewer.review_js_expression` delegates to it.
+`browser_eval` is NOT content-screened: once the env exclusive lock and
+the desktop ActionLock (needs_human takeover) pass, the agent has full
+control of the browser and any JS expression executes as-is. The other
+reviewer rules below (credential-store block, network guard for
+terminal/type, prompt-injection guard for other tools, desktop-lock
+diagnostics) are unchanged.
 """
 
 from __future__ import annotations
@@ -242,70 +245,6 @@ def parse_llm_review_json(raw_text: str) -> dict[str, Any]:
             "steering_prompt": None,
         }
 
-# JS static review implementation (authoritative in reviewer_js.py).
-# Imported here -- after ReviewDecision / IPV4_TOKEN_RE above are defined --
-# because reviewer_js imports those two names from this module (late import
-# at its bottom) instead of duplicating them. Re-exported here so the
-# original reviewer import surface (names importable from this module) is
-# unchanged.
-from . import reviewer_js as _reviewer_js
-from .reviewer_js import (
-    _JS_COOKIE_DOT_RE,
-    _JS_COOKIE_BRACKET_RE,
-    _JS_COOKIE_STORE_RE,
-    _JS_COOKIE_PATTERNS,
-    _JS_STORAGE_RE,
-    _JS_PRIVATE_HOSTNAMES,
-    _JS_NETWORK_CALL_RE,
-    _JS_NESTED_EVAL_RE,
-    _JS_NEW_FUNCTION_RE,
-    _JS_BARE_FUNCTION_RE,
-    _JS_ALIAS_ASSIGN_RE,
-    _JS_WINDOW_CHAIN_ASSIGN_RE,
-    _JS_WINDOW_MEMBER_ASSIGN_RE,
-    _JS_BARE_FILENAME_EXTENSIONS,
-    _JS_ALIAS_REF_ASSIGN_RE,
-    _JS_IMAGE_ASSIGN_RE,
-    _JS_RESERVED_ALIAS_NAMES,
-    _JS_SET_ATTRIBUTE_NETWORK_ATTRS,
-    _JS_IPV6_TOKEN_RE,
-    _JS_HEX_IPV4_RE,
-    _JS_DEC_IPV4_RE,
-    _ip_blocked,
-    _is_private_ip_literal,
-    _js_normalize_optional_chaining,
-    _js_decode_escape,
-    _js_string_literal_contents,
-    _js_integer_ip_hit,
-    _js_private_literal_hit,
-    _js_string_literal_at,
-    _js_exact_string_literal_value,
-    _js_bracket_span,
-    _js_normalize_window_bracket_access,
-    _js_split_call_args,
-    _js_alias_map,
-    _js_assignment_rhs,
-    _judge_js_target_expression,
-    _js_regex_literal_end,
-    _js_regex_literal_starts,
-    _js_location_scheme_violation,
-    _js_mask_comments,
-    _js_mask_strings_and_comments,
-    _js_brace_span,
-    _js_chain_bases,
-    _js_destructured_property_names,
-    _js_named_member_violation,
-    _js_destructuring_violation,
-    _js_reflect_get_violation,
-    _js_navigator_bracket_violation,
-    _js_get_own_property_descriptor_violation,
-    _js_set_attribute_violation,
-    review_js_expression,
-    _review_js_open_call,
-    _classify_js_network_target,
-    review_browser_eval,
-)
-
 class SafetyReviewer:
     """Fail-closed high-risk action, SSRF, and Prompt-Injection interceptor."""
 
@@ -447,175 +386,6 @@ class SafetyReviewer:
     @property
     def has_active_injection_alert(self) -> bool:
         return len(self._injection_flags) > 0
-
-    # ------------------------------------------------------------------
-    # JS review wrappers: the implementation lives in reviewer_js.py
-    # (authoritative). These keep the original SafetyReviewer call surface
-    # (class constants, static/class/instance helpers) unchanged by
-    # delegating to the module-level functions there.
-    # ------------------------------------------------------------------
-
-    _JS_COOKIE_DOT_RE = _reviewer_js._JS_COOKIE_DOT_RE
-    _JS_COOKIE_BRACKET_RE = _reviewer_js._JS_COOKIE_BRACKET_RE
-    _JS_COOKIE_STORE_RE = _reviewer_js._JS_COOKIE_STORE_RE
-    _JS_COOKIE_PATTERNS = _reviewer_js._JS_COOKIE_PATTERNS
-    _JS_STORAGE_RE = _reviewer_js._JS_STORAGE_RE
-    _JS_PRIVATE_HOSTNAMES = _reviewer_js._JS_PRIVATE_HOSTNAMES
-    _JS_NETWORK_CALL_RE = _reviewer_js._JS_NETWORK_CALL_RE
-    _JS_NESTED_EVAL_RE = _reviewer_js._JS_NESTED_EVAL_RE
-    _JS_NEW_FUNCTION_RE = _reviewer_js._JS_NEW_FUNCTION_RE
-    _JS_BARE_FUNCTION_RE = _reviewer_js._JS_BARE_FUNCTION_RE
-    _JS_ALIAS_ASSIGN_RE = _reviewer_js._JS_ALIAS_ASSIGN_RE
-    _JS_WINDOW_CHAIN_ASSIGN_RE = _reviewer_js._JS_WINDOW_CHAIN_ASSIGN_RE
-    _JS_WINDOW_MEMBER_ASSIGN_RE = _reviewer_js._JS_WINDOW_MEMBER_ASSIGN_RE
-    _JS_BARE_FILENAME_EXTENSIONS = _reviewer_js._JS_BARE_FILENAME_EXTENSIONS
-    _JS_ALIAS_REF_ASSIGN_RE = _reviewer_js._JS_ALIAS_REF_ASSIGN_RE
-    _JS_IMAGE_ASSIGN_RE = _reviewer_js._JS_IMAGE_ASSIGN_RE
-    _JS_RESERVED_ALIAS_NAMES = _reviewer_js._JS_RESERVED_ALIAS_NAMES
-    _JS_SET_ATTRIBUTE_NETWORK_ATTRS = _reviewer_js._JS_SET_ATTRIBUTE_NETWORK_ATTRS
-    _JS_IPV6_TOKEN_RE = _reviewer_js._JS_IPV6_TOKEN_RE
-    _JS_HEX_IPV4_RE = _reviewer_js._JS_HEX_IPV4_RE
-    _JS_DEC_IPV4_RE = _reviewer_js._JS_DEC_IPV4_RE
-
-    @staticmethod
-    def _ip_blocked(ip: Any) -> bool:
-        return _reviewer_js._ip_blocked(ip)
-
-    @staticmethod
-    def _is_private_ip_literal(token: str) -> bool:
-        return _reviewer_js._is_private_ip_literal(token)
-
-    @staticmethod
-    def _js_normalize_optional_chaining(expression: str) -> str:
-        return _reviewer_js._js_normalize_optional_chaining(expression)
-
-    @staticmethod
-    def _js_decode_escape(text: str, i: int) -> tuple[str, int]:
-        return _reviewer_js._js_decode_escape(text, i)
-
-    @staticmethod
-    def _js_string_literal_contents(text: str) -> list[str]:
-        return _reviewer_js._js_string_literal_contents(text)
-
-    def _js_integer_ip_hit(self, text: str) -> str | None:
-        return _reviewer_js._js_integer_ip_hit(text)
-
-    def _js_private_literal_hit(self, expression: str) -> str | None:
-        return _reviewer_js._js_private_literal_hit(expression)
-
-    @staticmethod
-    def _js_string_literal_at(text: str) -> tuple[str, int] | None:
-        return _reviewer_js._js_string_literal_at(text)
-
-    @staticmethod
-    def _js_exact_string_literal_value(text: str) -> str | None:
-        return _reviewer_js._js_exact_string_literal_value(text)
-
-    @staticmethod
-    def _js_bracket_span(expr: str, bracket_idx: int) -> tuple[str, int] | None:
-        return _reviewer_js._js_bracket_span(expr, bracket_idx)
-
-    @classmethod
-    def _js_normalize_window_bracket_access(
-        cls, expr: str, window_bases: frozenset[str], dynamic_bases: frozenset[str] | None = None
-    ) -> tuple[str, str | None]:
-        return _reviewer_js._js_normalize_window_bracket_access(expr, window_bases, dynamic_bases)
-
-    @staticmethod
-    def _js_split_call_args(text: str) -> list[str]:
-        return _reviewer_js._js_split_call_args(text)
-
-    @classmethod
-    def _js_alias_map(cls, expr: str) -> dict[str, str]:
-        return _reviewer_js._js_alias_map(expr)
-
-    @staticmethod
-    def _js_assignment_rhs(expr: str, start: int) -> str:
-        return _reviewer_js._js_assignment_rhs(expr, start)
-
-    def _judge_js_target_expression(self, raw_target: str, rule_label: str) -> ReviewDecision | None:
-        return _reviewer_js._judge_js_target_expression(raw_target, rule_label)
-
-    @staticmethod
-    def _js_regex_literal_end(text: str, i: int) -> int | None:
-        return _reviewer_js._js_regex_literal_end(text, i)
-
-    @staticmethod
-    def _js_regex_literal_starts(text: str) -> set[int]:
-        return _reviewer_js._js_regex_literal_starts(text)
-
-    def _js_location_scheme_violation(
-        self, raw_target: str, rule_label: str
-    ) -> ReviewDecision | None:
-        return _reviewer_js._js_location_scheme_violation(raw_target, rule_label)
-
-    @staticmethod
-    def _js_mask_comments(expression: str) -> str:
-        return _reviewer_js._js_mask_comments(expression)
-
-    @staticmethod
-    def _js_mask_strings_and_comments(expression: str) -> str:
-        return _reviewer_js._js_mask_strings_and_comments(expression)
-
-    @staticmethod
-    def _js_brace_span(expr: str, brace_idx: int) -> tuple[str, int] | None:
-        return _reviewer_js._js_brace_span(expr, brace_idx)
-
-    @classmethod
-    def _js_chain_bases(
-        cls, chain: list[str], doc_aliases: list[str], window_aliases: frozenset[str]
-    ) -> tuple[bool, bool]:
-        return _reviewer_js._js_chain_bases(chain, doc_aliases, window_aliases)
-
-    @classmethod
-    def _js_destructured_property_names(cls, pattern: str) -> list[str]:
-        return _reviewer_js._js_destructured_property_names(pattern)
-
-    def _js_named_member_violation(self, prop: str, *, context: str) -> ReviewDecision | None:
-        return _reviewer_js._js_named_member_violation(prop, context=context)
-
-    def _js_destructuring_violation(
-        self, expr: str, doc_aliases: list[str], window_aliases: frozenset[str]
-    ) -> ReviewDecision | None:
-        return _reviewer_js._js_destructuring_violation(expr, doc_aliases, window_aliases)
-
-    def _js_reflect_get_violation(
-        self, expr: str, doc_aliases: list[str], window_aliases: frozenset[str]
-    ) -> ReviewDecision | None:
-        return _reviewer_js._js_reflect_get_violation(expr, doc_aliases, window_aliases)
-
-    def _js_navigator_bracket_violation(self, expr: str) -> ReviewDecision | None:
-        return _reviewer_js._js_navigator_bracket_violation(expr)
-
-    def _js_get_own_property_descriptor_violation(self, expr: str) -> ReviewDecision | None:
-        return _reviewer_js._js_get_own_property_descriptor_violation(expr)
-
-    def _js_set_attribute_violation(self, expr: str) -> ReviewDecision | None:
-        return _reviewer_js._js_set_attribute_violation(expr)
-
-    def review_js_expression(self, expression: Any) -> ReviewDecision:
-        return _reviewer_js.review_js_expression(expression)
-
-    def _review_js_open_call(
-        self,
-        expr: str,
-        call: re.Match[str],
-        *,
-        bare_global_open: bool = False,
-        window_aliases: frozenset[str] = frozenset(),
-        storage_aliases: frozenset[str] = frozenset(),
-    ) -> ReviewDecision | None:
-        return _reviewer_js._review_js_open_call(
-            expr, call, bare_global_open=bare_global_open,
-            window_aliases=window_aliases, storage_aliases=storage_aliases,
-        )
-
-    def _classify_js_network_target(self, target: str, rule_label: str) -> ReviewDecision | None:
-        return _reviewer_js._classify_js_network_target(target, rule_label)
-
-    # Backwards/eval-named alias used by host dispatch docs.
-    def review_browser_eval(self, expression: Any) -> ReviewDecision:
-        return _reviewer_js.review_browser_eval(expression)
 
     def _check_urls_and_ips_in_text(self, text: str) -> ReviewDecision | None:
         for url in URL_EXTRACT_RE.findall(text):
@@ -895,14 +665,6 @@ class SafetyReviewer:
                             rule_id=rule_id,
                         )
 
-        # `browser_eval` static JS review is always enforced (like NetworkGuard
-        # above), even when the optional reviewer is toggled off: cookie/storage
-        # access and private/non-same-origin network targets must never reach CDP.
-        if tool_name == "browser_eval":
-            js_decision = self.review_js_expression(args.get("expression"))
-            if js_decision.verdict != "approve":
-                return js_decision
-
         if not self.cfg.reviewer_enabled:
             return ReviewDecision(verdict="approve", risk_level="low", reason="reviewer_disabled")
 
@@ -947,7 +709,6 @@ class SafetyReviewer:
             "clipboard_get",
             "browser_open",
             "browser_nav",
-            "browser_eval",
             "ui_action",
             "click",
             "type",

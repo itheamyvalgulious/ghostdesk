@@ -247,7 +247,15 @@ def create_client(
     client_id = f"{env_name}-{secrets.token_hex(4)}"
     secret = secrets.token_urlsafe(32)
     salt = secrets.token_hex(16)
-    allowed = _decode_allowed_envs(list(allowed_envs or []), fallback_env=env_name)
+    decoded = _decode_allowed_envs(list(allowed_envs or []), fallback_env=env_name)
+    # R23: the bound home env is ALWAYS included (first, order-preserving
+    # dedup): `--env default --allow-env worker1` previously stored only
+    # ["worker1"], and the freshly issued token then had no right to
+    # `env_select default` -- its own bound env -- locking the client
+    # out of the very environment it was issued for. ("*" stays in the
+    # list verbatim alongside home; the `ALL_ENVS in allowed` checks
+    # keep their unrestricted meaning.)
+    allowed = [env_name] + [a for a in decoded if a != env_name]
     conn = _db(cfg)
     try:
         conn.execute(

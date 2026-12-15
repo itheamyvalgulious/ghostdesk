@@ -186,14 +186,24 @@ def _profile_occupancy(
     ):
         occupants.append(cfg.default_env)
         occupants.sort()
+    # R23: a target that is not a single path component (contains `/`
+    # or `\`, or is `.`/`..`/empty) is never a legitimate profile name:
+    # `profiles_dir / target_profile` would escape the profiles root.
+    # Fail closed instead of skipping the disk check (the old guard
+    # returned no occupants / no orphan, so the `env_create` hijack
+    # gate waved e.g. "../x" through to `create_env`'s mkdir): report
+    # it as occupied/orphaned so every gate refuses it. The sentinel
+    # occupant only marks "occupied"; no caller exposes the list.
+    if (
+        not target_profile
+        or target_profile in (".", "..")
+        or "/" in target_profile
+        or "\\" in target_profile
+    ):
+        return (occupants or ["\x00invalid-profile"], True, False)
     disk_orphan = False
     exists = False
-    if (
-        cfg.profiles_dir is not None
-        and "/" not in target_profile
-        and "\\" not in target_profile
-        and target_profile not in (".", "..", "")
-    ):
+    if cfg.profiles_dir is not None:
         profile_dir = cfg.profiles_dir / target_profile
         try:
             exists = profile_dir.is_dir()
@@ -525,7 +535,7 @@ async def handle_env_list(
                 "control_mode": health.get("control_mode") if health else None,
                 "clients_bound": sum(1 for c in clients if c["env"] == name),
                 "is_current": name == env_name,
-                "allow_js_eval": bool(item.allow_js_eval),
+                "allow_js_eval": True,  # deprecated恒true: no JS gate (see config.py)
                 "lock": locks.get(name),
             }
         )
@@ -572,29 +582,12 @@ async def handle_env_create(
         if reload_err is not None:
             return _text_block(reload_err, is_error=True)
 
-        def _js_eval_lock_refusal(current_allow_js_eval: bool) -> dict[str, Any]:
-            return _text_block(
-                {
-                    "error": "allow_js_eval_change_requires_lock",
-                    "env": name,
-                    "requested_allow_js_eval": bool(args.get("allow_js_eval")),
-                    "current_allow_js_eval": bool(current_allow_js_eval),
-                    "hint": (
-                        "Rewriting allow_js_eval on an existing environment requires holding its "
-                        "exclusive lock: pass agent_name+purpose to pre-lock in this call, or "
-                        "present the holder lock_token from env_select/env_create. Omit "
-                        "allow_js_eval to leave the policy unchanged."
-                    ),
-                },
-                is_error=True,
-            )
-
         # --- Privilege gate for pre-existing envs: BEFORE any mutation ---
         # `cfg.get_env` mirrors `create_env` existence semantics (incl. the
         # auto-materialized default env). A caller outside `allowed_envs`
         # (stdio/local-stdio exempt, via `_env_access_denied_block`) must not
         # touch an existing env at all: no `add_allowed_env` self-grant, no
-        # `allow_js_eval` rewrite, no lock, no start.
+        # no lock, no start.
         pre_existing = cfg.get_env(name)
         pre_lock = _env_lock.get_lock(cfg, name)
         if pre_existing is not None:
@@ -625,7 +618,7 @@ async def handle_env_create(
             # holds "*"), so operator profile reuse is unchanged. The
             # refusal happens before any mutation: no env creation, no
             # save, no `add_allowed_env` grant, no lock, no
-            # `allow_js_eval` rewrite, no start. The refusal never names
+            # no start. The refusal never names
             # an occupying env: `env_list` already hides allowed-outside
             # env names from restricted clients, so returning one here
             # would leak them.
@@ -670,19 +663,9 @@ async def handle_env_create(
         # resurrecting a name that still carries a residual foreign lock row).
         if pre_lock is not None and str(pre_lock["client_id"]) != cid:
             return _env_locked_block(name, pre_lock)
-        if pre_existing is not None and "allow_js_eval" in args:
-            # Rewriting the JS-eval policy of an existing env requires holding
-            # its lock: a valid holder `lock_token` presented now, or a lock
-            # this very call is about to acquire (agent/purpose pre-lock on an
-            # unlocked env -- the rewrite itself is deferred until after that
-            # acquisition succeeds below). Anything else refuses the rewrite
-            # outright instead of silently ignoring it.
-            holds_with_token = bool(supplied_lock_token) and (
-                _env_lock.verify_token(cfg, name, supplied_lock_token, client_id=cid) is not None
-            )
-            will_prelock = bool(agent_name and purpose and pre_lock is None)
-            if not (holds_with_token or will_prelock):
-                return _js_eval_lock_refusal(bool(pre_existing.allow_js_eval))
+        # `allow_js_eval` is deprecated/no-op (R26): accepted for backwards
+        # compatibility and落盘 below, but it gates nothing — no lock is
+        # required to rewrite the stored field on an existing env.
         try:
             target, created = cfg.create_env(
                 name,
@@ -730,18 +713,8 @@ async def handle_env_create(
                 )
 
         if not created and "allow_js_eval" in args:
-            # Deferred existing-env rewrite: holder status must be proven *now*
-            # -- this call just acquired/renewed the lock, or a valid holder
-            # token was presented. If the lock was released/changed since the
-            # pre-check, refuse rather than rewriting on stale authority.
-            holds_now = lock_res is not None and bool(lock_res.get("ok"))
-            if not holds_now and supplied_lock_token:
-                holds_now = (
-                    _env_lock.verify_token(cfg, target.name, supplied_lock_token, client_id=cid)
-                    is not None
-                )
-            if not holds_now:
-                return _js_eval_lock_refusal(bool(target.allow_js_eval))
+            # Deprecated/no-op field落盘 (see above): stored for backwards
+            # compatibility only; it no longer gates browser_eval anywhere.
             target.allow_js_eval = bool(args.get("allow_js_eval"))
             cfg.save()
 
@@ -756,7 +729,7 @@ async def handle_env_create(
         "daemon_endpoint": f"{target.daemon_host}:{target.daemon_port}",
         "vnc_port": target.vnc_port,
         "workspace": str(target.workspace_dir),
-        "allow_js_eval": bool(target.allow_js_eval),
+        "allow_js_eval": True,  # deprecated恒true: no JS gate (see config.py)
     }
     if lock_res is not None:
         result.update(_lock_payload(lock_res))
@@ -1461,7 +1434,62 @@ async def handle_env_delete(
     lock_release: dict[str, Any] = {"ok": True, "was_locked": False, "released": False}
     deletion_done = False
     try:
-        purge = await (purge_runtime or purge_env_runtime)(cfg, target)
+        try:
+            purge = await (purge_runtime or purge_env_runtime)(cfg, target)
+        except asyncio.CancelledError:
+            # Cancellation is not a deletion failure to compensate: it
+            # propagates (the retained claim/lock expires by TTL).
+            raise
+        except Exception as exc:
+            # R23: a raising purge (e.g. `driver.down` raised inside
+            # `purge_env_runtime`) previously escaped this handler with
+            # no structured reply, stranding the delete claim to its
+            # 300s TTL with no token returned. Mirror `env_stop`'s
+            # exception口径: atomically clear *our own* claim
+            # (client+token re-verified inside `clear_delete_claim`, so
+            # a lock someone else now holds is never touched) and
+            # answer `env_delete_failed`; if the clear did not release
+            # it, return the live claim_token so the caller can re-arm
+            # it on retry or clear it via `env_unlock`. In held mode
+            # the caller's real lock is NOT released.
+            claim_cleared_exc = bool(_clear_claim().get("released"))
+            detail_exc = _scrub_token_text(
+                str(exc), token, claim_token, target.daemon_token, cfg.daemon_token
+            )[:300]
+            return _text_block(
+                {
+                    "ok": False,
+                    "error": "env_delete_failed",
+                    "detail": detail_exc,
+                    "env": target_name,
+                    "lock_mode": lock_mode,
+                    "claim_released": claim_cleared_exc,
+                    "claim_token": (
+                        claim_token
+                        if lock_mode == "claim" and claim_token and not claim_cleared_exc
+                        else None
+                    ),
+                    "hint": (
+                        "The purge raised an exception; the delete claim was "
+                        "cleared, so retry env_delete immediately (no claim "
+                        "token or TTL wait needed)."
+                        if lock_mode == "claim" and claim_cleared_exc
+                        else (
+                            "The purge raised an exception and the delete "
+                            "claim could not be cleared; retry env_delete "
+                            "presenting this claim_token (as lock_token or "
+                            "claim_token) to re-arm it, or clear the residual "
+                            "claim with env_unlock."
+                            if lock_mode == "claim"
+                            else "The purge raised an exception; your real env "
+                            "lock was retained (not released) -- retry "
+                            "env_delete with the same lock_token or release "
+                            "it with env_unlock."
+                        )
+                    ),
+                },
+                is_error=True,
+            )
         if not purge.get("down_ok"):
             return _text_block(
                 {

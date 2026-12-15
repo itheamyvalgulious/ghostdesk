@@ -502,12 +502,12 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "browser_eval",
         "description": (
-            "Low-risk JS escape hatch, DISABLED unless this env sets allow_js_eval=true (env_create or "
-            "config.toml [envs.<name>]). When enabled, evaluates `expression` in an isolated world "
-            "(Page.createIsolatedWorld, never Runtime.enable) unless world='main'. Static SafetyReviewer "
-            "screen blocks document.cookie, localStorage/sessionStorage access, private/loopback literals, "
-            "and non-relative/dynamic fetch/WebSocket/XHR targets. Result is untrusted-isolated and capped "
-            "at 12KB. When disabled, use the zero-JS track: observe(mode='markdown') + ui_find + batch_actions."
+            "Evaluates `expression` in an isolated world "
+            "(Page.createIsolatedWorld, never Runtime.enable) unless world='main'. "
+            "There is no JS content screening or allow_js_eval switch: once the env "
+            "exclusive lock and the desktop ActionLock (needs_human takeover) pass, "
+            "the agent has full browser control and any expression executes as-is. "
+            "Result is untrusted-isolated and capped at 12KB."
         ),
         "inputSchema": _schema(
             {
@@ -632,7 +632,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "env_list",
         "description": (
             "List sandbox environments visible to this MCP client (filtered by its `allowed_envs`; local stdio sees all), "
-            "their ports/GPU/profile, daemon reachability, exclusive lock owner (`lock`), and JS-eval policy. Never returns secrets."
+            "their ports/GPU/profile, daemon reachability, and exclusive lock owner (`lock`). Never returns secrets."
         ),
         "inputSchema": _schema({}),
     },
@@ -641,9 +641,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Create a new isolated sandbox environment (separate container, Chrome profile, workspace, auto-assigned daemon/VNC ports) "
             "and optionally start it now. Pass `agent_name` + `purpose` together to take the exclusive lock before startup and receive "
-            "a one-time `lock_token`; `allow_js_eval=true` enables the low-risk isolated-world eval track for this env. "
-            "On an already-existing env the caller must be within its `allowed_envs` (no auto-grant), and rewriting "
-            "`allow_js_eval` additionally requires holding the env lock (pre-lock with `agent_name`+`purpose`, or present `lock_token`)."
+            "a one-time `lock_token`. "
+            "On an already-existing env the caller must be within its `allowed_envs` (no auto-grant)."
         ),
         "inputSchema": _schema(
             {
@@ -656,11 +655,11 @@ TOOLS: list[dict[str, Any]] = [
                 "purpose": {"type": "string", "description": "Short human-readable reason for holding the lock (pair with agent_name)."},
                 "allow_js_eval": {
                     "type": "boolean",
-                    "description": "Enable isolated-world `browser_eval` for this environment (default: false). On an existing env, requires holding its lock.",
+                    "description": "Deprecated/no-op: accepted for backwards compatibility only; `browser_eval` is not gated by it (default: false).",
                 },
                 "lock_token": {
                     "type": "string",
-                    "description": "Existing lock token; required (with the holder client) to rewrite `allow_js_eval` on an existing locked-by-you env, or to renew while pre-locking.",
+                    "description": "Existing lock token; required (with the holder client) to renew while pre-locking.",
                 },
                 "lock_ttl": {
                     "type": "integer",
@@ -719,6 +718,10 @@ TOOLS: list[dict[str, Any]] = [
             {
                 "env": {"type": "string", "description": "Environment to stop."},
                 "lock_token": {"type": "string", "description": "Required when the environment is locked."},
+                "claim_token": {
+                    "type": "string",
+                    "description": "Optional retry credential: the claim_token from a previous failed env_stop response; re-arms this client's retained stop-claim (same client only). Accepted alongside/as `lock_token`.",
+                },
                 "release_lock": {"type": "boolean", "description": "Release the lock after a successful stop (default: true)."},
             },
             ["env"],
@@ -741,6 +744,10 @@ TOOLS: list[dict[str, Any]] = [
                 "lock_token": {
                     "type": "string",
                     "description": "Holder lock token from env_select/env_create; required only when the env is locked (omit when unlocked).",
+                },
+                "claim_token": {
+                    "type": "string",
+                    "description": "Optional retry credential: the claim_token from a previous failed env_delete response; re-arms this client's retained delete-claim or cleans it up (same client only). Accepted alongside/as `lock_token`.",
                 },
             },
             ["env", "confirm"],

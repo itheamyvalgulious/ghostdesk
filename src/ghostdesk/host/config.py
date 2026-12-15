@@ -237,8 +237,9 @@ class SandboxEnvConfig:
     lang: str = "zh_CN.UTF-8"
     tz: str = "Asia/Shanghai"
     proxy: str | None = None
-    # Low-risk escape hatch for the isolated-world `browser_eval` track (Phase 3).
-    # Defaults to zero JS execution; can be enabled per environment.
+    # Deprecated/no-op (R26): parsed and persisted only so old config files
+    # containing this key keep loading. `browser_eval` is not gated by it
+    # at any layer (host or daemon); externally reported values are恒true.
     allow_js_eval: bool = False
 
     def __post_init__(self) -> None:
@@ -620,6 +621,19 @@ class GhostDeskConfig:
             raise ValueError(
                 f"Invalid environment name {name!r}: use 1-32 chars of [a-z0-9][a-z0-9_-]*"
             )
+        # R23: the profile becomes a single path component under
+        # `profiles_dir` below (`(profiles_dir / env.profile).mkdir(...)`),
+        # so it must be a single-component slug — the same口径 as
+        # `profiles._validate_slug` (`SAFE_NAME_RE` + no `..`). A value
+        # like "/tmp/pwn", "../x" or "a/b" would otherwise escape
+        # `profiles_dir` and create directories at attacker-chosen
+        # locations. Reject before any directory is created (and before
+        # the existing-env early return, so a malicious profile never
+        # rides along on an idempotent retry). Lazy import: `profiles`
+        # imports this module, so a top-level import would be circular.
+        from .profiles import _validate_slug  # noqa: PLC0415
+
+        profile = _validate_slug(profile or name, kind="profile")
         existing = self.get_env(name)
         if existing is not None:
             return existing, False
