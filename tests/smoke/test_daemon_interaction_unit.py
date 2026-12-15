@@ -6443,3 +6443,250 @@ def test_native_markdown_collect_reuse_pagination():
     assert snap.meta["text"]["next_offset"] == 6
     assert "Alpha " in snap.compact_table
 
+
+# ---------------------------------------------------------------------------
+# 17. r23 daemon 修复项：near_text 空快照锚点、desktop_locked 六处统一口径、
+#     batch 尾验 HITL 顶层字段、verify=none title None、AT-SPI 一次性子进程跟踪
+# ---------------------------------------------------------------------------
+
+
+def test_click_near_text_with_empty_latest_snapshot_uses_fresh():
+    # (r23) latest is None (e.g. a superseded observe never installed) and
+    # the fresh observe returned by the resolution fallback is the search
+    # snapshot: near_text anchors must come from THAT snapshot, not crash
+    # on `self.latest_snapshot.elements`.
+    rt = _bare_daemon(windows=[_native_win()])
+    els = [
+        _el(ref="@e1", role="radio", name="False", bbox=(100, 100, 40, 20), handle={"group_title": "Question 1"}),
+        _el(ref="@e2", role="radio", name="False", bbox=(100, 300, 40, 20), handle={"group_title": "Question 2"}),
+    ]
+    fresh = _snapshot(rt, els)
+    rt.latest_snapshot = None
+
+    async def _fake_observe(mode="auto", **kwargs):
+        return fresh
+
+    rt.observe = _fake_observe  # type: ignore[method-assign]
+    _bbox, _xy, matched = asyncio.run(rt._resolve_target(text="False", near_text="Question 2"))
+    assert matched is not None and matched.ref == "@e2"
+    assert rt.latest_snapshot is None  # superseded fresh snap not installed
+
+
+def test_desktop_locked_result_field_set_consistent_across_six_sites(monkeypatch):
+    # (r23) All six hand-assembled desktop_locked rejections now route
+    # through `_desktop_locked_result()`: identical critical field set and
+    # values (batch wait steps only add step/action/wait_ms/waited_ms).
+    monkeypatch.setenv("GHOSTDESK_ALLOW_JS_EVAL", "1")
+    locked_dicts: list[dict[str, Any]] = []
+
+    def _assert_locked(d: dict[str, Any], label: str):
+        locked_dicts.append(d)
+        for key in ("ok", "status", "error_code", "error", "reason", "needs_human", "control_mode", "verify"):
+            assert key in d, (label, key, sorted(d))
+        assert d["ok"] is False, label
+        assert d["status"] == "needs_human", label
+        assert d["error_code"] == "desktop_locked", label
+        assert d["needs_human"] is True, label
+        assert d["control_mode"] == "needs_human", label
+        assert d["reason"] and d["reason"] == d["error"], label
+        assert d["verify"]["needs_human"] is True, label
+        assert d["verify"]["url_before"] is None and d["verify"]["url_after"] is None, label
+        assert d["desktop_locked_by_previous_event"] is True, label
+
+    class _EvalBrowser:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        async def browser_eval(self, expression, world="isolated", timeout_s=10.0):
+            self.calls.append(expression)
+            return {"ok": True, "value": 1}
+
+    # Site 1: browser_eval pre-acquire lock check.
+    rt = _bare_daemon(windows=[_native_win()])
+    ev = _EvalBrowser()
+    rt.browser = ev
+    rt.action_lock.set_mode("needs_human", reason="operator grabbed")
+    _assert_locked(asyncio.run(rt.browser_eval("1+1")), "browser_eval_pre")
+    assert ev.calls == []
+
+    # Site 2: browser_eval in-serial re-check (lock engages while queued).
+    rt = _bare_daemon(windows=[_native_win()])
+    ev = _EvalBrowser()
+    rt.browser = ev
+
+    async def _eval_queued():
+        async with rt.action_lock.serial_lock:
+            task = asyncio.create_task(rt.browser_eval("1+1"))
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            rt.action_lock.set_mode("needs_human", reason="operator grabbed")
+        return await asyncio.wait_for(task, timeout=5)
+
+    _assert_locked(asyncio.run(_eval_queued()), "browser_eval_in_serial")
+    assert ev.calls == []
+
+    # Site 3: execute_action pre-acquire lock check.
+    rt = _bare_daemon(windows=[_native_win()])
+    rt.action_lock.set_mode("needs_human", reason="operator grabbed")
+    _assert_locked(asyncio.run(rt.execute_action("press", {"keys": "Enter"})), "execute_action_pre")
+    assert rt.input_client.press_attempts == 0
+
+    # Site 4: execute_action in-serial re-check (lock engages while queued).
+    rt = _bare_daemon(windows=[_native_win()])
+
+    async def _action_queued():
+        async with rt.action_lock.serial_lock:
+            task = asyncio.create_task(rt.execute_action("press", {"keys": "Enter"}))
+            await asyncio.sleep(0.05)
+            assert not task.done()
+            rt.action_lock.set_mode("needs_human", reason="operator grabbed")
+        return await asyncio.wait_for(task, timeout=5)
+
+    _assert_locked(asyncio.run(_action_queued()), "execute_action_in_serial")
+    assert rt.input_client.press_attempts == 0
+
+    # Site 5: batch wait step, lock already engaged before the wait starts.
+    rt = _bare_daemon(windows=[_native_win()])
+    rt.input_client.on_press = lambda: rt.action_lock.set_mode("needs_human", reason="operator grabbed")
+    out = asyncio.run(
+        rt.execute_batch(
+            [{"action": "press", "keys": "Enter"}, {"action": "wait", "ms": 50}, {"action": "press", "keys": "x"}],
+            verify="none",
+            stop_on_error=False,
+        )
+    )
+    wait_pre = out["results"][1]
+    _assert_locked(wait_pre, "batch_wait_pre")
+    assert wait_pre["action"] == "wait" and wait_pre["step"] == 1
+    assert wait_pre["wait_ms"] == 50 and wait_pre["waited_ms"] == 0
+    assert out["executed"] == 2
+
+    # Site 6: batch wait step, lock engages mid-wait.
+    rt = _bare_daemon(windows=[_native_win()])
+
+    async def _wait_midway():
+        task = asyncio.create_task(
+            rt.execute_batch(
+                [{"action": "wait", "ms": 5000}, {"action": "press", "keys": "Enter"}],
+                verify="none",
+                stop_on_error=False,
+            )
+        )
+        await asyncio.sleep(0.35)
+        rt.action_lock.set_mode("needs_human", reason="operator grabbed")
+        return await asyncio.wait_for(task, timeout=5)
+
+    out = asyncio.run(_wait_midway())
+    wait_mid = out["results"][0]
+    _assert_locked(wait_mid, "batch_wait_mid")
+    assert wait_mid["action"] == "wait" and wait_mid["step"] == 0
+    assert wait_mid["wait_ms"] == 5000 and 0 < wait_mid["waited_ms"] < 5000
+
+    # Field-set consistency: sites 1-4 identical; sites 5-6 only add the
+    # wait-step bookkeeping keys on top of the same locked base.
+    base_keys = set(locked_dicts[0])
+    for d in locked_dicts[1:4]:
+        assert set(d) == base_keys, (sorted(d), sorted(base_keys))
+    for d in locked_dicts[4:6]:
+        assert set(d) == base_keys | {"step", "action", "wait_ms", "waited_ms"}
+
+
+def test_batch_tail_verify_hitl_top_level_fields_r23():
+    # (r23) Tail verify actually RUNS and flags HITL (distinct from the
+    # r17/r20 tail-skip cases): top-level needs_human/status sync, lock
+    # diagnostics present, completed steps preserved, no skip meta.
+    rt = _bare_daemon(windows=[_native_win()])
+    rt.verify_engine.post_result = VerifyResult(
+        settled=True,
+        changed=True,
+        needs_human=True,
+        needs_human_reason="captcha wall",
+        url_before="https://a.test/",
+        url_after="https://a.test/captcha",
+    )
+    out = asyncio.run(
+        rt.execute_batch(
+            [{"action": "press", "keys": "Enter"}, {"action": "press", "keys": "Tab"}],
+            verify="end",
+            stop_on_error=False,
+        )
+    )
+    assert rt.verify_engine.verify_calls == 1
+    assert out["executed"] == 2
+    assert [r["ok"] for r in out["results"]] == [True, True]
+    assert out["ok"] is False
+    assert out["status"] == "needs_human"
+    assert out["needs_human"] is True
+    assert out["reason"] == "captcha wall"
+    assert out["needs_human_reason"] == "captcha wall"
+    assert out["control_mode"] == "needs_human"
+    assert out["lock_origin"] == "daemon:batch_verify_hitl"
+    assert out["desktop_locked_by_previous_event"] is True
+    assert out["locked_since"] is not None
+    assert out["verify"]["needs_human"] is True
+    assert out["verify"]["needs_human_reason"] == "captcha wall"
+    _meta = out.get("meta") if isinstance(out.get("meta"), dict) else {}
+    assert _meta.get("verify_skipped") is not True
+    assert out.get("verify_skipped_lock_aborted") is not True
+
+
+def test_verify_none_title_stays_none_r23():
+    # (r23) verify=none publishes the engine's None-unknown title口径
+    # (null in the receipt), never the fake empty string.
+    rt = _bare_daemon(windows=[_native_win()])
+    out = asyncio.run(rt.execute_action("press", {"keys": "Enter", "verify": "none"}))
+    assert out["ok"] is True
+    assert out["verify"]["title_before"] is None
+    assert out["verify"]["title_after"] is None
+    assert out["verify"]["url_before"] is None
+    assert out["verify"]["url_after"] is None
+
+
+def test_tracked_child_pids_includes_atspi_one_shot_inflight_r23():
+    # (r23) The AT-SPI collector's in-flight one-shot pid set is folded
+    # into the daemon tracked set (register/unregister aligned with the
+    # collector attribute), and the subreaper's fake waitpid only ever
+    # reaps untracked orphans — tracked one-shot pids are spared.
+    import builtins as _builtins
+
+    rt = _bare_daemon(windows=[_native_win()])
+    collector = SimpleNamespace(_inflight_one_shot_pids={880001, 880002})
+    rt.atspi = collector
+    tracked = rt._tracked_child_pids()
+    assert 880001 in tracked and 880002 in tracked
+
+    collector._inflight_one_shot_pids.discard(880002)
+    tracked = rt._tracked_child_pids()
+    assert 880001 in tracked and 880002 not in tracked
+
+    my_pid = os.getpid()
+    tracked_pid, orphan_pid, running_pid = 880001, 880003, 880004
+    stats = {
+        tracked_pid: f"{tracked_pid} (fake) Z {my_pid} 0 0\n",
+        orphan_pid: f"{orphan_pid} (fake) Z {my_pid} 0 0\n",
+        running_pid: f"{running_pid} (fake) R {my_pid} 0 0\n",
+    }
+    real_open = _builtins.open
+    real_listdir = os.listdir
+    waitpid_calls: list[int] = []
+
+    def _fake_open(path, *args, **kwargs):
+        text = str(path)
+        if text.startswith("/proc/") and text.endswith("/stat"):
+            pid = int(text.split("/")[2])
+            return io.StringIO(stats[pid])
+        return real_open(path, *args, **kwargs)
+
+    def _fake_waitpid(pid, options):
+        waitpid_calls.append(int(pid))
+        return (0, 0)
+
+    orig_open, orig_listdir, orig_waitpid = _builtins.open, os.listdir, os.waitpid
+    _builtins.open, os.waitpid = _fake_open, _fake_waitpid
+    os.listdir = lambda path="/proc": [str(p) for p in stats] if str(path) == "/proc" else real_listdir(path)  # type: ignore[assignment]
+    try:
+        rt._reap_reparented_zombies()
+    finally:
+        _builtins.open, os.listdir, os.waitpid = orig_open, orig_listdir, orig_waitpid
+    assert waitpid_calls == [orphan_pid]
+

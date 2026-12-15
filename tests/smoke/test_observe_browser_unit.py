@@ -1702,9 +1702,12 @@ def test_fusion_multi_doc_colliding_bid_candidates_not_deduped() -> None:
     assert frame_el.backend_handle["realBackendNodeId"] == 50
     assert frame_el.backend_handle["docIndex"] == 1
     assert frame_el.backend_handle["sessionId"] == "sid-main"
-    # Both fetches keyed by real bid 50 on the call session (no distinct
-    # frame session resolvable for the same-origin sub-document).
-    assert sorted(fake.box_calls) == [("sid-main", 50), ("sid-main", 50)]
+    # R23 item 4: the doc-0 candidate now reuses its DOMSnapshot layout box
+    # (no live fetch); only the doc-1 (sub-document) candidate fetches live,
+    # keyed by real bid 50 on the call session (no distinct frame session
+    # resolvable for the same-origin sub-document).
+    assert main_el.bbox_viewport == [10, 10, 220, 28]
+    assert sorted(fake.box_calls) == [("sid-main", 50)]
     assert coverage["fusion_multi_doc_candidates"] == 1
     assert any("sub-document" in w for w in coverage["fusion_box_warnings"])
 
@@ -1748,13 +1751,16 @@ def test_fusion_same_bid_boxes_resolved_per_frame_session() -> None:
     by_name = {e.name: e for e in elements}
     assert set(by_name) == {"Main action", "Frame action"}
     main_el, frame_el = by_name["Main action"], by_name["Frame action"]
-    assert main_el.bbox_viewport == [10, 10, 220, 28]
+    # R23 item 4: the main-frame candidate reuses its snapshot layout box
+    # [10, 10, 200, 30] (no live fetch); the foreign-frame candidate still
+    # fetches live on its own session and keeps its own box.
+    assert main_el.bbox_viewport == [10, 10, 200, 30]
     assert frame_el.bbox_viewport == [300, 220, 200, 30]
     assert main_el.backend_handle["backendNodeId"] == 50
     assert frame_el.backend_handle["backendNodeId"] == 50
     assert main_el.backend_handle["sessionId"] == "sid-main"
     assert frame_el.backend_handle["sessionId"] == "sid-sub"
-    assert sorted(fake.box_calls) == [("sid-main", 50), ("sid-sub", 50)]
+    assert sorted(fake.box_calls) == [("sid-sub", 50)]
     assert coverage["fusion_box_warnings"] == []
 
 def test_fusion_hidden_proxy_binds_only_its_frame_candidate_on_bid_collision() -> None:
@@ -1869,7 +1875,10 @@ def test_fusion_hidden_proxy_binds_only_its_frame_candidate_on_bid_collision() -
     assert synthetic_label not in {
         int(e.backend_handle["backendNodeId"]) for e in elements
     }
-    assert sorted(fake.box_calls) == [("sid-main", 20), ("sid-sub", 20)]
+    # R23 item 4: the main-session candidate's box came from its snapshot
+    # layout rect (identical [10, 40, 200, 24]); only the foreign-session
+    # candidate fetched live.
+    assert sorted(fake.box_calls) == [("sid-sub", 20)]
 
 def test_subdocument_without_scrollrect_warns_scroll_treated_as_zero() -> None:
     """Item-4 low-cost annotation: a sub-document with no HTML/BODY
@@ -5283,4 +5292,477 @@ def test_ui_find_selector_matches_synthetic_internal_via_real_bid() -> None:
     assert element is not None
     assert (element.backend_handle or {}).get("docIndex") == 1
     assert "Runtime.enable" not in fake.sent_methods_log
+
+
+# ============================================================================
+# R23: same-origin iframe prepare double-offset / snapshot-first fusion boxes /
+# descendants cache cap / relative iframe src matching
+# ============================================================================
+
+class _IframePrepareCDP__r23:
+    """Modern-Blink fake: same-session getBoxModel returns MAIN-document
+    viewport coords (iframe origin (100,200) + child (10,10) = (110,210));
+    the OOPIF child session returns its own session-viewport coords."""
+
+    def __init__(self, *, fail_live: bool = False) -> None:
+        self.is_connected = True
+        self.fail_live = fail_live
+        self.target_to_session = {"t1": "sid-1", "sub-tid": "sid-sub"}
+        self.session_to_target = {"sid-1": "t1", "sid-sub": "sub-tid"}
+        self.box_calls: list[tuple[str, int]] = []
+        self.scroll_view_calls: list[int] = []
+
+    async def get_layout_metrics(self, session_id: str) -> dict:  # noqa: ARG002
+        return {
+            "cssLayoutViewport": {"clientWidth": 1280, "clientHeight": 800, "pageX": 0, "pageY": 0},
+            "cssVisualViewport": {"clientWidth": 1280, "clientHeight": 800, "scale": 1, "offsetX": 0, "offsetY": 0},
+            "cssContentSize": {"width": 1280, "height": 5400},
+            "devicePixelRatio": 1.0,
+        }
+
+    async def get_box_model(self, session_id: str, backend_node_id: int | None = None) -> dict:  # noqa: ARG002
+        bid = int(backend_node_id or 0)
+        self.box_calls.append((str(session_id), bid))
+        if self.fail_live:
+            raise RuntimeError("no live box")
+        boxes = {
+            ("sid-1", 81): [110, 210, 40, 20],   # same-origin iframe node, main coords
+            ("sid-1", 82): [50, 60, 40, 20],     # main-document node
+            ("sid-sub", 6500): [10, 10, 40, 20],  # OOPIF child-session coords
+        }
+        box = boxes.get((str(session_id), bid))
+        if box is None:
+            raise RuntimeError(f"no box for {(session_id, bid)}")
+        x, y, w, h = box
+        return {"model": {"border": [x, y, x + w, y, x + w, y + h, x, y + h]}}
+
+    async def scroll_into_view_if_needed(self, session_id: str, backend_node_id: int) -> None:  # noqa: ARG002
+        self.scroll_view_calls.append(int(backend_node_id))
+
+
+def _prepare_adapter__r23(cdp: _IframePrepareCDP__r23) -> BrowserAdapter:
+    adapter = BrowserAdapter(
+        coords=CoordinateMapper(), sway=_PrepareSway__r12(), input_client=_RecordingInput__r12()  # type: ignore[arg-type]
+    )
+    adapter.launcher.cdp = cdp  # type: ignore[assignment]
+    adapter.launcher.mode = "stealth_cdp"
+    adapter.active_target_id = "t1"
+    return adapter
+
+
+def test_prepare_same_origin_iframe_live_box_not_double_offset__r23() -> None:
+    cdp = _IframePrepareCDP__r23()
+    adapter = _prepare_adapter__r23(cdp)
+
+    # Same-origin iframe element: stored frameOffsetCss is the raw snapshot
+    # synthesis (100, 200); the live main-session box is already main-doc
+    # coords (110, 210). Prepare must NOT add the offset again.
+    iframe_el = UIElement(
+        ref="@e1",
+        source="cdp_ax",
+        role="button",
+        name="Iframe radio",
+        states=[],
+        bbox_screen=[110, 490, 40, 20],
+        bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+        center=[130, 500],
+        backend_handle={
+            "backendNodeId": 9001,
+            "realBackendNodeId": 81,
+            "sessionId": "sid-1",
+            "frameOffsetCss": [100.0, 200.0],
+            "docIndex": 1,
+        },
+    )
+    asyncio.run(adapter.prepare_element_for_action(iframe_el))
+    assert iframe_el.bbox_viewport == [110.0, 210.0, 40.0, 20.0]
+    assert iframe_el.center == [130, 500]  # viewport (110,210) + chrome top 280
+    assert cdp.scroll_view_calls == []
+
+    # Main-document element (zero offset) is unaffected.
+    main_el = UIElement(
+        ref="@e2",
+        source="cdp_ax",
+        role="button",
+        name="Main button",
+        states=[],
+        bbox_screen=[50, 340, 40, 20],
+        bbox_viewport=[50.0, 60.0, 40.0, 20.0],
+        center=[70, 350],
+        backend_handle={
+            "backendNodeId": 82,
+            "sessionId": "sid-1",
+            "frameOffsetCss": [0.0, 0.0],
+        },
+    )
+    asyncio.run(adapter.prepare_element_for_action(main_el))
+    assert main_el.bbox_viewport == [50.0, 60.0, 40.0, 20.0]
+    assert main_el.center == [70, 350]
+
+    # Foreign (OOPIF child) session: the live box is child-viewport coords,
+    # so the stored calibrated offset still applies exactly once.
+    child_el = UIElement(
+        ref="@e3",
+        source="cdp_ax",
+        role="button",
+        name="OOPIF button",
+        states=[],
+        bbox_screen=[110, 490, 40, 20],
+        bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+        center=[130, 500],
+        backend_handle={
+            "backendNodeId": 6500,
+            "sessionId": "sid-sub",
+            "frameId": "sub-tid",
+            "frameOffsetCss": [100.0, 200.0],
+        },
+    )
+    asyncio.run(adapter.prepare_element_for_action(child_el))
+    assert child_el.bbox_viewport == [110.0, 210.0, 40.0, 20.0]
+    assert child_el.center == [130, 500]
+
+
+def test_prepare_snapshot_fallback_keeps_single_offset__r23() -> None:
+    # No live box: prepare returns the snapshot element unchanged. Its bbox
+    # already carries the single observe-time frame-offset synthesis
+    # (110,210 — not the child-local (10,10), and never (210,410)).
+    cdp = _IframePrepareCDP__r23(fail_live=True)
+    adapter = _prepare_adapter__r23(cdp)
+    element = UIElement(
+        ref="@e1",
+        source="cdp_ax",
+        role="button",
+        name="Iframe radio",
+        states=[],
+        bbox_screen=[110, 490, 40, 20],
+        bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+        center=[130, 500],
+        backend_handle={
+            "backendNodeId": 9001,
+            "realBackendNodeId": 81,
+            "sessionId": "sid-1",
+            "frameOffsetCss": [100.0, 200.0],
+            "docIndex": 1,
+        },
+    )
+    asyncio.run(adapter.prepare_element_for_action(element))
+    assert element.bbox_viewport == [110.0, 210.0, 40.0, 20.0]
+    assert element.bbox_screen == [110, 490, 40, 20]
+    assert element.center == [130, 500]
+    assert cdp.box_calls == [("sid-1", 81)]
+
+
+class _SnapFirstCDP__r23(_SessionKeyedBoxCDP):
+    BOXES = {("sid-main", 4242): [300, 300, 120, 30]}
+
+
+def test_fusion_snapshot_box_first_zero_live_calls_for_snapshot_candidate__r23() -> None:
+    strings: list[str] = []
+    doc = _doc_from_specs(
+        strings,
+        [
+            (9000, 9, "#DOCUMENT", None, "", {}, None, None),
+            (1, 1, "HTML", 9000, "", {}, [0, 0, 1280, 2000], None),
+            (2, 1, "BODY", 1, "", {}, [0, 0, 1280, 2000], None),
+            (50, 1, "INPUT", 2, "", {"type": "text", "placeholder": "Snap field"}, [10, 130, 220, 28], None),
+        ],
+        "https://main.example.test/form",
+    )
+    snap = {"strings": strings, "documents": [doc]}
+    ax_live = _ax_node("ax-live", "button", 4242, name="Live only")
+    fake = _SnapFirstCDP__r23(snap, [ax_live])
+    elements, _coverage = asyncio.run(
+        BrowserAdapter()._extract_session_candidates(
+            cdp=fake,
+            session_id="sid-main",
+            default_frame_id="main-frame",
+            frame_offsets={"main-frame": (0.0, 0.0)},
+            base_offset=(0.0, 0.0),
+            calibration=_calibration(),
+            max_candidates=50,
+            scroll_y=120.0,
+            doc_height=2000.0,
+        )
+    )
+    by_name = {e.name: e for e in elements}
+    assert set(by_name) == {"Snap field", "Live only"}
+    # Snapshot candidate: doc rect [10,130,220,28] - scroll_y 120, zero
+    # live getBoxModel calls for it (its bid is absent from BOXES and would
+    # have raised had it been fetched).
+    assert by_name["Snap field"].bbox_viewport == [10, 10, 220, 28]
+    # AX-only candidate (no layout): live fetch fallback unchanged.
+    assert by_name["Live only"].bbox_viewport == [300, 300, 120, 30]
+    assert fake.box_calls == [("sid-main", 4242)]
+
+
+def test_descendants_cache_capped_results_unchanged__r23() -> None:
+    builder = _PageBuilder()
+    builder.add(1, "#DOCUMENT", None, node_type=9)
+    builder.add(2, "HTML", 1, rect=[0, 0, 1280, 800])
+    chain: list[int] = []
+    parent = 2
+    for i in range(300):
+        bid = 100 + i
+        builder.add(bid, "DIV", parent, rect=[10, 10 + i, 100, 10])
+        chain.append(bid)
+        parent = bid
+    index = PageDomIndex(_parse_dom_snapshot_info(builder.snapshot(), BROWSER_RICH_STYLE_KEYS))
+
+    for pos, bid in enumerate(chain):
+        assert index.descendants(bid) == chain[pos + 1 :]
+    cap = PageDomIndex._DESCENDANTS_CACHE_MAX_ENTRIES
+    assert len(index._descendants_cache) <= cap
+    # Over-cap bids recompute on demand with identical results.
+    assert index.descendants(chain[-1]) == []
+    assert index.descendants(chain[0]) == chain[1:]
+    assert index.descendants(chain[10], limit=5) == chain[11:16]
+    assert len(index._descendants_cache) <= cap
+
+
+def test_relative_iframe_src_matched_by_urljoin__r23() -> None:
+    # Relative src="/quiz" sits SECOND behind a decoy iframe: exact-string
+    # matching would miss and fall back to the decoy; urljoin must pick the
+    # second host at (100, 200).
+    b = _MultiDocBuilder__r7()
+    b.new_doc()
+    b.new_doc()
+    b.add(0, 1, "#DOCUMENT", None, node_type=9)
+    b.add(0, 2, "HTML", 1, rect=[0, 0, 1280, 2000])
+    b.add(0, 4, "BODY", 2, rect=[0, 0, 1280, 2000])
+    b.add(0, 60, "IFRAME", 4, attrs={"src": "/other"}, rect=[0, 0, 50, 50])
+    b.add(0, 61, "IFRAME", 4, attrs={"src": "/quiz"}, rect=[100, 200, 400, 200])
+    b.add(1, 1001, "#DOCUMENT", None, node_type=9)
+    b.add(1, 1002, "HTML", 1001, rect=[0, 0, 400, 600], scroll_rect=[0, 0, 400, 600])
+    b.add(1, 1004, "BODY", 1002, rect=[0, 0, 400, 600])
+    b.add(1, 50, "P", 1004, rect=[10, 10, 300, 24])
+    snap = b.snapshot(["https://main.example.test/form", "https://main.example.test/quiz"])
+    index = PageDomIndex(_parse_dom_snapshot_info(snap, BROWSER_RICH_STYLE_KEYS))
+    sub_p = next(bid for bid in index.name if index.node_doc.get(bid) == 1 and index.node_tag(bid) == "P")
+    assert index.frame_offset[sub_p] == [100.0, 200.0]
+    assert index.doc_rect(sub_p) == [110.0, 210.0, 300.0, 24.0]
+
+    # Cross-origin: a relative src resolving to the main origin must not
+    # claim a cross-origin sub-document; the absolute cross-origin src host
+    # (second) wins. Absolute src matching is regression-covered here too.
+    b2 = _MultiDocBuilder__r7()
+    b2.new_doc()
+    b2.new_doc()
+    b2.add(0, 1, "#DOCUMENT", None, node_type=9)
+    b2.add(0, 2, "HTML", 1, rect=[0, 0, 1280, 2000])
+    b2.add(0, 4, "BODY", 2, rect=[0, 0, 1280, 2000])
+    b2.add(0, 60, "IFRAME", 4, attrs={"src": "/quiz"}, rect=[0, 0, 50, 50])
+    b2.add(0, 61, "IFRAME", 4, attrs={"src": "https://evil.example.test/quiz"}, rect=[500, 600, 100, 100])
+    b2.add(1, 1001, "#DOCUMENT", None, node_type=9)
+    b2.add(1, 1002, "HTML", 1001, rect=[0, 0, 400, 600], scroll_rect=[0, 0, 400, 600])
+    b2.add(1, 1004, "BODY", 1002, rect=[0, 0, 400, 600])
+    b2.add(1, 50, "P", 1004, rect=[10, 10, 300, 24])
+    snap2 = b2.snapshot(["https://main.example.test/form", "https://evil.example.test/quiz"])
+    index2 = PageDomIndex(_parse_dom_snapshot_info(snap2, BROWSER_RICH_STYLE_KEYS))
+    sub_p2 = next(bid for bid in index2.name if index2.node_doc.get(bid) == 1 and index2.node_tag(bid) == "P")
+    assert index2.frame_offset[sub_p2] == [500.0, 600.0]
+    assert index2.doc_rect(sub_p2) == [510.0, 610.0, 300.0, 24.0]
+
+
+# ============================================================================
+# R24: coord_provenance stamps (fusion calibrated-local / live main / OOPIF)
+# ============================================================================
+
+class _FixedBoxPrepareCDP__r24(_IframePrepareCDP__r23):
+    """Prepare fake returning per-(session, bid) boxes from a fixed table."""
+
+    def __init__(self, boxes: dict[tuple[str, int], list[float]]) -> None:
+        super().__init__()
+        self.fixed_boxes = dict(boxes)
+
+    async def get_box_model(self, session_id: str, backend_node_id: int | None = None) -> dict:  # noqa: ARG002
+        bid = int(backend_node_id or 0)
+        self.box_calls.append((str(session_id), bid))
+        box = self.fixed_boxes.get((str(session_id), bid))
+        if box is None:
+            raise RuntimeError(f"no box for {(session_id, bid)}")
+        x, y, w, h = box
+        return {"model": {"border": [x, y, x + w, y, x + w, y + h, x, y + h]}}
+
+
+def test_fusion_calibrated_local_branch_prepare_adds_eff_once__r24() -> None:
+    # Calibrated-local branch: same-session subframe with eff (100,170)
+    # non-zero (frame_offsets calibration), session == main session. The
+    # fusion stamp must be dom_snapshot_local and prepare must add eff
+    # exactly once to the local live box: [10,10] + (100,170) = [110,180]
+    # (never the raw local [10,10], never double-offset [210,350]).
+    snap = _two_doc_collision_snapshot()
+    index = PageDomIndex(_parse_dom_snapshot_info(snap))
+    doc_frame_ids = BrowserAdapter._build_doc_frame_ids(
+        index, {"main-frame": 1, "sub-frame": 1002}, "main-frame"
+    )
+    fake = _SessionKeyedBoxCDP(snap)
+    elements, _coverage = asyncio.run(
+        BrowserAdapter()._extract_session_candidates(
+            cdp=fake,
+            session_id="sid-main",
+            default_frame_id="main-frame",
+            frame_offsets={"main-frame": (0.0, 0.0), "sub-frame": (100.0, 170.0)},
+            base_offset=(0.0, 0.0),
+            calibration=_calibration(),
+            max_candidates=50,
+            scroll_y=0.0,
+            doc_height=2000.0,
+            doc_frame_ids=doc_frame_ids,
+        )
+    )
+    by_name = {e.name: e for e in elements}
+    frame_el = by_name["Frame field"]
+    assert frame_el.backend_handle["sessionId"] == "sid-main"
+    assert frame_el.backend_handle["frameOffsetCss"] == [100.0, 170.0]
+    assert frame_el.backend_handle["coord_provenance"] == "dom_snapshot_local"
+    assert frame_el.bbox_viewport == [110, 180, 220, 28]
+
+    prepare_cdp = _FixedBoxPrepareCDP__r24({("sid-main", 50): [10, 10, 220, 28]})
+    prepare_cdp.target_to_session = {"t1": "sid-main"}
+    adapter = _prepare_adapter__r23(prepare_cdp)  # type: ignore[arg-type]
+    asyncio.run(adapter.prepare_element_for_action(frame_el))
+    assert frame_el.bbox_viewport == [110.0, 180.0, 220.0, 28.0]
+
+
+def test_prepare_live_main_document_provenance_keeps_110_210__r24() -> None:
+    # R23 case, now explicitly marked live_main_document: main-session live
+    # box is already main-doc coords (110,210); stored offset not re-added.
+    cdp = _IframePrepareCDP__r23()
+    adapter = _prepare_adapter__r23(cdp)
+    element = UIElement(
+        ref="@e1",
+        source="cdp_ax",
+        role="button",
+        name="Iframe radio",
+        states=[],
+        bbox_screen=[110, 490, 40, 20],
+        bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+        center=[130, 500],
+        backend_handle={
+            "backendNodeId": 9001,
+            "realBackendNodeId": 81,
+            "sessionId": "sid-1",
+            "frameOffsetCss": [100.0, 200.0],
+            "coord_provenance": "live_main_document",
+            "docIndex": 1,
+        },
+    )
+    asyncio.run(adapter.prepare_element_for_action(element))
+    assert element.bbox_viewport == [110.0, 210.0, 40.0, 20.0]
+    assert element.center == [130, 500]
+
+    # Control-spec path: a same-origin subdocument spec (raw frame_offset
+    # already baked into bbox_doc by PageDomIndex.doc_rect) is stamped
+    # live_main_document on the main session, so prepare keeps (110,210).
+    b = _multi_doc_fixture__r7()
+    snap2 = b.snapshot(["https://main.example.test/form", "https://main.example.test/frame.html"])
+    index2 = PageDomIndex(_parse_dom_snapshot_info(snap2, BROWSER_RICH_STYLE_KEYS))
+    spec = [s for s in index2.controls().values() if s.get("doc_index") == 1][0]
+    assert spec["bbox_doc"] == [110.0, 210.0, 300.0, 20.0]
+    any_cdp = _FixedBoxPrepareCDP__r24({("sid-1", 81): [110, 210, 300, 20], ("sid-1", 80): [110, 210, 300, 20]})
+    adapter2 = _prepare_adapter__r23(any_cdp)  # type: ignore[arg-type]
+    control_el = adapter2._element_from_control_spec(
+        spec,
+        sid="sid-1",
+        geo={"scroll_y": 0.0, "viewport_w": 1280.0, "viewport_h": 800.0},
+        calibration=None,
+    )
+    assert control_el.backend_handle["coord_provenance"] == "live_main_document"
+    asyncio.run(adapter2.prepare_element_for_action(control_el))
+    assert control_el.bbox_viewport == [110.0, 210.0, 300.0, 20.0]
+
+
+def test_prepare_oopif_session_provenance_adds_calibrated_eff__r24() -> None:
+    # OOPIF child session (R23 numeric unchanged): child-local live box
+    # [10,10] + calibrated eff (100,200) = (110,210), exactly once.
+    cdp = _IframePrepareCDP__r23()
+    adapter = _prepare_adapter__r23(cdp)
+    element = UIElement(
+        ref="@e3",
+        source="cdp_ax",
+        role="button",
+        name="OOPIF button",
+        states=[],
+        bbox_screen=[110, 490, 40, 20],
+        bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+        center=[130, 500],
+        backend_handle={
+            "backendNodeId": 6500,
+            "sessionId": "sid-sub",
+            "frameId": "sub-tid",
+            "frameOffsetCss": [100.0, 200.0],
+            "coord_provenance": "oopif_session",
+        },
+    )
+    asyncio.run(adapter.prepare_element_for_action(element))
+    assert element.bbox_viewport == [110.0, 210.0, 40.0, 20.0]
+    assert element.center == [130, 500]
+
+    # Fusion child-session extract (non-zero base_offset) stamps oopif_session.
+    snap = _two_doc_collision_snapshot()
+    fake = _SessionKeyedBoxCDP(snap)
+    elements, _coverage = asyncio.run(
+        BrowserAdapter()._extract_session_candidates(
+            cdp=fake,
+            session_id="sid-sub",
+            default_frame_id="sub-frame",
+            frame_offsets={"sub-frame": (0.0, 0.0)},
+            base_offset=(100.0, 200.0),
+            calibration=_calibration(),
+            max_candidates=50,
+            scroll_y=0.0,
+            doc_height=2000.0,
+        )
+    )
+    assert elements
+    assert all(e.backend_handle.get("coord_provenance") == "oopif_session" for e in elements)
+
+
+def test_prepare_unmarked_handle_falls_back_to_session_rule__r24() -> None:
+    # No marker (handles registered before R24): R23 session rule unchanged —
+    # main session adds nothing, foreign session adds the stored offset.
+    # An unknown marker value takes the same fallback.
+    for marker in (None, "bogus"):
+        cdp = _IframePrepareCDP__r23()
+        adapter = _prepare_adapter__r23(cdp)
+        main_el = UIElement(
+            ref="@e1",
+            source="cdp_ax",
+            role="button",
+            name="Iframe radio",
+            states=[],
+            bbox_screen=[110, 490, 40, 20],
+            bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+            center=[130, 500],
+            backend_handle={
+                "backendNodeId": 9001,
+                "realBackendNodeId": 81,
+                "sessionId": "sid-1",
+                "frameOffsetCss": [100.0, 200.0],
+                "docIndex": 1,
+                **({"coord_provenance": marker} if marker else {}),
+            },
+        )
+        asyncio.run(adapter.prepare_element_for_action(main_el))
+        assert main_el.bbox_viewport == [110.0, 210.0, 40.0, 20.0], marker
+
+        child_el = UIElement(
+            ref="@e3",
+            source="cdp_ax",
+            role="button",
+            name="OOPIF button",
+            states=[],
+            bbox_screen=[110, 490, 40, 20],
+            bbox_viewport=[110.0, 210.0, 40.0, 20.0],
+            center=[130, 500],
+            backend_handle={
+                "backendNodeId": 6500,
+                "sessionId": "sid-sub",
+                "frameId": "sub-tid",
+                "frameOffsetCss": [100.0, 200.0],
+                **({"coord_provenance": marker} if marker else {}),
+            },
+        )
+        asyncio.run(adapter.prepare_element_for_action(child_el))
+        assert child_el.bbox_viewport == [110.0, 210.0, 40.0, 20.0], marker
 

@@ -216,7 +216,18 @@ def _harness_snippet(script: str) -> str:
     grace_line = next(
         ln for ln in script.splitlines() if "SHUTDOWN_GRACE_S=" in ln and "GHOSTDESK_SHUTDOWN_GRACE_S" in ln
     )
-    return grace_line + "\n" + script[start:end].rstrip() + "\n"
+    # R23: the /proc scans now run via policy_helper.py. On this host the
+    # image paths (/opt/ghostdesk-venv/bin/python,
+    # /opt/ghostdesk/policy_helper.py) do not exist, so extracted
+    # harnesses default the scan runner's env overrides to the repo
+    # helper under the interpreter running the tests (an explicit env
+    # value still wins, via :-).
+    defaults = (
+        f'GHOSTDESK_POLICY_HELPER_PYTHON="${{GHOSTDESK_POLICY_HELPER_PYTHON:-{Path(sys.executable).resolve()}}}"\n'
+        f'GHOSTDESK_POLICY_HELPER="${{GHOSTDESK_POLICY_HELPER:-{POLICY_HELPER.resolve()}}}"\n'
+        "export GHOSTDESK_POLICY_HELPER_PYTHON GHOSTDESK_POLICY_HELPER\n"
+    )
+    return defaults + grace_line + "\n" + script[start:end].rstrip() + "\n"
 
 
 _FAKE_SH = r"""
@@ -574,6 +585,306 @@ def test_phase2_sweeps_setsid_chrome_orphan_after_daemon_sigkill(tmp_path: Path)
                     os.kill(int(f.read_text().strip()), signal.SIGKILL)
                 except (OSError, ValueError):
                     pass
+
+
+# --- R23: /proc scans moved from bash loops to policy_helper.py ------------
+#
+# The two former bash /proc walks (descendant snapshot + live orphan
+# sweep) now run in policy_helper.py chrome-descendants/chrome-orphans;
+# bash only consumes the pid list. The tests below pin the migrated
+# semantics on an isolated fake proc tree: a reference oracle encodes
+# the OLD bash algorithm (level-BFS over a ppid map, argv0/exe basename
+# match) and the helper must agree with it exactly, the live sweep
+# must keep the R19 init gate / exclusion / zombie / setsid-leader
+# rules, and the entrypoint must contain no bash /proc enumeration.
+
+_BROWSER_NAMES_BASE = {"chrome", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"}
+
+
+def _ref_basename(value: str) -> str:
+    stripped = value.rstrip("/")
+    return "/" if not stripped else stripped.rsplit("/", 1)[-1]
+
+
+def _reference_browser_match(root: Path, pid: str, names: set[str]) -> bool:
+    argv0 = ""
+    cmdline = root / pid / "cmdline"
+    if cmdline.is_file():
+        argv0 = cmdline.read_bytes().split(b"\0", 1)[0].decode("utf-8", errors="surrogateescape")
+    if argv0 and _ref_basename(argv0) in names:
+        return True
+    exe_link = root / pid / "exe"
+    if exe_link.is_symlink():
+        exe = os.readlink(exe_link)
+        if exe.endswith(" (deleted)"):
+            exe = exe[: -len(" (deleted)")]
+        if exe and _ref_basename(exe) in names:
+            return True
+    return False
+
+
+def _reference_descendants(root: Path, main_pid: str, names: set[str]) -> set[str]:
+    """The former bash snapshot, reimplemented over a fake proc root:
+    ppid map from every readable stat, then level-by-level frontier
+    expansion collecting basename matches (zombies included)."""
+    ppid_of: dict[str, str] = {}
+    for entry in sorted(root.iterdir(), key=lambda p: p.name):
+        if not entry.name.isdigit():
+            continue
+        stat_file = entry / "stat"
+        if not stat_file.is_file():
+            continue
+        raw = stat_file.read_text(encoding="utf-8", errors="surrogateescape")
+        if not raw:
+            continue
+        idx = raw.rfind(") ")
+        parts = (raw[idx + 2 :] if idx != -1 else raw).split()
+        ppid = parts[1] if len(parts) > 1 else ""
+        if not ppid:
+            continue
+        ppid_of[entry.name] = ppid
+    seen = {main_pid}
+    frontier = [main_pid]
+    out: set[str] = set()
+    while frontier:
+        nxt: list[str] = []
+        for child, ppid in ppid_of.items():
+            if child in seen or ppid not in frontier:
+                continue
+            seen.add(child)
+            nxt.append(child)
+            if _reference_browser_match(root, child, names):
+                out.add(child)
+        frontier = nxt
+    return out
+
+
+def _fake_proc_entry(
+    root: Path,
+    pid: int,
+    *,
+    ppid: int = 0,
+    pgrp: int | None = None,
+    session: int | None = None,
+    state: str = "S",
+    comm: str | None = None,
+    cmdline: bytes | None = None,
+    exe: str | None = None,
+    with_stat: bool = True,
+) -> Path:
+    entry = root / str(pid)
+    entry.mkdir(parents=True, exist_ok=True)
+    if with_stat:
+        _pgrp = ppid if pgrp is None else pgrp
+        _session = _pgrp if session is None else session
+        comm = f"proc{pid}" if comm is None else comm
+        (entry / "stat").write_text(
+            f"{pid} ({comm}) {state} {ppid} {_pgrp} {_session} 0 0 0\n", encoding="utf-8"
+        )
+    if cmdline is not None:
+        (entry / "cmdline").write_bytes(cmdline)
+    if exe is not None:
+        os.symlink(exe, entry / "exe")
+    return entry
+
+
+def _run_chrome_scan(root: Path | None, *args: str, chrome_bin: str | None = None):
+    env = dict(os.environ)
+    env.pop("GHOSTDESK_CHROME_BIN", None)
+    env.pop("GHOSTDESK_PROC_ROOT", None)
+    if root is not None:
+        env["GHOSTDESK_PROC_ROOT"] = str(root)
+    if chrome_bin is not None:
+        env["GHOSTDESK_CHROME_BIN"] = chrome_bin
+    return subprocess.run(
+        [sys.executable, str(POLICY_HELPER), *args],
+        env=env, capture_output=True, text=True, timeout=30,
+    )
+
+
+def _scan_pids(proc) -> list[str]:  # noqa: ANN001 - CompletedProcess
+    assert proc.returncode == 0, proc.stderr
+    lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    assert all(ln.isdigit() for ln in lines), lines
+    return lines
+
+
+def _descendant_fake_proc(root: Path) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    _fake_proc_entry(root, 1, ppid=0, comm="init", cmdline=b"/sbin/init\0", exe="/sbin/init")
+    _fake_proc_entry(root, 100, ppid=1, pgrp=100, comm="ghostdesk-daemon",
+                     cmdline=b"ghostdesk-daemon\0", exe="/opt/ghostdesk-venv/bin/python")
+    _fake_proc_entry(root, 101, ppid=100, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0--type=renderer\0", exe="/usr/bin/chromium")
+    # argv0 absent (no cmdline file): exe fallback must match.
+    _fake_proc_entry(root, 102, ppid=101, comm="chrome", exe="/opt/google/chrome")
+    _fake_proc_entry(root, 103, ppid=100, comm="sleeper",
+                     cmdline=b"/usr/bin/sleeper\0", exe="/usr/bin/sleeper")
+    # Transitive through a non-browser intermediate.
+    _fake_proc_entry(root, 104, ppid=103, comm="chromium-browser",
+                     cmdline=b"chromium-browser\0", exe="/usr/bin/chromium-browser")
+    # Unrelated browser outside the daemon tree: excluded.
+    _fake_proc_entry(root, 105, ppid=1, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    # Zombie descendant: the old snapshot included it (no state filter).
+    _fake_proc_entry(root, 106, ppid=100, state="Z", comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    # Only matches via the GHOSTDESK_CHROME_BIN basename.
+    _fake_proc_entry(root, 107, ppid=100, comm="my-chrome",
+                     cmdline=b"/opt/custom/my-chrome\0", exe="/opt/custom/my-chrome")
+    # argv0 is python; exe carries the " (deleted)" suffix.
+    _fake_proc_entry(root, 108, ppid=100, comm="python3",
+                     cmdline=b"/usr/bin/python3\0", exe="/usr/lib/chromium/chromium (deleted)")
+    # comm with spaces/parens: stat fields come after the LAST ") ".
+    _fake_proc_entry(root, 109, ppid=100, comm="weird ) name",
+                     cmdline=b"/usr/bin/google-chrome-stable\0", exe="/usr/bin/google-chrome-stable")
+    # Missing stat: ppid unknown, so neither it nor its child is reached.
+    _fake_proc_entry(root, 110, with_stat=False, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    _fake_proc_entry(root, 111, ppid=110, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    # Empty cmdline and no exe: no match.
+    _fake_proc_entry(root, 112, ppid=100, comm="empty", cmdline=b"")
+    return root
+
+
+def test_chrome_descendant_snapshot_matches_old_algorithm_on_fake_proc(tmp_path: Path) -> None:
+    root = _descendant_fake_proc(tmp_path / "proc")
+    expected_with_custom = {"101", "102", "104", "106", "107", "108", "109"}
+    names_custom = _BROWSER_NAMES_BASE | {"my-chrome"}
+    assert _reference_descendants(root, "100", names_custom) == expected_with_custom
+    got = _scan_pids(_run_chrome_scan(root, "chrome-descendants", "100",
+                                      chrome_bin="/opt/custom/my-chrome"))
+    assert set(got) == expected_with_custom, got
+    # Without GHOSTDESK_CHROME_BIN the custom basename drops out; the
+    # rest is unchanged (the daemon itself is never collected).
+    assert _reference_descendants(root, "100", _BROWSER_NAMES_BASE) == expected_with_custom - {"107"}
+    got_plain = _scan_pids(_run_chrome_scan(root, "chrome-descendants", "100"))
+    assert set(got_plain) == expected_with_custom - {"107"}, got_plain
+    # Empty/unknown main pid collects nothing.
+    assert _scan_pids(_run_chrome_scan(root, "chrome-descendants", "-")) == []
+    assert _scan_pids(_run_chrome_scan(root, "chrome-descendants", "424242")) == []
+
+
+def test_chrome_live_orphan_sweep_matches_old_rules_on_fake_proc(tmp_path: Path) -> None:
+    root = tmp_path / "proc"
+    root.mkdir()
+    # Entrypoint (100s are fake pids; self=200 ppid=1 passes the gate).
+    _fake_proc_entry(root, 200, ppid=1, pgrp=200, comm="entrypoint",
+                     cmdline=b"bash\0", exe="/usr/bin/bash")
+    _fake_proc_entry(root, 300, ppid=1, comm="daemon", cmdline=b"daemon\0")
+    _fake_proc_entry(root, 201, ppid=200, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # CHILD_PIDS member
+    _fake_proc_entry(root, 202, ppid=1, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # ppid==1
+    _fake_proc_entry(root, 203, ppid=200, comm="google-chrome",
+                     cmdline=b"google-chrome\0", exe="/usr/bin/google-chrome")  # ppid==self
+    _fake_proc_entry(root, 204, ppid=300, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # ppid==main
+    _fake_proc_entry(root, 205, ppid=999, pgrp=205, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # setsid leader
+    _fake_proc_entry(root, 206, ppid=999, pgrp=998, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # no orphan trait
+    _fake_proc_entry(root, 207, ppid=1, state="Z", comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # zombie
+    _fake_proc_entry(root, 208, ppid=1, comm="sleeper",
+                     cmdline=b"/usr/bin/sleeper\0", exe="/usr/bin/sleeper")  # non-browser
+    _fake_proc_entry(root, 209, ppid=1, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")  # already collected
+    _fake_proc_entry(root, 210, ppid=1, comm="python3",
+                     cmdline=b"/usr/bin/python3\0", exe="/usr/bin/chromium")  # exe fallback
+    got = _scan_pids(_run_chrome_scan(root, "chrome-orphans", "200", "300", "201", "209"))
+    assert set(got) == {"202", "203", "204", "205", "210"}, got
+    # Gate: a self pid whose ppid is not 1 (or which has no stat entry)
+    # collects nothing, even with candidates present -- the R19
+    # container-init limitation, enforced on the PASSED $$ identity.
+    assert _scan_pids(_run_chrome_scan(root, "chrome-orphans", "999", "300", "201", "-")) == []
+    root2 = tmp_path / "proc-gate"
+    root2.mkdir()
+    _fake_proc_entry(root2, 200, ppid=999, comm="entrypoint", cmdline=b"bash\0")
+    _fake_proc_entry(root2, 202, ppid=1, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    assert _scan_pids(_run_chrome_scan(root2, "chrome-orphans", "200", "-", "-", "-")) == []
+    # Self == 1 passes the gate regardless of ppid.
+    root3 = tmp_path / "proc-pid1"
+    root3.mkdir()
+    _fake_proc_entry(root3, 1, ppid=0, comm="entrypoint", cmdline=b"bash\0")
+    _fake_proc_entry(root3, 202, ppid=1, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    assert set(_scan_pids(_run_chrome_scan(root3, "chrome-orphans", "1", "-", "-", "-"))) == {"202"}
+
+
+@requires_bash
+def test_bash_snapshot_wrapper_collects_helper_pid_list_on_fake_proc(tmp_path: Path) -> None:
+    # Through the extracted bash wrappers: bash receives only the
+    # helper's pid list. The live sweep then runs gated-off (the
+    # harness $$ has no entry in the fake root, so its ppid is not 1),
+    # leaving the snapshot list untouched.
+    root = _descendant_fake_proc(tmp_path / "proc")
+    harness_src = "\n".join([
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        _harness_snippet(_script()),
+        "CHILD_PIDS=()",
+        "MAIN_PID=100",
+        "_ghostdesk_snapshot_chrome_descendants",
+        "_ghostdesk_collect_live_chrome_orphans",
+        'printf "%s\\n" "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"',
+    ]) + "\n"
+    harness = tmp_path / "harness.sh"
+    harness.write_text(harness_src, encoding="utf-8")
+    env = {**os.environ, "GHOSTDESK_PROC_ROOT": str(root),
+           "GHOSTDESK_CHROME_BIN": "/opt/custom/my-chrome"}
+    proc = subprocess.run(
+        ["bash", str(harness)], capture_output=True, text=True, timeout=30, env=env, cwd=str(tmp_path)
+    )
+    assert proc.returncode == 0, proc.stderr
+    got = {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+    assert got == {"101", "102", "104", "106", "107", "108", "109"}, proc.stdout
+
+
+def test_entrypoint_no_longer_scans_proc_in_bash_and_helper_owns_scan(tmp_path: Path) -> None:
+    script = _script()
+    # Counting assertion: no bash-side /proc enumeration or per-entry
+    # matching remains (single-pid reads for _pid_is_alive /
+    # _ghostdesk_is_browser_main are not enumeration and stay in bash).
+    assert "/proc/[0-9]" not in script
+    assert "for _proc in" not in script
+    assert "_ghostdesk_browser_basename_match" not in script
+    # Bash still owns the Phase-2 TERM guard: only collected orphan
+    # mains (no --type= token) are TERM'd, inside cleanup's poll.
+    assert script.count('_pid_is_alive "${_opid}" && _ghostdesk_is_browser_main "${_opid}"') == 1
+    assert script.count('kill -TERM "${_opid}"') == 1
+    assert "chrome-descendants" in script and "chrome-orphans" in script
+    helper = POLICY_HELPER.read_text(encoding="utf-8")
+    assert '"chrome-descendants"' in helper and '"chrome-orphans"' in helper
+    assert "_DEFAULT_PROC_ROOT" in helper and '"/proc"' in helper
+    # Scale sanity on a wide fake proc: several hundred unrelated
+    # entries must not change the result (one Python pass over the
+    # tree, no bash nested-loop blow-up); the bound is deliberately
+    # generous (the subprocess timeout is the real guard).
+    root = tmp_path / "proc-wide"
+    root.mkdir()
+    _fake_proc_entry(root, 100, ppid=1, pgrp=100, comm="daemon", cmdline=b"daemon\0")
+    _fake_proc_entry(root, 101, ppid=100, comm="chromium",
+                     cmdline=b"/usr/bin/chromium\0", exe="/usr/bin/chromium")
+    for i in range(400):
+        _fake_proc_entry(root, 10000 + i, ppid=999999, comm="sleeper",
+                         cmdline=b"/usr/bin/sleeper\0", exe="/usr/bin/sleeper")
+    started = time.monotonic()
+    got = _scan_pids(_run_chrome_scan(root, "chrome-descendants", "100"))
+    assert got == ["101"], got
+    assert time.monotonic() - started < 15
+
+
+def test_policy_helper_scan_enumerates_real_proc_output_format() -> None:
+    # Smoke on the real /proc (default root): every stdout line is a
+    # bare pid, for both subcommands.
+    for args in (("chrome-descendants", "1"), ("chrome-orphans", "1", "-", "-", "-")):
+        proc = _run_chrome_scan(None, *args)
+        assert proc.returncode == 0, proc.stderr
+        for ln in proc.stdout.splitlines():
+            assert ln.strip().isdigit(), ln
 
 
 # ---------------------------------------------------------------------------
@@ -1791,8 +2102,8 @@ def test_static_quadlet_mirrors_compose_contract() -> None:
     assert static_text.count("Environment=GHOSTDESK_VNC_HOST=0.0.0.0") == 1
     assert static_text.count("Environment=GHOSTDESK_VNC_PORT=5900") == 1
 
+    assert "GHOSTDESK_ALLOW_JS_EVAL" not in static_text
     for line in (
-        "Environment=GHOSTDESK_ALLOW_JS_EVAL=0",
         "Environment=GHOSTDESK_CHROME_RESTORE_ON_STARTUP=0",
         "Environment=GHOSTDESK_PROFILE_DIR=/profiles",
     ):
@@ -1806,7 +2117,7 @@ def test_static_quadlet_mirrors_compose_contract() -> None:
     assert "install -m 600 deploy/ghostdesk.container" in static_text
     assert "0600" in nearby
     assert "driver-rendered" in static_text
-    assert "override both" in static_text
+    assert "override this value" in static_text
 
 
 def test_compose_yaml_stop_grace_and_token_shapes() -> None:

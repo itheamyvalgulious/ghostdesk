@@ -1574,6 +1574,53 @@ def test_one_shot_cancel_kills_child_and_reraises(tmp_path: Path):
     asyncio.run(scenario())
 
 
+def test_one_shot_inflight_pids_register_and_unregister(tmp_path: Path):
+    # [SLOW-REAL] (r23) `_inflight_one_shot_pids` (read by the daemon
+    # subreaper): pid present while the one-shot child runs, gone after
+    # EVERY exit — cancellation, normal EOF and timeout alike.
+    pidfile = tmp_path / "inflight.pid"
+    script = _hang_script(tmp_path, pidfile)
+
+    async def scenario_cancel():
+        collector = atspi_mod.AtspiCollector()
+        assert collector._inflight_one_shot_pids == set()
+        task = asyncio.create_task(
+            collector._run_one_shot_stream(
+                [sys.executable, str(script)], timeout_sec=30.0
+            )
+        )
+        await asyncio.sleep(0.5)
+        pid = int(pidfile.read_text(encoding="utf-8").strip())
+        assert pid in collector._inflight_one_shot_pids
+        assert collector._inflight_one_shot_pids == {pid}
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pid not in collector._inflight_one_shot_pids
+        assert collector._inflight_one_shot_pids == set()
+        _assert_pid_dead(pid)
+
+    asyncio.run(scenario_cancel())
+
+    async def scenario_normal_and_timeout():
+        collector = atspi_mod.AtspiCollector()
+        quick = _one_shot_meta_script(tmp_path)
+        res = await collector._run_one_shot_stream(
+            [sys.executable, str(quick)], timeout_sec=5.0
+        )
+        assert res["spawn_error"] is None and res["pid"] is not None
+        assert res["pid"] not in collector._inflight_one_shot_pids
+        assert collector._inflight_one_shot_pids == set()
+        res2 = await collector._run_one_shot_stream(
+            [sys.executable, str(script)], timeout_sec=0.4
+        )
+        assert res2["timed_out"] is True
+        assert res2["pid"] not in collector._inflight_one_shot_pids
+        assert collector._inflight_one_shot_pids == set()
+
+    asyncio.run(scenario_normal_and_timeout())
+
+
 def test_one_shot_normal_timeout_and_stream_paths(tmp_path: Path):
     # [SLOW-REAL] One-shot normal reap (action+worker), stream-error kill,
     # timeout keeps streamed partial, executor feeds stdin (r2 x4 merged).
@@ -2129,6 +2176,14 @@ def test_worker_main_and_one_shot_done_meta(monkeypatch, capsys, tmp_path: Path)
     assert "StreamedAlpha" in streamed_texts
     assert "StreamedBeta" in streamed_texts
     assert "text_payload" not in lines[-1]
+    # (r23) The serve extract_text `done` frame carries the traversal
+    # meta flattened (same口径 as collect's done), so the parent can
+    # tell a clean empty window from a failed RPC.
+    assert lines[-1]["truncated"] is False
+    assert lines[-1]["traversal_truncated"] is False
+    assert lines[-1]["visited_nodes"] >= 1
+    assert lines[-1]["raw_count"] == sum(1 for x in lines if x.get("kind") == "node")
+    assert "app_count" in lines[-1] and "max_children_per_node" in lines[-1]
     assembled = atspi_mod.text_segments_from_accessible(
         [x for x in lines if x.get("kind") == "node"]
     )
@@ -2767,6 +2822,108 @@ def test_extract_text_payload_assembly_semantics():
             await collector.close()
 
     asyncio.run(scenario_payload_only())
+
+
+def test_extract_text_clean_empty_done_meta_no_collect_fallback():
+    # (r23) A cleanly completed extract_text RPC (`done` ok + traversal
+    # meta, 0 records) is a legitimate EMPTY window: direct empty
+    # result, collect() NOT invoked, done-meta truncation passed
+    # through. A bare legacy done without meta keys keeps the old
+    # collect fallback.
+    clean_meta = {
+        "id": 1,
+        "kind": "done",
+        "ok": True,
+        "app_count": 1,
+        "raw_count": 0,
+        "truncated": True,
+        "traversal_truncated": True,
+        "text_truncated": True,
+        "node_text_truncated": True,
+        "visited_nodes": 0,
+        "records_capped": True,
+        "child_truncated_count": 0,
+    }
+
+    async def scenario_clean():
+        collector = atspi_mod.AtspiCollector()
+        try:
+            calls = {"collect": 0}
+
+            async def fake_worker(op, args, timeout_sec=None):
+                assert op == "extract_text"
+                return ([], dict(clean_meta), False)
+
+            async def fake_collect(**kwargs):
+                calls["collect"] += 1
+                raise AssertionError("clean empty RPC must not fall back to collect")
+
+            collector._call_worker = fake_worker  # type: ignore[method-assign]
+            collector.collect = fake_collect  # type: ignore[method-assign]
+            out = await collector.extract_text()
+            assert calls["collect"] == 0
+            assert out["text"] == ""
+            assert out["total_chars"] == 0
+            assert out["segment_count"] == 0
+            assert out["truncated"] is True
+            assert out["text_truncated"] is True
+            assert out["node_text_truncated"] is True
+            assert out["timed_out"] is False
+            assert out["source"] == "atspi_text"
+            assert "partial" not in out
+        finally:
+            await collector.close()
+
+    asyncio.run(scenario_clean())
+
+    async def scenario_clean_untruncated():
+        collector = atspi_mod.AtspiCollector()
+        try:
+            meta = {**clean_meta, "truncated": False, "traversal_truncated": False,
+                    "text_truncated": False, "node_text_truncated": False,
+                    "records_capped": False}
+
+            async def fake_worker(op, args, timeout_sec=None):
+                return ([], meta, False)
+
+            async def fake_collect(**kwargs):
+                raise AssertionError("clean empty RPC must not fall back to collect")
+
+            collector._call_worker = fake_worker  # type: ignore[method-assign]
+            collector.collect = fake_collect  # type: ignore[method-assign]
+            out = await collector.extract_text()
+            assert out["text"] == "" and out["total_chars"] == 0
+            assert out["truncated"] is False
+            assert out["text_truncated"] is False
+            assert out["source"] == "atspi_text"
+        finally:
+            await collector.close()
+
+    asyncio.run(scenario_clean_untruncated())
+
+    async def scenario_bare_done_falls_back():
+        collector = atspi_mod.AtspiCollector()
+        try:
+            calls = {"collect": 0}
+
+            async def fake_worker(op, args, timeout_sec=None):
+                # Legacy bare done: ok but NO meta keys -> not clean.
+                return ([], {"id": 1, "kind": "done", "ok": True}, False)
+
+            async def fake_collect(**kwargs):
+                calls["collect"] += 1
+                return ([_text_node("FallbackSeg")], {"timed_out": False, "text_truncated": False})
+
+            collector._call_worker = fake_worker  # type: ignore[method-assign]
+            collector.collect = fake_collect  # type: ignore[method-assign]
+            out = await collector.extract_text()
+            assert calls["collect"] == 1
+            assert out["source"] == "atspi_text_fallback"
+            assert "FallbackSeg" in out["text"]
+        finally:
+            await collector.close()
+
+    asyncio.run(scenario_bare_done_falls_back())
 
 
 @pytest.mark.parametrize(

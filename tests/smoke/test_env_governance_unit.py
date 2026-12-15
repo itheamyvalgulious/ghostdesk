@@ -202,9 +202,11 @@ def el_live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[GhostD
     )
     return cfg, driver
 
-def _el_client(cfg: GhostDeskConfig, allowed: list[str] | None = None) -> str:
+def _el_client(
+    cfg: GhostDeskConfig, allowed: list[str] | None = None, bound: str = "default"
+) -> str:
     client_id, _ = oauth.create_client(
-        cfg, env_name=cfg.default_env, label="test", allowed_envs=allowed
+        cfg, env_name=bound, label="test", allowed_envs=allowed
     )
     return client_id
 
@@ -640,7 +642,10 @@ def test_allowed_envs_filtering_and_stdio_visibility(
     cfg, _ = el_live_env
     cfg.create_env("alpha")
     cfg.create_env("beta")
-    scoped = _el_client(cfg, allowed=["alpha"])
+    # R23: a client's bound home env is always included in its
+    # allowed_envs, so the alpha-scoped client is bound to alpha
+    # itself (previously bound to default with allowed=["alpha"]).
+    scoped = _el_client(cfg, allowed=["alpha"], bound="alpha")
     home_only = _el_client(cfg)
 
     scoped_list = _el_payload(_el_call(cfg, "alpha", "env_list", {}, scoped))
@@ -742,10 +747,12 @@ def test_env_create_existing_env_outside_allowed_envs_is_refused_without_mutatio
     el_live_env: tuple[GhostDeskConfig, _el_FakeDriver],
 ) -> None:
     """P0 regression: a client scoped to env-b must not self-grant `default`
-    (or flip its `allow_js_eval`) by calling env_create on it."""
+    by calling env_create on it."""
     cfg, driver = el_live_env
     cfg.create_env("env-b")
-    restricted = _el_client(cfg, allowed=["env-b"])
+    # R23: home env is always allowed, so bind the restricted client
+    # to env-b itself to keep it scoped out of `default`.
+    restricted = _el_client(cfg, allowed=["env-b"], bound="env-b")
     assert oauth.client_allowed_envs(cfg, restricted) == ["env-b"]
     assert cfg.get_env("default").allow_js_eval is False
     config_path = cfg.save()
@@ -772,16 +779,16 @@ def test_env_create_existing_env_outside_allowed_envs_is_refused_without_mutatio
     assert env_lock.get_lock(cfg, "default") is None
     assert driver.up_calls == [] and driver.down_calls == [] and driver.remove_calls == []
 
-def test_env_create_existing_allowed_without_lock_refuses_js_eval_rewrite(
+def test_env_create_existing_allowed_without_lock_accepts_deprecated_js_eval_field(
     el_live_env: tuple[GhostDeskConfig, _el_FakeDriver],
 ) -> None:
+    # R26: allow_js_eval is deprecated/no-op — rewriting the stored field
+    # on an existing allowed env no longer requires holding its lock.
     cfg, driver = el_live_env
     agent_a = _el_client(cfg)
     assert oauth.client_allowed_envs(cfg, agent_a) == ["default"]
-    config_path = cfg.save()
-    config_before = config_path.read_bytes()
 
-    refused = _el_payload(
+    rewritten = _el_payload(
         _el_call(
             cfg,
             "default",
@@ -790,11 +797,10 @@ def test_env_create_existing_allowed_without_lock_refuses_js_eval_rewrite(
             agent_a,
         )
     )
-    assert refused["error"] == "allow_js_eval_change_requires_lock"
-    assert refused["env"] == "default"
-    assert refused["current_allow_js_eval"] is False
-    assert cfg.get_env("default").allow_js_eval is False
-    assert config_path.read_bytes() == config_before
+    assert rewritten["ok"] is True and rewritten["created"] is False
+    # Externally reported flag is恒true (deprecated); stored field落盘 too.
+    assert rewritten["allow_js_eval"] is True
+    assert cfg.get_env("default").allow_js_eval is True
     assert env_lock.get_lock(cfg, "default") is None
     assert driver.up_calls == []
 
@@ -806,9 +812,12 @@ def test_env_create_existing_allowed_without_lock_refuses_js_eval_rewrite(
     assert ok["ok"] is True and ok["created"] is False
     assert env_lock.get_lock(cfg, "default") is None
 
-def test_env_create_existing_holder_can_rewrite_js_eval_via_token_and_prelock(
+def test_env_create_existing_holder_rewrite_deprecated_js_eval_field_no_lock_refusal(
     el_live_env: tuple[GhostDeskConfig, _el_FakeDriver],
 ) -> None:
+    # R26: the deprecated allow_js_eval stored field落盘s with no lock
+    # refusal — via holder token, bogus token, or same-call pre-lock alike
+    # (foreign-held envs are still protected by the env_locked gate above).
     cfg, _ = el_live_env
     agent_a = _el_client(cfg)
 
@@ -831,7 +840,7 @@ def test_env_create_existing_holder_can_rewrite_js_eval_via_token_and_prelock(
     assert via_token["allow_js_eval"] is True
     assert cfg.get_env("default").allow_js_eval is True
 
-    # A bogus token is not holder authority, even for the owning client.
+    # A bogus token is simply ignored for the deprecated field (no refusal).
     env_lock.release(cfg, "default", lock_token=selected["lock_token"], client_id=agent_a)
     held_again = _el_select(cfg, agent_a, env_name="default", agent_name="agent-A")
     bogus = _el_payload(
@@ -843,11 +852,11 @@ def test_env_create_existing_holder_can_rewrite_js_eval_via_token_and_prelock(
             agent_a,
         )
     )
-    assert bogus["error"] == "allow_js_eval_change_requires_lock"
-    assert cfg.get_env("default").allow_js_eval is True
+    assert bogus["ok"] is True and bogus["created"] is False
+    assert bogus["allow_js_eval"] is True  #恒true externally, stored field落盘 False
+    assert cfg.get_env("default").allow_js_eval is False
 
-    # Pre-locking in the same call (agent+purpose on an unlocked env) also
-    # authorizes the rewrite once that acquisition succeeds.
+    # Pre-locking in the same call still works and落盘s the deprecated field.
     env_lock.release(cfg, "default", lock_token=held_again["lock_token"], client_id=agent_a)
     prelock = _el_payload(
         _el_call(
@@ -865,7 +874,7 @@ def test_env_create_existing_holder_can_rewrite_js_eval_via_token_and_prelock(
         )
     )
     assert prelock["ok"] is True and prelock["created"] is False
-    assert prelock["allow_js_eval"] is False
+    assert prelock["allow_js_eval"] is True  #恒true externally
     assert prelock["lock_token"]
     assert cfg.get_env("default").allow_js_eval is False
     assert env_lock.get_lock(cfg, "default") is not None
@@ -1200,8 +1209,8 @@ def _r2_call(cfg, env_name, tool, args, client_id=None, reviewer=None):
         )
     )
 
-def _r2_client(cfg, allowed=None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=cfg.default_env, allowed_envs=allowed)
+def _r2_client(cfg, allowed=None, bound="default") -> str:
+    cid, _ = oauth.create_client(cfg, env_name=bound, allowed_envs=allowed)
     return cid
 
 def _r2_select(cfg, client_id, env_name="default", **extra):
@@ -1811,7 +1820,7 @@ def test_agent_runner_reauth_env_mismatch_raises_no_drift(tmp_path: Path) -> Non
     with pytest.raises(RuntimeError, match="refusing silent env drift"):
         asyncio.run(runner.mcp._ensure_token())
 
-def test_chrome_restore_and_js_eval_passthrough(tmp_path: Path, monkeypatch) -> None:
+def test_chrome_restore_passthrough_no_js_eval_env_var(tmp_path: Path, monkeypatch) -> None:
     _r2_clean_ghostdesk_env(monkeypatch)
     cfg = _r2_cfg(tmp_path)
     assert cfg.chrome_restore_on_startup is False
@@ -1819,10 +1828,11 @@ def test_chrome_restore_and_js_eval_passthrough(tmp_path: Path, monkeypatch) -> 
     cfg.ensure_dirs()
     quadlet = PodmanQuadletDriver(cfg).render_quadlet("default")
     assert "GHOSTDESK_CHROME_RESTORE_ON_STARTUP=1" in quadlet
-    assert "GHOSTDESK_ALLOW_JS_EVAL=0" in quadlet
+    # R26: drivers no longer set GHOSTDESK_ALLOW_JS_EVAL at all.
+    assert "GHOSTDESK_ALLOW_JS_EVAL" not in quadlet
     _cmd, cenv = ComposeDriver(cfg).render_compose_command(["config"], "default")
     assert cenv["GHOSTDESK_CHROME_RESTORE_ON_STARTUP"] == "1"
-    assert cenv["GHOSTDESK_ALLOW_JS_EVAL"] == "0"
+    assert "GHOSTDESK_ALLOW_JS_EVAL" not in cenv
     # Static deploy/compose.yaml interpolation defaults are covered by
     # the deploy-domain suite; here only driver-rendered output counts.
 
@@ -1864,7 +1874,10 @@ def test_env_unlock_denied_for_outside_allowed_envs_without_leak(
     cfg = _r2_cfg(tmp_path)
     holder = _r2_client(cfg)
     holder_token = _r2_select(cfg, holder)["lock_token"]
-    scoped = _r2_client(cfg, allowed=["alpha"])
+    # R23: home env is always allowed; bind the scoped client to
+    # alpha itself so it stays scoped out of `default`.
+    cfg.create_env("alpha")
+    scoped = _r2_client(cfg, allowed=["alpha"], bound="alpha")
     result = _r2_call(
         cfg, "default", "env_unlock", {"env": "default", "lock_token": "whatever"}, scoped
     )
@@ -7057,3 +7070,283 @@ def test_env_lock_schema_repeated_connect_wal_and_is_claim_column(tmp_path: Path
         assert "is_claim" in cols
     finally:
         conn.close()
+
+# ========================================================================
+# R23 host fixes (neon round 11): profile path traversal, env_delete
+# purge-exception claim cleanup, mcp-client home-env inclusion,
+# claim_token schema advertisement, CLI stop/delete alignment.
+# ========================================================================
+
+_R23_BAD_PROFILES = ("/tmp/pwn", "../x", "a/b")
+
+
+def _r23_traversal_targets(cfg: GhostDeskConfig) -> dict[str, Path]:
+    assert cfg.profiles_dir is not None
+    return {
+        "/tmp/pwn": Path("/tmp/pwn"),
+        "../x": cfg.profiles_dir.parent / "x",
+        "a/b": cfg.profiles_dir / "a",
+    }
+
+
+def test_r23_create_env_rejects_traversal_profiles_without_mkdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _r19_clean(monkeypatch)
+    cfg = _r19_cfg(tmp_path)
+    cfg.ensure_dirs()
+    targets = _r23_traversal_targets(cfg)
+    existed_before = {bad: target.exists() for bad, target in targets.items()}
+    for bad in _R23_BAD_PROFILES:
+        with pytest.raises(ValueError):
+            cfg.create_env("victim", profile=bad)
+        assert cfg.get_env("victim") is None
+        assert targets[bad].exists() == existed_before[bad], bad
+    # Normal single-component profiles still work (explicit and derived).
+    env, created = cfg.create_env("goodenv", profile="goodprof")
+    assert created is True and env.profile == "goodprof"
+    assert (cfg.profiles_dir / "goodprof").is_dir()
+    derived, created_derived = cfg.create_env("derivedenv")
+    assert created_derived is True and derived.profile == "derivedenv"
+    assert (cfg.profiles_dir / "derivedenv").is_dir()
+
+
+def test_r23_env_create_rejects_traversal_profiles_both_routes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    r19_fake_driver: _r19_FakeDriver,
+) -> None:
+    _r19_clean(monkeypatch)
+    cfg = _r19_cfg(tmp_path)
+    cfg.ensure_dirs()
+    targets = _r23_traversal_targets(cfg)
+    existed_before = {bad: target.exists() for bad, target in targets.items()}
+
+    # Stdio/unrestricted route: the hijack gate is exempt, so the
+    # config-layer slug validation must refuse.
+    for idx, bad in enumerate(_R23_BAD_PROFILES):
+        name = f"mcpbad{idx}"
+        refused = _r19_payload(
+            _r19_call(
+                cfg,
+                "default",
+                "env_create",
+                {"name": name, "profile": bad, "start": False},
+                None,
+            )
+        )
+        assert refused.get("error"), refused
+        assert cfg.get_env(name) is None
+        assert targets[bad].exists() == existed_before[bad], bad
+
+    # Restricted-client route: `_profile_occupancy` marks a
+    # non-single-component target occupied/orphaned, so the hijack
+    # gate refuses before any creation attempt.
+    restricted = _r19_client(cfg)
+    for idx, bad in enumerate(_R23_BAD_PROFILES):
+        name = f"mcprest{idx}"
+        refused = _r19_payload(
+            _r19_call(
+                cfg,
+                "default",
+                "env_create",
+                {"name": name, "profile": bad, "start": False},
+                restricted,
+            )
+        )
+        assert refused["error"] == "profile_forbidden", refused
+        assert cfg.get_env(name) is None
+        assert targets[bad].exists() == existed_before[bad], bad
+
+    # Normal profile via MCP still creates.
+    created = _r19_payload(
+        _r19_call(
+            cfg,
+            "default",
+            "env_create",
+            {"name": "mcpgood", "profile": "mcpgoodprof", "start": False},
+            None,
+        )
+    )
+    assert created["ok"] is True and created["created"] is True
+    assert (cfg.profiles_dir / "mcpgoodprof").is_dir()
+
+
+def test_r23_env_delete_purge_exception_clears_claim_and_retries_immediately(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    r19_fake_driver: _r19_FakeDriver,
+) -> None:
+    _r19_clean(monkeypatch)
+    cfg = _r19_cfg(tmp_path)
+    cfg.ensure_dirs()
+    cfg.create_env("doomed")
+    agent = _r19_client(cfg, allowed=["default", "doomed"])
+
+    original_down = r19_fake_driver.down
+
+    def _raising_down(env_name: str = "default") -> dict[str, Any]:
+        r19_fake_driver.down_calls.append(env_name)
+        raise RuntimeError("driver.down exploded")
+
+    monkeypatch.setattr(r19_fake_driver, "down", _raising_down)
+    refused = _r19_payload(
+        _r19_call(
+            cfg,
+            "default",
+            "env_delete",
+            {"env": "doomed", "confirm": "doomed"},
+            agent,
+        )
+    )
+    assert refused["ok"] is False
+    assert refused["error"] == "env_delete_failed"
+    assert "driver.down exploded" in refused["detail"]
+    assert refused["lock_mode"] == "claim"
+    assert refused["claim_released"] is True
+    assert refused["claim_token"] is None
+    # Claim already cleared: no 300s TTL lock-out, config untouched.
+    assert env_lock.get_lock(cfg, "doomed") is None
+    assert cfg.get_env("doomed") is not None
+
+    # Immediate retry by the same client, no claim_token, succeeds.
+    monkeypatch.setattr(r19_fake_driver, "down", original_down)
+    retried = _r19_payload(
+        _r19_call(
+            cfg,
+            "default",
+            "env_delete",
+            {"env": "doomed", "confirm": "doomed"},
+            agent,
+        )
+    )
+    assert retried["ok"] is True and retried["deleted"] is True
+    assert env_lock.get_lock(cfg, "doomed") is None
+    assert cfg.get_env("doomed") is None
+
+
+def test_r23_env_delete_purge_cancelled_error_propagates_and_retains_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _r19_clean(monkeypatch)
+    cfg = _r19_cfg(tmp_path)
+    cfg.ensure_dirs()
+    cfg.create_env("doomed")
+    agent = _r19_client(cfg, allowed=["default", "doomed"])
+
+    async def _cancelling_purge(_cfg: Any, _target: Any) -> dict[str, Any]:
+        raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            mcp_env_tools.handle_env_delete(
+                cfg,
+                {"env": "doomed", "confirm": "doomed"},
+                client_id=agent,
+                purge_runtime=_cancelling_purge,
+            )
+        )
+    row = env_lock.get_lock(cfg, "doomed")
+    assert row is not None and env_lock.is_claim(row)
+
+
+def test_r23_create_client_always_includes_home_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    _r19_clean(monkeypatch)
+    cfg = _r19_cfg(tmp_path)
+    cfg.ensure_dirs()
+    cfg.create_env("worker1")
+
+    cid, _ = oauth.create_client(cfg, env_name="default", allowed_envs=["worker1"])
+    assert oauth.client_allowed_envs(cfg, cid) == ["default", "worker1"]
+    assert oauth.get_client(cfg, cid)["allowed_envs"] == ["default", "worker1"]
+
+    home_only, _ = oauth.create_client(cfg, env_name="default")
+    assert oauth.client_allowed_envs(cfg, home_only) == ["default"]
+
+    deduped, _ = oauth.create_client(
+        cfg, env_name="default", allowed_envs=["worker1", "default", "worker1"]
+    )
+    assert oauth.client_allowed_envs(cfg, deduped) == ["default", "worker1"]
+
+    # CLI surface (`--env default --allow-env worker1`) stores and
+    # prints the same home-inclusive list.
+    config_path = str(cfg.save())
+    rc = cli_mod.main(
+        [
+            "--config",
+            config_path,
+            "mcp-client",
+            "create",
+            "--env",
+            "default",
+            "--allow-env",
+            "worker1",
+        ]
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0
+    assert out["allowed_envs"] == ["default", "worker1"]
+    assert oauth.client_allowed_envs(cfg, out["client_id"]) == [
+        "default",
+        "worker1",
+    ]
+
+
+def test_r23_env_stop_delete_schemas_advertise_claim_token() -> None:
+    tools = {tool["name"]: tool for tool in TOOLS}
+    for tool_name in ("env_stop", "env_delete"):
+        schema = tools[tool_name]["inputSchema"]
+        props = schema["properties"]
+        assert "claim_token" in props, tool_name
+        assert props["claim_token"]["type"] == "string"
+        assert "lock_token" in props, tool_name
+        assert "claim_token" not in schema.get("required", []), tool_name
+
+
+def test_r23_cli_env_stop_same_client_lock_force_and_unlocked_claim(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    r19_fake_driver: _r19_FakeDriver,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """Item 5a complement to the r19 CLI-stop test: a real lock held by
+    the CLI's own `local-stdio` identity still refuses without --force
+    (`lock_token_required`), --force stops and releases, and an
+    unlocked stop takes the claim path and clears it on success."""
+    _r19_clean(monkeypatch)
+    cfg = _r19_cfg(tmp_path)
+    cfg.ensure_dirs()
+    cfg.create_env("alpha")
+    monkeypatch.setattr(cli_mod, "load_config", lambda _p=None: cfg)
+
+    acquired = env_lock.acquire(
+        cfg, "alpha", "local-stdio", "cli-agent", "holding"
+    )
+    assert acquired["ok"] is True
+    rc = cli_mod.main(["env", "stop", "alpha"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1 and out["error"] == "lock_token_required"
+    assert out["ok"] is False and out["lock_released"] is False
+    assert r19_fake_driver.down_calls == []
+    assert env_lock.get_lock(cfg, "alpha") is not None
+
+    rc = cli_mod.main(["env", "stop", "alpha", "--force"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["ok"] is True and out["force"] is True
+    assert out["lock_released"] is True
+    assert r19_fake_driver.down_calls == ["alpha"]
+    assert env_lock.get_lock(cfg, "alpha") is None
+
+    # Unlocked: claim placeholder, successful down clears it (no token).
+    r19_fake_driver.down_calls.clear()
+    rc = cli_mod.main(["env", "stop", "alpha"])
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 0 and out["ok"] is True
+    assert out["lock_mode"] == "claim" and out["claim_released"] is True
+    assert out["claim_token"] is None
+    assert r19_fake_driver.down_calls == ["alpha"]
+    assert env_lock.get_lock(cfg, "alpha") is None
