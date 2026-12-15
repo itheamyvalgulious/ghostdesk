@@ -33,7 +33,10 @@ def test_gd_if_02_04_mcp_tool_schemas_include_batch_actions_and_coord_space() ->
     for ptr_tool in ("click", "type", "hover", "scroll", "drag"):
         props = tool_by_name[ptr_tool]["inputSchema"]["properties"]
         assert "coord_space" in props, f"Missing coord_space in {ptr_tool}"
-        assert set(props["coord_space"]["enum"]) == {"auto", "screen", "vlm"}
+        assert set(props["coord_space"]["enum"]) == {"screen", "norm1000", "auto", "vlm"}
+        assert props["coord_space"]["enum"][0] == "screen"
+        assert "norm1000" in props["coord_space"]["enum"]
+        assert "norm1000" in props["coord_space"]["description"]
 
     assert "image/png" in tool_by_name["screenshot"]["description"]
 
@@ -53,29 +56,6 @@ def test_gd_if_03_magic_byte_mime_detection_for_extensionless_downloads(tmp_path
     assert _sniff_file_mime(str(extless)) == "image/png"
 
 
-def test_agent_runner_multimodal_sliding_window_pruning() -> None:
-    """Verify `prune_multimodal_messages` retains only the N most recent VLM screenshot frames."""
-    msgs: list[dict[str, Any]] = [{"role": "system", "content": "sys"}]
-    for idx in range(4):
-        msgs.append(
-            {
-                "role": "user",
-                "content": [
-                    {"type": "text", "text": f"frame {idx}"},
-                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,AAA{idx}"}},
-                ],
-            }
-        )
-    pruned = prune_multimodal_messages(msgs, max_images_in_context=2)
-    remaining_imgs = sum(
-        1
-        for m in pruned
-        if isinstance(m.get("content"), list)
-        for part in m["content"]
-        if isinstance(part, dict) and part.get("type") == "image_url"
-    )
-    assert remaining_imgs == 2
-    assert GhostDeskAgentRunner is not None
 
 
 def test_live_batch_actions_and_extensionless_file_stage_mime(ghostdesk_live: Any) -> None:

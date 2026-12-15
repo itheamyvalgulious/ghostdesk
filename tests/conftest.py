@@ -428,6 +428,7 @@ class GhostDeskLiveHarness:
     client_secret: str
     access_token: str
     xdg_runtime_dir: Path
+    lock_token: str = ""
     repo_root: Path = REPO_ROOT
 
     @property
@@ -622,8 +623,32 @@ def ghostdesk_live(
     )
 
     try:
+        # Phase-1 contract: every non-env-management MCP tool requires the exclusive
+        # env lock. Lock once for the whole suite and release it on teardown.
+        selected = harness.mcp_call_json(
+            "env_select",
+            {
+                "env": "default",
+                "agent_name": "pytest-live",
+                "purpose": "smoke/e2e suite",
+                "lock_ttl": 86400,
+                "start_if_down": True,
+            },
+        )
+        assert selected.get("lock_token"), f"env_select failed to lock default env: {selected}"
+        harness.access_token = str(selected["access_token"])
+        harness.lock_token = str(selected["lock_token"])
+
         yield harness
     finally:
+        if harness.lock_token:
+            try:
+                harness.mcp_call(
+                    "env_unlock",
+                    {"env": "default", "lock_token": harness.lock_token},
+                )
+            except Exception:
+                pass
         uv_server.should_exit = True
         gw_thread.join(timeout=5.0)
         driver.down("default")

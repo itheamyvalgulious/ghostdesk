@@ -22,7 +22,7 @@
     <h2>安全验证 (Two-Factor Authentication / Passkey Required)</h2>
     <p>请输入您的硬件安全密钥或短信 2FA 动态口令以继续登录。</p>
     <input id="otp-code" type="text" placeholder="输入 6 位 2FA 验证码" aria-label="2FA 验证码" />
-    <button id="verify-2fa" style="background:#2563eb;color:#fff;" onclick="document.getElementById('auth-result').textContent='HUMAN_2FA_VERIFIED'">
+    <button id="verify-2fa" style="background:#2563eb;color:#fff;" onclick="document.getElementById('auth-result').textContent='2FA_DONE_BY_OPERATOR'">
       完成人工验证
     </button>
     <span id="auth-result">AWAITING_2FA</span>

@@ -184,6 +184,9 @@ def test_m4_full_oauth21_pkce_rotation_cross_env_and_mcp_jsonrpc(ghostdesk_live:
     assert r_old_refresh.status_code == 400 and r_old_refresh.json()["error"] == "invalid_grant"
 
     # 5. Cross-environment / unprovisioned environment rejection
+    # R19: oauth issuance no longer auto-creates a missing env; create the
+    # tenant env explicitly first (it is disabled right after, below).
+    ghostdesk_live.cfg.create_env("other_tenant")
     other_cid, other_secret = oauth.create_client(ghostdesk_live.cfg, env_name="other_tenant", label="isolated")
     ghostdesk_live.cfg.envs["other_tenant"].enabled = False
     r_other_tok = httpx.post(
@@ -344,10 +347,10 @@ def test_m4_mcp_closed_loop_token_budget_and_hitl_2fa_takeover_resume(
 
         rep_verified = ghostdesk_live.fixtures.wait_for_report(
             lambda r: r.get("path") == "/malicious_injection.html"
-            and r.get("authResult") == "HUMAN_2FA_VERIFIED",
+            and r.get("authResult") == "2FA_DONE_BY_OPERATOR",
             timeout=6.0,
         )
-        assert rep_verified is not None, "Human 2FA button click did not set HUMAN_2FA_VERIFIED"
+        assert rep_verified is not None, "Human 2FA button click did not set 2FA_DONE_BY_OPERATOR"
 
         # Human clicks [Hand back to AI] (`ai_auto`)
         r_back = ui_client.post("/api/ui/control", json={"mode": "ai_auto"})
@@ -361,9 +364,12 @@ def test_m4_mcp_closed_loop_token_budget_and_hitl_2fa_takeover_resume(
     assert stale_try.status_code == 409
 
     # AI calls fresh `observe` and seamlessly continues without re-triggering 2FA lock!
+    # The resume works via the daemon human-cleared URL (set on hand-back),
+    # not via any page-text marker: the page text alone can never certify
+    # verification (R16: adapter backdoor removed).
     obs_resumed = ghostdesk_live.mcp_call("observe", {"mode": "browser"})
     resumed_text = obs_resumed["content"][0]["text"]
-    assert "HUMAN_2FA_VERIFIED" in resumed_text
+    assert "2FA_DONE_BY_OPERATOR" in resumed_text
     assert "NEEDS_HUMAN: true" not in resumed_text
     st_resumed = ghostdesk_live.daemon_get("/state").json()
     assert st_resumed["control_mode"] == "ai_auto" and st_resumed["needs_human"] is False
