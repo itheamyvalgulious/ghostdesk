@@ -2635,6 +2635,88 @@ class GhostDeskDaemon:
             },
         )
 
+    @staticmethod
+    def _native_nearby_controls(
+        matched: UIElement,
+        elements: list[UIElement],
+        *,
+        cap: int = 5,
+        max_distance_px: float = 400.0,
+    ) -> list[UIElement]:
+        """Neighbour controls of a native `ui_find` match (pure).
+
+        Mirrors the browser `ui_find` contract (finder.py `_nearby_controls`):
+        controls sharing the match's container, ranked by proximity, capped at
+        five. The native tree exposes direct-parent locators instead of DOM
+        ancestors, so same-parent siblings (grouped by `parent_path`, ordered
+        by `sibling_index`) stand in for the container. Elements without a
+        `parent_path` (OCR-only / un-structured records) fall back to spatial
+        proximity so the field is never silently empty on those sources.
+        """
+
+        def _handle(el: UIElement) -> dict[str, Any]:
+            handle = el.backend_handle
+            return handle if isinstance(handle, dict) else {}
+
+        def _is_control(el: UIElement) -> bool:
+            handle = _handle(el)
+            return (
+                el.role in ATSPI_INTERACTIVE_ROLES
+                or bool(handle.get("actions"))
+                or bool(handle.get("action_entries"))
+            )
+
+        def _parent_path(el: UIElement) -> tuple[int, ...] | None:
+            raw = _handle(el).get("parent_path")
+            if not isinstance(raw, (list, tuple)) or not raw:
+                return None
+            try:
+                return tuple(int(v) for v in raw)
+            except (TypeError, ValueError):
+                return None
+
+        def _sibling_index(el: UIElement) -> int | None:
+            raw = _handle(el).get("sibling_index")
+            if isinstance(raw, bool):
+                return None
+            try:
+                return int(raw) if raw is not None else None
+            except (TypeError, ValueError):
+                return None
+
+        parent = _parent_path(matched)
+        if parent is not None:
+            matched_sib = _sibling_index(matched)
+            siblings: list[tuple[float, int, UIElement]] = []
+            for order, el in enumerate(elements):
+                if el is matched or not _is_control(el) or _parent_path(el) != parent:
+                    continue
+                sib = _sibling_index(el)
+                dist = (
+                    float(abs(sib - matched_sib))
+                    if sib is not None and matched_sib is not None
+                    else float("inf")
+                )
+                siblings.append((dist, order, el))
+            siblings.sort(key=lambda item: (item[0], item[1]))
+            return [el for _dist, _order, el in siblings[:cap]]
+
+        # No container locator (OCR fallback / legacy records): rank every
+        # interactive control by cheap screen-space proximity instead.
+        cx, cy = float(matched.center[0]), float(matched.center[1])
+        spatial: list[tuple[float, int, UIElement]] = []
+        for order, el in enumerate(elements):
+            if el is matched or not _is_control(el):
+                continue
+            dx = abs(float(el.center[0]) - cx)
+            dy = abs(float(el.center[1]) - cy)
+            dist = dy + 0.25 * dx
+            if dist > max_distance_px:
+                continue
+            spatial.append((dist, order, el))
+        spatial.sort(key=lambda item: (item[0], item[1]))
+        return [el for _dist, _order, el in spatial[:cap]]
+
     async def _ensure_snapshot_for_found(self, found: list[UIElement], mode_used: str) -> ObservationSnapshot:
         """Register freshly found elements into the latest snapshot (or mint one).
 
@@ -2953,6 +3035,10 @@ class GhostDeskDaemon:
             }
         pairs = pairs_result
         source = "atspi"
+        # Pool the neighbour lookup draws from: the AT-SPI scan normally, or
+        # the OCR elements when the OCR fallback produced the matches (the
+        # AT-SPI scan yielded none, so it holds no usable neighbours).
+        _nearby_pool: list[UIElement] = all_els
         if not pairs:
             roi: list[int] | None = None
             roi_win = target_win or active_win
@@ -2980,6 +3066,7 @@ class GhostDeskDaemon:
                 if pairs:
                     source = "ocr_fallback"
                     self.last_screenshot_bytes = ocr_png
+                    _nearby_pool = list(ocr_els)
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug("ui_find OCR fallback failed: %s", exc)
                 warnings.append(f"OCR fallback unavailable: {exc}")
@@ -3007,7 +3094,24 @@ class GhostDeskDaemon:
         page_limit = max(1, int(limit or 20))
         page_pairs = pairs[start : start + page_limit]
         page_els = [el for el, _info in page_pairs]
-        snap = await self._ensure_snapshot_for_found(page_els, "ui_find_native")
+        # Resolve each match's nearby controls *before* registration so the
+        # neighbour elements get real `@eN` refs in the same snapshot pass and
+        # are immediately click/action-able (not just decorative metadata).
+        nearby_by_match: dict[int, list[UIElement]] = {}
+        extra_els: list[UIElement] = []
+        extra_ids: set[int] = set()
+        for el, _info in page_pairs:
+            neighbors = self._native_nearby_controls(el, _nearby_pool)
+            nearby_by_match[id(el)] = neighbors
+            for neighbor in neighbors:
+                if id(neighbor) in extra_ids:
+                    continue
+                extra_ids.add(id(neighbor))
+                extra_els.append(neighbor)
+        register_els = list(page_els) + [
+            el for el in extra_els if id(el) not in {id(pe) for pe in page_els}
+        ]
+        snap = await self._ensure_snapshot_for_found(register_els, "ui_find_native")
         # Native ui_find likewise registered freshly scanned elements into
         # the snapshot (append or fresh mint), so clear the advisory stale
         # flag here too; epoch untouched, same R14 semantics as browser.
@@ -3035,7 +3139,16 @@ class GhostDeskDaemon:
                     "center": list(el.center),
                     "distance_px": info.get("distance_px"),
                     "actions": info.get("actions", []),
-                    "nearby_controls": [],
+                    "nearby_controls": [
+                        {
+                            "ref": neighbor.ref or "",
+                            "role": neighbor.role,
+                            "name": neighbor.name,
+                            "checked": element_is_checked(neighbor),
+                        }
+                        for neighbor in nearby_by_match.get(id(el), [])
+                        if neighbor.ref
+                    ],
                 }
             )
         return {

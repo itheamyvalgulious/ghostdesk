@@ -4177,7 +4177,7 @@ def _png_bytes(w: int = 320, h: int = 240) -> bytes:
     return buf.getvalue()
 
 
-def _del(role="button", name="Btn", bbox=(100, 200, 80, 30), source="atspi", states=None, value=None):
+def _del(role="button", name="Btn", bbox=(100, 200, 80, 30), source="atspi", states=None, value=None, handle=None):
     return UIElement(
         ref="",
         source=source,
@@ -4187,7 +4187,7 @@ def _del(role="button", name="Btn", bbox=(100, 200, 80, 30), source="atspi", sta
         states=list(states or []),
         bbox_screen=[int(v) for v in bbox],
         center=[int(bbox[0]) + int(bbox[2]) // 2, int(bbox[1]) + int(bbox[3]) // 2],
-        backend_handle={},
+        backend_handle=dict(handle or {}),
     )
 
 
@@ -4286,6 +4286,74 @@ def test_daemon_ui_find_ocr_fallback_when_atspi_misses():
     assert result["source"] == "ocr_fallback"
     assert result["total"] == 1
     assert result["matches"][0]["ref"] == "@e1"
+
+
+def test_daemon_ui_find_native_nearby_controls_same_parent_siblings():
+    # A question stem matched by text gets its same-container radio options as
+    # `nearby_controls`, ordered by `sibling_index` proximity and capped at 5;
+    # every reported ref must be registered in the snapshot (clickable).
+    stem = _del(
+        "text_block", "Question 17", bbox=(100, 100, 400, 20),
+        handle={"parent_path": [0, 1], "sibling_index": 0},
+    )
+    radios = [
+        _del(
+            "radio", f"Option {i}", bbox=(100, 140 + i * 30, 400, 24),
+            handle={"parent_path": [0, 1], "sibling_index": i},
+        )
+        # Deliberately unordered: proximity ordering must come from
+        # `sibling_index`, not list position.
+        for i in (4, 2, 1, 7, 3, 6, 5)
+    ]
+    other_parent = _del(
+        "button", "Unrelated", bbox=(100, 400, 120, 30),
+        handle={"parent_path": [0, 9], "sibling_index": 1},
+    )
+    text_sibling = _del(
+        "text_block", "Hint text", bbox=(100, 130, 400, 8),
+        handle={"parent_path": [0, 1], "sibling_index": 1},
+    )
+    els = [stem, *radios, other_parent, text_sibling]
+    rt = _bare_native_daemon(els, [])
+    result = asyncio.run(rt.ui_find(text="question 17"))
+    assert result["ok"] is True
+    match = result["matches"][0]
+    assert match["ref"] == "@e1"
+    nearby = match["nearby_controls"]
+    assert [n["name"] for n in nearby] == [f"Option {i}" for i in (1, 2, 3, 4, 5)]
+    assert all(n["role"] == "radio" for n in nearby)
+    assert all(n["checked"] is False for n in nearby)
+    refs = [n["ref"] for n in nearby]
+    assert len(set(refs)) == 5
+    registered = {el.ref for el in rt.latest_snapshot.elements}
+    assert set(refs) <= registered
+    assert "@e1" not in refs
+
+
+def test_daemon_ui_find_native_nearby_controls_spatial_fallback():
+    # No `parent_path` (OCR-only / legacy records): nearest interactive
+    # controls within a sane radius are reported, non-controls and far-away
+    # elements are not, and proximity orders the list.
+    target = _del("text_block", "Needle", bbox=(100, 100, 200, 20))
+    near = _del("button", "Near", bbox=(100, 140, 120, 24))
+    nearer = _del("checkbox", "Nearer", bbox=(100, 130, 120, 24), states=["checked"])
+    far = _del("button", "Far", bbox=(100, 900, 120, 24))
+    prose = _del("text_block", "Prose", bbox=(100, 124, 200, 10))
+    rt = _bare_native_daemon([target, near, nearer, far, prose], [])
+    result = asyncio.run(rt.ui_find(text="needle"))
+    nearby = result["matches"][0]["nearby_controls"]
+    assert [n["name"] for n in nearby] == ["Nearer", "Near"]
+    assert [n["checked"] for n in nearby] == [True, None]
+    refs = [n["ref"] for n in nearby]
+    registered = {el.ref for el in rt.latest_snapshot.elements}
+    assert set(refs) <= registered and "" not in refs
+
+
+def test_native_nearby_controls_returns_empty_without_container_or_neighbors():
+    from ghostdesk.sandbox.daemon import GhostDeskDaemon
+
+    lone = _del("text_block", "Lone", bbox=(0, 0, 10, 10))
+    assert GhostDeskDaemon._native_nearby_controls(lone, [lone]) == []
 
 
 def test_blind_spot_body_coverage_matrix():
