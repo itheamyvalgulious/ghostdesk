@@ -16,6 +16,7 @@ import shlex
 import shutil
 from typing import Any
 
+from ghostdesk.proc_utils import await_proc_wait
 from ghostdesk.sandbox.desktop.sway import SwayController
 
 logger = logging.getLogger(__name__)
@@ -79,15 +80,7 @@ class DesktopAppLauncher:
     @staticmethod
     async def _await_spawned_wait(proc: Any, timeout: float = 0.5) -> None:
         """Await `proc.wait()` (tolerating sync/async test doubles), bounded."""
-        try:
-            res = proc.wait()
-        except Exception:
-            return
-        if inspect.isawaitable(res):
-            try:
-                await asyncio.wait_for(res, timeout=timeout)
-            except Exception:
-                pass
+        await await_proc_wait(proc, timeout=timeout)
 
     def _forget_spawned_proc(self, proc: Any) -> None:
         try:
@@ -193,6 +186,12 @@ class DesktopAppLauncher:
         if mode == "qt":
             # Route Qt through XWayland so Qt's AT-SPI2 D-Bus bridge exposes complete trees
             env["QT_QPA_PLATFORM"] = "xcb"
+        elif mode == "wayland":
+            base_name = os.path.basename(exe_low)
+            if any(k in base_name for k in ("electron", "code", "slack", "discord", "obsidian")):
+                env.setdefault("ELECTRON_OZONE_PLATFORM_HINT", "auto")
+                if not any(a.startswith("--force-renderer-accessibility") for a in cmd_list):
+                    cmd_list.append("--force-renderer-accessibility")
         elif mode == "xwayland":
             env["GDK_BACKEND"] = "x11"
             env["QT_QPA_PLATFORM"] = "xcb"
@@ -307,8 +306,11 @@ class DesktopAppLauncher:
         _new_pid = getattr(proc, "pid", None)
         if _new_pid is not None and _new_pid not in self.spawned_pids:
             self.spawned_pids.append(_new_pid)
-        if resolved_mode == "wine" and proc_env.get("WINEPREFIX"):
-            self.spawned_wineprefixes.add(proc_env["WINEPREFIX"])
+        if resolved_mode == "wine":
+            wp = proc_env.get("WINEPREFIX") or os.path.join(
+                proc_env.get("HOME") or os.path.expanduser("~"), ".wine"
+            )
+            self.spawned_wineprefixes.add(wp)
         await asyncio.sleep(0.15)
         return {
             "ok": True,
@@ -379,9 +381,11 @@ class DesktopAppLauncher:
             _p = _proc_by_pid.get(pid)
             return _p is not None and self._proc_already_exited(_p)
 
+        sent_term = False
         for pid in reversed(list(self.spawned_pids)):
             if pid <= 1 or _already_exited(pid):
                 continue
+            sent_term = True
             try:
                 os.killpg(pid, _signal.SIGTERM)
             except OSError:
@@ -389,7 +393,8 @@ class DesktopAppLauncher:
                     os.kill(pid, _signal.SIGTERM)
                 except OSError:
                     pass
-        await asyncio.sleep(0.15)
+        if sent_term:
+            await asyncio.sleep(0.15)
         for pid in reversed(list(self.spawned_pids)):
             if pid <= 1 or _already_exited(pid):
                 continue

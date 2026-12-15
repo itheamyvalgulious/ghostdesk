@@ -16,13 +16,14 @@ from typing import Any
 
 from PIL import Image
 
+from ghostdesk.proc_utils import ChildTrackerMixin, reap_after_cancel
+from ghostdesk.text_sanitize import RESOLUTION_RE, SWAY_SOCK_PID_RE
+
 logger = logging.getLogger(__name__)
 
 PRESET_RESOLUTIONS = frozenset(
     {"1280x720", "1366x768", "1440x900", "1600x900", "1920x1080", "2560x1440"}
 )
-RESOLUTION_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
-SWAY_SOCK_PID_RE = re.compile(r"sway-ipc\.\d+\.(\d+)\.sock$")
 
 
 def _escape_sway_criteria_value(value: str, field: str) -> str:
@@ -79,7 +80,7 @@ def compute_content_rect_screen(
     return {"x": wx, "y": wy, "width": ww, "height": wh}
 
 
-class SwayController:
+class SwayController(ChildTrackerMixin):
     """Async controller for Sway IPC window tree, window management, and `grim` screenshots."""
 
     def __init__(
@@ -95,71 +96,6 @@ class SwayController:
         # reaped so the daemon subreaper never steals swaymsg/grim exits.
         self.child_tracker = child_tracker
         self._inflight_child_pids: set[int] = set()
-
-    def _tracker_call(self, verb: str, proc: Any, pid: int | None) -> None:
-        tracker = getattr(self, "child_tracker", None)
-        if tracker is None:
-            return
-        if verb == "register":
-            names = ("register_proc", "register", "track")
-        else:
-            names = ("unregister_proc", "unregister", "untrack")
-        for name in names:
-            fn = getattr(tracker, name, None)
-            if callable(fn):
-                fn(proc)
-                return
-        # Set-like tracker fallback.
-        try:
-            if verb == "register" and pid is not None:
-                tracker.add(pid)  # type: ignore[attr-defined]
-            elif verb == "unregister" and pid is not None:
-                tracker.discard(pid)  # type: ignore[attr-defined]
-        except Exception:
-            pass
-
-    def _track_child_proc(self, proc: Any) -> None:
-        pid = getattr(proc, "pid", None)
-        try:
-            pid_int = int(pid) if pid is not None else None
-        except (TypeError, ValueError):
-            pid_int = None
-        if pid_int is not None:
-            inflight = getattr(self, "_inflight_child_pids", None)
-            if not isinstance(inflight, set):
-                inflight = set()
-                self._inflight_child_pids = inflight
-            inflight.add(pid_int)
-        self._tracker_call("register", proc, pid_int)
-
-    def _untrack_child_proc(self, proc: Any) -> None:
-        pid = getattr(proc, "pid", None)
-        try:
-            pid_int = int(pid) if pid is not None else None
-        except (TypeError, ValueError):
-            pid_int = None
-        if pid_int is not None:
-            inflight = getattr(self, "_inflight_child_pids", None)
-            if isinstance(inflight, set):
-                inflight.discard(pid_int)
-        self._tracker_call("unregister", proc, pid_int)
-
-    def tracked_child_pids(self) -> set[int]:
-        """Pids of this controller's in-flight one-shot children (reaper guard)."""
-        tracked = set(getattr(self, "_inflight_child_pids", set()) or set())
-        tracker = getattr(self, "child_tracker", None)
-        pids_fn = getattr(tracker, "pids", None)
-        if callable(pids_fn):
-            try:
-                tracked |= {int(v) for v in pids_fn()}
-            except Exception:
-                pass
-        elif isinstance(tracker, (set, frozenset, list, tuple)):
-            try:
-                tracked |= {int(v) for v in tracker}
-            except (TypeError, ValueError):
-                pass
-        return tracked
 
     @staticmethod
     def resolve_swaysock() -> str | None:
@@ -296,22 +232,8 @@ class SwayController:
 
     @staticmethod
     async def _reap_after_cancel(proc: Any) -> None:
-        """Cancellation回收 (与 atspi `_reap_after_cancel` 同口径): kill + await wait.
-
-       best-effort: kill失败/已退出均吞错, wait把子进程真回收掉不留孤儿/僵尸;
-        调用方须以 `asyncio.shield(...)` 包裹后原样 re-raise CancelledError。
-        """
-        if proc is None:
-            return
-        try:
-            if getattr(proc, "returncode", None) is None:
-                proc.kill()
-        except Exception:
-            pass
-        try:
-            await proc.wait()
-        except Exception:
-            pass
+        """Cancellation回收: delegate to `ghostdesk.proc_utils.reap_after_cancel`."""
+        await reap_after_cancel(proc)
 
     async def _run_swaymsg(self, args: list[str], timeout: float = 6.0) -> tuple[int, str, str]:
         swaymsg_bin = shutil.which("swaymsg")

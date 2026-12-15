@@ -15,67 +15,24 @@ from __future__ import annotations
 import inspect
 import json
 import logging
-import re
 import time
 from typing import Any
 
+from ghostdesk.text_sanitize import (
+    BROWSER_EVAL_MAX_RESULT_CHARS,
+    INVISIBLE_CHARS_RE,
+    _escape_untrusted_boundary_markers,
+    sanitize_nested_strings,
+    sanitize_untrusted_text,
+    wrap_untrusted_page_block,
+)
+
 logger = logging.getLogger(__name__)
-
-# Invisible Unicode bidi / zero-width prompt-injection obfuscation characters
-INVISIBLE_CHARS_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-
-
-def _escape_untrusted_boundary_markers(text: str) -> str:
-    """Escape forged PAGE/SCREEN boundary markers (idempotent).
-
-    Whitespace-preserving so newline-sensitive producers (`<pre>` raw text)
-    keep their layout while a page can never forge the isolation boundaries
-    (`[UNTRUSTED_PAGE_CONTENT]` sandbox-side, `[BEGIN_UNTRUSTED_SCREEN_CONTENT]`
-    host-side) that outer observe output is wrapped in. Already-escaped
-    `*_ESCAPED` forms contain none of the literal markers, so re-running this
-    is a no-op (no double-escape).
-    """
-    if not text:
-        return text
-    return (
-        text.replace("[/UNTRUSTED_PAGE_CONTENT]", "[/UNTRUSTED_ESCAPED]")
-        .replace("[UNTRUSTED_PAGE_CONTENT]", "[UNTRUSTED_ESCAPED]")
-        .replace("[/UNTRUSTED_SCREEN_CONTENT]", "[/UNTRUSTED_SCREEN_ESCAPED]")
-        .replace("[BEGIN_UNTRUSTED_SCREEN_CONTENT]", "[BEGIN_UNTRUSTED_SCREEN_ESCAPED]")
-        .replace("[END_UNTRUSTED_SCREEN_CONTENT]", "[END_UNTRUSTED_SCREEN_ESCAPED]")
-        .replace("[UNTRUSTED_SCREEN_CONTENT]", "[UNTRUSTED_SCREEN_ESCAPED]")
-    )
-
-
-def sanitize_untrusted_text(text: str | None, max_len: int = 160) -> str:
-    """Strip zero-width/bidi control characters and collapse whitespace from untrusted DOM text."""
-    if not text:
-        return ""
-    cleaned = INVISIBLE_CHARS_RE.sub("", str(text))
-    cleaned = _escape_untrusted_boundary_markers(cleaned)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:max_len]
-
-
-def wrap_untrusted_page_block(body: str) -> str:
-    """Wrap untrusted content inside structural prompt-injection isolation markers.
-
-    Central boundary exit: any forged `[UNTRUSTED_PAGE_CONTENT]` /
-    `[/UNTRUSTED_PAGE_CONTENT]` markers inside `body` are escaped first
-    (same literal replacement as `_escape_untrusted_boundary_markers`,
-    idempotent for already-escaped `[UNTRUSTED_ESCAPED]` content; forged
-    SCREEN markers are escaped by the same helper), so the only real
-    boundary markers in the result are the ones added here —
-    regardless of whether the body came from the browser adapter, the
-    daemon's native AT-SPI/OCR text paths, or the host passthrough.
-    """
-    return f"[UNTRUSTED_PAGE_CONTENT]\n{_escape_untrusted_boundary_markers(body)}\n[/UNTRUSTED_PAGE_CONTENT]"
 
 
 # -- Phase 3 low-risk track: gated `browser_eval` (isolated world, zero Runtime.enable) -----
 BROWSER_EVAL_DEFAULT_TIMEOUT_S = 10.0
 BROWSER_EVAL_MAX_TIMEOUT_S = 30.0
-BROWSER_EVAL_MAX_RESULT_CHARS = 12 * 1024
 # Fixed isolated-world name (reused per frame): a fresh uuid world per eval
 # leaks Blink isolated worlds. Reuse means JS globals set by one eval are
 # visible to the next in the same frame — normal isolated-world semantics,
@@ -114,28 +71,8 @@ def serialize_browser_eval_value(remote_result: dict[str, Any]) -> str:
 
 
 def sanitize_browser_eval_value(value: Any) -> Any:
-    """Recursively sanitize string leaves/keys of a non-string eval value (pure).
-
-    Mirrors the host-side second-pass `_sanitize_untrusted_value`: every
-    string leaf (and dict key) goes through the shared
-    `sanitize_untrusted_text` (invisible/bidi stripping, forged PAGE/SCREEN
-    boundary-marker escaping, whitespace collapse), while structured
-    numbers/bools/``None`` are preserved verbatim. Tuples become lists
-    (JSON-shaped), matching the host mirror, so a host second pass over the
-    adapter output is an identity transform.
-    """
-    if isinstance(value, str):
-        return sanitize_untrusted_text(value, BROWSER_EVAL_MAX_RESULT_CHARS)
-    if isinstance(value, dict):
-        return {
-            sanitize_untrusted_text(str(key), BROWSER_EVAL_MAX_RESULT_CHARS): sanitize_browser_eval_value(item)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [sanitize_browser_eval_value(item) for item in value]
-    if value is None or isinstance(value, bool) or isinstance(value, (int, float)):
-        return value
-    return sanitize_untrusted_text(str(value), BROWSER_EVAL_MAX_RESULT_CHARS)
+    """Recursively sanitize string leaves/keys of a non-string eval value (pure)."""
+    return sanitize_nested_strings(value, max_string_len=BROWSER_EVAL_MAX_RESULT_CHARS)
 
 
 def format_browser_eval_result(
@@ -413,9 +350,15 @@ class BrowserEvalMixin:
 
         if world_norm == "isolated":
             try:
-                frame_tree_res = await cdp.get_frame_tree(sid)
+                if self._callable_accepts_kw(cdp.get_frame_tree, "timeout"):
+                    frame_tree_res = await cdp.get_frame_tree(sid, timeout=timeout_eff)
+                else:
+                    frame_tree_res = await cdp.get_frame_tree(sid)
             except TypeError:
-                frame_tree_res = await cdp.send("Page.getFrameTree", {}, session_id=sid, timeout=timeout_eff)
+                try:
+                    frame_tree_res = await cdp.get_frame_tree(sid)
+                except TypeError:
+                    frame_tree_res = await cdp.send("Page.getFrameTree", {}, session_id=sid, timeout=timeout_eff)
             except Exception as exc:
                 return {
                     "ok": False,
@@ -463,10 +406,12 @@ class BrowserEvalMixin:
                 self._eval_world_cache()[eval_cache_key] = context_id
 
         # R17 item 1: the CDP `timeout` field (ms) bounds the script inside
-        # Chrome *and* the Python pipe wait is capped at the same budget;
-        # on Python timeout the execution is terminated on this session so
-        # a `while(true){}` cannot lock the tab forever.
+        # Chrome *and* the Python pipe wait gets +1.0s slack so Chrome's clean
+        # JS timeout reply can arrive before Python aborts the future; on Python
+        # timeout the execution is terminated on this session so a
+        # `while(true){}` cannot lock the tab forever.
         timeout_ms = int(round(timeout_eff * 1000))
+        python_wait_timeout = timeout_eff + 1.0
         result: dict[str, Any] = {}
         for _attempt in range(2):
             eval_params: dict[str, Any] = {
@@ -486,7 +431,7 @@ class BrowserEvalMixin:
                 if callable(evaluate):
                     _eval_kwargs: dict[str, Any] = {
                         "context_id": context_id,
-                        "timeout": timeout_eff,
+                        "timeout": python_wait_timeout,
                     }
                     if self._callable_accepts_kw(evaluate, "timeout_ms"):
                         _eval_kwargs["timeout_ms"] = timeout_ms
@@ -496,7 +441,7 @@ class BrowserEvalMixin:
                         "Runtime.evaluate",
                         eval_params,
                         session_id=sid,
-                        timeout=timeout_eff,
+                        timeout=python_wait_timeout,
                     )
             except TimeoutError as exc:
                 _elapsed_s = round(time.monotonic() - _eval_started, 3)

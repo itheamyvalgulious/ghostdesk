@@ -31,6 +31,7 @@ from collections.abc import Callable
 from typing import Any
 
 from ghostdesk.models import CadenceMode
+from ghostdesk.proc_utils import ChildTrackerMixin
 
 logger = logging.getLogger(__name__)
 
@@ -692,7 +693,7 @@ def sample_inter_key_delay_ms(
     return int(max(18.0, min(320.0, val)))
 
 
-class HumanizedInputClient:
+class HumanizedInputClient(ChildTrackerMixin):
     """Async humanized pointer & keyboard client driving `wlr-inputd` over Unix domain socket."""
 
     def __init__(
@@ -721,70 +722,6 @@ class HumanizedInputClient:
         # daemon subreaper never steals their exit codes.
         self.child_tracker = child_tracker
         self._inflight_child_pids: set[int] = set()
-
-    def _tracker_call(self, verb: str, proc: Any, pid: int | None) -> None:
-        tracker = getattr(self, "child_tracker", None)
-        if tracker is None:
-            return
-        if verb == "register":
-            names = ("register_proc", "register", "track")
-        else:
-            names = ("unregister_proc", "unregister", "untrack")
-        for name in names:
-            fn = getattr(tracker, name, None)
-            if callable(fn):
-                fn(proc)
-                return
-        try:
-            if verb == "register" and pid is not None:
-                tracker.add(pid)  # type: ignore[attr-defined]
-            elif verb == "unregister" and pid is not None:
-                tracker.discard(pid)  # type: ignore[attr-defined]
-        except Exception:
-            pass
-
-    def _track_child_proc(self, proc: Any) -> None:
-        pid = getattr(proc, "pid", None)
-        try:
-            pid_int = int(pid) if pid is not None else None
-        except (TypeError, ValueError):
-            pid_int = None
-        if pid_int is not None:
-            inflight = getattr(self, "_inflight_child_pids", None)
-            if not isinstance(inflight, set):
-                inflight = set()
-                self._inflight_child_pids = inflight
-            inflight.add(pid_int)
-        self._tracker_call("register", proc, pid_int)
-
-    def _untrack_child_proc(self, proc: Any) -> None:
-        pid = getattr(proc, "pid", None)
-        try:
-            pid_int = int(pid) if pid is not None else None
-        except (TypeError, ValueError):
-            pid_int = None
-        if pid_int is not None:
-            inflight = getattr(self, "_inflight_child_pids", None)
-            if isinstance(inflight, set):
-                inflight.discard(pid_int)
-        self._tracker_call("unregister", proc, pid_int)
-
-    def tracked_child_pids(self) -> set[int]:
-        """Pids of this client's in-flight one-shot children (reaper guard)."""
-        tracked = set(getattr(self, "_inflight_child_pids", set()) or set())
-        tracker = getattr(self, "child_tracker", None)
-        pids_fn = getattr(tracker, "pids", None)
-        if callable(pids_fn):
-            try:
-                tracked |= {int(v) for v in pids_fn()}
-            except Exception:
-                pass
-        elif isinstance(tracker, (set, frozenset, list, tuple)):
-            try:
-                tracked |= {int(v) for v in tracker}
-            except (TypeError, ValueError):
-                pass
-        return tracked
 
     def set_trajectory_callback(self, cb: Callable[[dict[str, Any]], Any] | None) -> None:
         self.trajectory_callback = cb

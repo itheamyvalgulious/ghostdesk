@@ -22,7 +22,9 @@ from typing import Any
 from fastapi import HTTPException
 
 from ghostdesk.models import UIElement
-from ghostdesk.sandbox.browser.adapter import sanitize_untrusted_text
+from ghostdesk.sandbox.coords import CoordinateMapper
+from ghostdesk.sandbox.input_client import normalize_scroll_unit
+from ghostdesk.text_sanitize import sanitize_nested_strings, sanitize_untrusted_text
 
 # Preserve the pre-split logger name so log consumers/caplog filters that
 # key on `ghostdesk.sandbox.daemon` keep matching `validate_daemon_token`.
@@ -166,24 +168,14 @@ def resolve_batch_timeout_s(explicit_timeout_s: Any, n_steps: int) -> float:
 
 
 def sanitize_eval_value(value: Any, *, max_len: int = 12288) -> Any:
-    """Recursively sanitize a non-string `browser_eval` return value (pure).
-
-    Numbers/bools/None pass through untouched (preserving the adapter's
-    structured numeric results); strings go through the shared untrusted-text
-    sanitizer and containers are walked so nested page-controlled strings
-    cannot smuggle invisible/bidi characters past the daemon.
-    """
-    if isinstance(value, str):
-        return sanitize_untrusted_text(value, max_len)
-    if isinstance(value, list):
-        return [sanitize_eval_value(v, max_len=max_len) for v in value[:1000]]
-    if isinstance(value, dict):
-        return {
-            sanitize_untrusted_text(str(k), 200): sanitize_eval_value(v, max_len=max_len)
-            for k, v in list(value.items())[:1000]
-        }
-    if isinstance(value, (int, float, bool)) or value is None:
-        return value
+    """Recursively sanitize a non-string `browser_eval` return value (pure)."""
+    if isinstance(value, (str, list, tuple, dict, int, float, bool)) or value is None:
+        return sanitize_nested_strings(
+            value,
+            max_string_len=max_len,
+            max_key_len=200,
+            max_items=1000,
+        )
     try:
         text = json.dumps(value, ensure_ascii=False, default=str)
     except (TypeError, ValueError):
@@ -370,10 +362,14 @@ def resolve_observe_channel(
     chrome_pid: Any = None,
     chrome_focused: bool | None = None,
     has_native_dialog_over_chrome: bool = False,
+    scope: str | None = None,
+    overview: bool = False,
 ) -> str:
     """Pick the observe channel (pure): `"browser"` | `"native_text"` | `"other"`.
 
     Rules:
+    * Explicit desktop overview (`overview=True` or `scope="desktop"` without an
+      explicit Chrome `window_id`) routes `auto` to `"other"` (native desktop).
     * An explicit `window_id` naming a native window never routes to the
       browser (`native_text` for markdown/text, else `"other"` so the caller's
       desktop branching applies).
@@ -390,6 +386,9 @@ def resolve_observe_channel(
     if mode == "text":
         mode = "markdown"
     running = bool(browser_running)
+    scope_norm = str(scope or "").strip().lower()
+    if (overview or scope_norm == "desktop") and mode == "auto" and window_id is None:
+        return "other"
     if window_id is not None and target_win is not None:
         if is_chrome_window_dict(target_win, chrome_pid):
             if mode in ("markdown", "browser"):
@@ -462,15 +461,15 @@ def css_viewport_point_to_physical(
     chrome_left_offset: float = 0.0,
     dpr: float = 1.0,
 ) -> tuple[float, float]:
-    """Map a CSS-viewport point to physical screen px (pure).
-
-    Physical = Sway content-rect origin + Chrome UI offset + CSS point * DPR
-    (the same mapping as `CoordinateMapper.cdp_viewport_to_screen`).
-    """
-    scale = float(dpr) if dpr and float(dpr) > 0 else 1.0
-    return (
-        float(window_x) + float(chrome_left_offset or 0.0) + float(vx) * scale,
-        float(window_y) + float(chrome_top_offset or 0.0) + float(vy) * scale,
+    """Map a CSS-viewport point to physical screen px (delegates to `CoordinateMapper`)."""
+    return CoordinateMapper.css_viewport_to_physical_point(
+        vx,
+        vy,
+        window_x=window_x,
+        window_y=window_y,
+        chrome_top_offset=chrome_top_offset,
+        chrome_left_offset=chrome_left_offset,
+        dpr=dpr,
     )
 
 
@@ -740,10 +739,12 @@ def diff_native_elements(
             lines.append(f"+ {line}")
             added.append(line)
             continue
+        prev_states = sorted(s for s in (prev.states or []) if s != "offscreen")
+        cur_states = sorted(s for s in (el.states or []) if s != "offscreen")
         if (
             (prev.name or "") != (el.name or "")
             or (str(prev.value or "")) != (str(el.value or ""))
-            or list(prev.states or []) != list(el.states or [])
+            or prev_states != cur_states
             or prev.role != el.role
         ):
             lines.append(f"~ {line}")
@@ -833,8 +834,6 @@ def compute_snapshot_freshness(
 
 def resolve_scroll_args(args: dict[str, Any]) -> dict[str, Any]:
     """Resolve scroll `unit`/`dx`/`dy` with the Phase-2 default `unit="viewport"` (pure)."""
-    from ghostdesk.sandbox.input_client import normalize_scroll_unit
-
     raw_unit = args.get("unit")
     unit = normalize_scroll_unit(raw_unit) if str(raw_unit or "").strip() else "viewport"
     amount = args.get("amount")

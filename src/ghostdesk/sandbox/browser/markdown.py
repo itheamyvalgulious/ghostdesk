@@ -194,6 +194,7 @@ def render_page_markdown(
     """
     controls = index.controls() if include_controls else {}
     boilerplate = index.boilerplate_roots() if scope != "document" else set()
+    text_cap = max(1200, int(max_chars or 0))
     lines: list[dict[str, Any]] = []
     consumed_emit: set[int] = set()
 
@@ -322,9 +323,12 @@ def render_page_markdown(
             return ""
         tag = index.node_tag(bid)
         if index.node_type.get(bid) == 3 or tag.upper() == "#TEXT":
-            return sanitize_untrusted_text(index.node_value.get(bid, ""), 1200)
+            return sanitize_untrusted_text(index.node_value.get(bid, ""), text_cap)
         if tag in _SKIP_RENDER_TAGS:
             return ""
+        if tag == "IMG":
+            alt = sanitize_untrusted_text((index.attrs.get(bid) or {}).get("alt"), 240)
+            return alt
         if tag.upper() in ("#DOCUMENT", "HTML", "HEAD", "#SHADOW-ROOT"):
             # Transparent document roots (HEAD contributes nothing): flatten children.
             if tag.upper() == "HEAD":
@@ -336,7 +340,7 @@ def render_page_markdown(
                 piece = inline_text(child, depth + 1)
                 if piece:
                     parts.append(piece)
-            return sanitize_untrusted_text(" ".join(parts), 1200)
+            return sanitize_untrusted_text(" ".join(parts), text_cap)
         parts: list[str] = []
         for child in index.children_of(bid):
             if index.is_hidden(child):
@@ -355,13 +359,13 @@ def render_page_markdown(
                 parts.append(control_token(child, controls[child]))
                 consumed_emit.add(child)
                 continue
-            inline_tags = ("SPAN", "A", "LABEL", "STRONG", "EM", "B", "I", "CODE", "SMALL")
+            inline_tags = ("SPAN", "A", "LABEL", "STRONG", "EM", "B", "I", "CODE", "SMALL", "IMG")
             if index.is_blockish(child) and ctag not in inline_tags:
                 continue
             sub = inline_text(child, depth + 1)
             if sub and not _is_duplicate_of_prev_consumed_control(bid, child, sub):
                 parts.append(sub)
-        return sanitize_untrusted_text(" ".join(p for p in parts if p), 1200)
+        return sanitize_untrusted_text(" ".join(p for p in parts if p), text_cap)
 
     def walk(bid: int, indent: int = 0) -> None:
         if index.is_hidden(bid):
@@ -382,6 +386,11 @@ def render_page_markdown(
                 walk(child, indent)
             return
         if tag in _SKIP_RENDER_TAGS or tag in ("IFRAME", "FRAME", "OBJECT", "EMBED", "SVG"):
+            return
+        if tag == "IMG":
+            alt = sanitize_untrusted_text((index.attrs.get(bid) or {}).get("alt"), 240)
+            if alt:
+                emit(alt, bid)
             return
         if bid in controls:
             emit_control(bid, controls[bid], indent=indent)
@@ -621,11 +630,15 @@ def render_page_markdown(
                         kept.append(line)
                         last_heading = line["text"]
                         continue
-                    # Same/higher-level heading ends any retained section; it
-                    # stays pending as context for ordinary block matches below.
+                    # Same/higher-level heading ends any retained section; if it
+                    # partially matches under BM25, keep the heading itself (do
+                    # not retain its entire section), otherwise hold it as
+                    # pending context for ordinary block matches below.
                     section_level = None
                     keep_controls = False
                     last_heading = line["text"]
+                    if block_scores[idx] > 0.0:
+                        kept.append(line)
                     continue
                 if section_level is not None:
                     kept.append(line)
@@ -650,7 +663,12 @@ def render_page_markdown(
 
     if scope == "viewport" and viewport is not None:
         top, bottom = float(viewport[0]), float(viewport[1])
-        lines = [ln for ln in lines if ln["y1"] > top and ln["y0"] < bottom]
+        lines = [
+            ln
+            for ln in lines
+            if (ln["y1"] > top and ln["y0"] < bottom)
+            or (top <= 0.0 and ln["y0"] == 0.0 and ln["y1"] == 0.0)
+        ]
 
     # R20 item 5 (stage 2): allocate real refs only now, for the controls
     # that survived query/viewport filtering, in output (document) order.

@@ -29,6 +29,7 @@ import threading
 from typing import Any
 
 from ghostdesk.models import ElementSource, UIElement
+from ghostdesk.proc_utils import await_proc_wait, proc_kill, reap_after_cancel
 from ghostdesk.sandbox.desktop.app_launcher import (
     KNOWN_QT_APPS,
     DesktopAppLauncher,
@@ -264,27 +265,11 @@ class AtspiCollector:
     @staticmethod
     async def _await_proc_wait(proc: Any, timeout: float = 0.5) -> None:
         """Await `proc.wait()` (tolerating sync/async test doubles), bounded."""
-        try:
-            res = proc.wait()
-        except Exception:
-            return
-        if inspect.isawaitable(res):
-            try:
-                await asyncio.wait_for(res, timeout=timeout)
-            except Exception:
-                pass
+        await await_proc_wait(proc, timeout=timeout)
 
     @staticmethod
     async def _proc_kill(proc: Any) -> None:
-        try:
-            res = proc.kill()  # SIGKILL on POSIX: a frozen D-Bus call cannot be negotiated with
-        except Exception:
-            return
-        if inspect.isawaitable(res):
-            try:
-                await res
-            except Exception:
-                pass
+        await proc_kill(proc)
 
     async def _reap_worker(self, proc: Any) -> None:
         """Reclaim an exited/EOF worker: `wait()` first, *then* clear `_proc`.
@@ -296,20 +281,18 @@ class AtspiCollector:
         """
         if proc is None:
             return
-        # Always reap via wait() first (idempotent for an already-exited
-        # asyncio process, and observable on test doubles), then clear.
-        await self._await_proc_wait(proc, timeout=0.5)
+        await await_proc_wait(proc, timeout=0.5)
         if getattr(proc, "returncode", None) is None:
-            await self._proc_kill(proc)
-            await self._await_proc_wait(proc, timeout=0.5)
+            await proc_kill(proc)
+            await await_proc_wait(proc, timeout=0.5)
         if self._proc is proc:
             self._proc = None
 
     async def _reap_after_cancel(self, proc: Any) -> None:
-        """Cancellation回收: 先无条件kill(挂起worker必杀, _proc_kill吞错),
-        再_reap_worker走wait+清_proc。与流异常分支共用同一回收语义。"""
-        await self._proc_kill(proc)
-        await self._reap_worker(proc)
+        """Cancellation回收: kill + wait + clear `_proc`."""
+        await reap_after_cancel(proc)
+        if self._proc is proc:
+            self._proc = None
 
     async def _ensure_worker(self) -> asyncio.subprocess.Process | None:
         if self._proc is not None and self._proc.returncode is None:
@@ -817,6 +800,27 @@ class AtspiCollector:
             if _one_shot_pid is not None:
                 self._inflight_one_shot_pids_set().discard(_one_shot_pid)
 
+    def _record_one_shot_stream_meta(
+        self,
+        res: dict[str, Any],
+        done_meta: dict[str, Any],
+    ) -> tuple[Any, dict[str, Any]]:
+        """Update `_last_stream_error` and `done_meta` from a one-shot stream result."""
+        stream_error = res.get("stream_error")
+        meta = dict(done_meta)
+        if stream_error is not None:
+            self._last_stream_error = str(stream_error)
+            meta["stream_error"] = str(stream_error)
+        bad_count = int(res.get("bad_line_count") or 0)
+        if bad_count:
+            bad_err = str(res.get("bad_line_error") or f"unparsable_worker_lines: {bad_count}")
+            meta["stream_error"] = meta.get("stream_error") or bad_err
+            meta["bad_line_count"] = bad_count
+            meta["worker_bad_line_count"] = bad_count
+            if stream_error is None:
+                self._last_stream_error = bad_err
+        return stream_error, meta
+
     async def _run_one_shot_worker_with_meta(
         self,
         worker_args: list[str],
@@ -872,31 +876,15 @@ class AtspiCollector:
                 saw_done = True
                 done_meta = {k: v for k, v in obj.items() if k not in ("kind", "ok", "id")}
         timed_out = bool(res.get("timed_out"))
-        stream_error = res.get("stream_error")
         if timed_out:
             logger.warning(
                 "AT-SPI2 worker hit %.2fs hard timeout (frozen D-Bus window); killing worker cleanly (partial=%d)",
                 _eff_timeout,
                 len(records),
             )
+        stream_error, done_meta = self._record_one_shot_stream_meta(res, done_meta)
         if stream_error is not None:
-            self._last_stream_error = str(stream_error)
-            # Local (per-call) copy in the returned meta: concurrent
-            # one-shot calls share `_last_stream_error`, so callers must
-            # prefer this call's meta over re-reading the shared field.
-            done_meta = {**done_meta, "stream_error": str(stream_error)}
             logger.warning("AT-SPI2 one-shot worker stream error (%s); partial=%d kept, remainder discarded", stream_error, len(records))
-        _bad_count = int(res.get("bad_line_count") or 0)
-        if _bad_count:
-            _bad_err = str(res.get("bad_line_error") or f"unparsable_worker_lines: {_bad_count}")
-            done_meta = {
-                **done_meta,
-                "stream_error": done_meta.get("stream_error") or _bad_err,
-                "bad_line_count": _bad_count,
-                "worker_bad_line_count": _bad_count,
-            }
-            if stream_error is None:
-                self._last_stream_error = _bad_err
         # (R20, P1) One-shot twin of the resident rule: EOF after ≥1 node
         # record but no terminal `done` is a structured partial
         # (`worker_eof_partial`), never a clean complete walk. Tracked via
@@ -1326,7 +1314,7 @@ class AtspiCollector:
                 f"(resident: {resident_bad_line_error}; one_shot: {one_shot_bad_line_error})"
             )
 
-        fixed_nodes = fix_wayland_offset(raw_nodes, sway_windows or [])
+        fixed_nodes = fix_wayland_offset(raw_nodes, sway_windows or [], target_window_id=window_id)
         _empty_window = False
         if window_id is not None and sway_windows:
             with_ids = [
@@ -1843,6 +1831,9 @@ class AtspiCollector:
             "partial_count", "text_truncated", "node_text_truncated",
         )
         _payload_dict = payload if isinstance(payload, dict) else {}
+        _rpc_explicit_error = bool(
+            _payload_dict.get("kind") in (None, "done") and _payload_dict.get("ok") is False
+        )
         rpc_clean_done = bool(
             any(k in _payload_dict for k in _rpc_meta_keys)
             and _payload_dict.get("ok")
@@ -1853,24 +1844,10 @@ class AtspiCollector:
             and not _payload_dict.get("timed_out")
             and not _payload_dict.get("drain_timed_out")
         )
-        if _records or rpc_clean_done:
-            # (R17, Item4; R19 wire contract) The serve worker streams
-            # every node line into this parent's `_records` and its
-            # `done` frame carries no `text_payload` at all. Assemble
-            # the final text ONCE from the streamed records here (R13's
-            # unified `text_segments_from_accessible`); worker text and
-            # records are二选一, never both assembled. The
-            # `text_payload` fallback below remains only for workers
-            # that delivered no node lines at all (and for any
-            # payload a legacy worker still sends, which is ignored
-            # whenever records are present).
+        if _records or rpc_clean_done or _rpc_explicit_error:
             result = _text_segments_from_accessible(
                 _records or [], offset=offset, max_chars=max_chars
             )
-            # (R23) Fold the RPC done meta into the result: per-node
-            # text truncation from the payload itself, and traversal
-            # truncation (caps/pruning) that the records alone cannot
-            # express — previously discarded entirely.
             node_trunc = bool(
                 result.get("text_truncated")
                 or _payload_dict.get("text_truncated")
@@ -1894,11 +1871,16 @@ class AtspiCollector:
                 **result,
                 "text_truncated": node_trunc,
                 "node_text_truncated": node_trunc,
-                "truncated": bool(result.get("truncated") or node_trunc or _traversal_trunc),
+                "truncated": bool(result.get("truncated") or node_trunc or _traversal_trunc or _rpc_explicit_error),
                 "timed_out": False,
                 "source": "atspi_text",
             }
-            if _payload_dict.get("partial"):
+            if _rpc_explicit_error:
+                clean_out["partial"] = True
+                clean_out["error_code"] = str(_payload_dict.get("error_code") or "atspi_worker_error")
+                if _payload_dict.get("error"):
+                    clean_out["error"] = str(_payload_dict["error"])
+            elif _payload_dict.get("partial"):
                 clean_out["partial"] = True
                 if _payload_dict.get("error_code"):
                     clean_out["error_code"] = _payload_dict["error_code"]
@@ -1971,7 +1953,11 @@ class AtspiCollector:
         records, _ = await self._run_isolated_worker(args, timeout_sec=0.75)
         if not records:
             return None
-        fixed = fix_wayland_offset(records, sway_windows or [])
+        fixed = fix_wayland_offset(
+            records,
+            sway_windows or [],
+            target_window_id=backend_handle.get("window_id"),
+        )
         bbox = fixed[0].get("bbox")
         if isinstance(bbox, list) and len(bbox) == 4 and bbox[2] > 1 and bbox[3] > 1:
             return [int(v) for v in bbox]
@@ -2003,14 +1989,13 @@ class AtspiCollector:
             elif obj.get("kind") == "action_result":
                 result = {k: v for k, v in obj.items() if k != "kind"}
         timed_out = bool(res.get("timed_out"))
-        stream_error = res.get("stream_error")
+        stream_error, stream_meta = self._record_one_shot_stream_meta(res, {})
         if stream_error is not None and result is None:
-            self._last_stream_error = stream_error
             return {
                 "ok": False,
                 "error_code": "worker_stream_error",
                 "error": f"AT-SPI one-shot action worker stream failed ({stream_error})",
-                "stream_error": stream_error,
+                "stream_error": stream_meta.get("stream_error", stream_error),
                 "actions": [],
                 "timed_out": bool(timed_out),
             }
@@ -2037,6 +2022,7 @@ class AtspiCollector:
         action: str = "invoke",
         action_name: str | None = None,
         value: Any = None,
+        expected_meta: dict[str, Any] | None = None,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         """Semantic AT-SPI action on one node via the resident worker (one-shot fallback).
@@ -2081,6 +2067,8 @@ class AtspiCollector:
             rpc_args["action_name"] = str(action_name)
         if value is not None:
             rpc_args["value"] = value
+        if isinstance(expected_meta, dict) and expected_meta:
+            rpc_args["expected_meta"] = dict(expected_meta)
         # (R18) ONE total deadline for resident RPC -> one-shot, same
         # ledger as collect/extract_text: the resident segment draws
         # only the remaining budget, never a fresh full timeout.
@@ -2156,6 +2144,8 @@ class AtspiCollector:
             one_args.extend([f"--action-name={action_name}"])
         if value is not None:
             one_args.extend([f"--action-value={value}"])
+        if isinstance(expected_meta, dict) and expected_meta:
+            one_args.extend([f"--expected-meta={json.dumps(expected_meta, ensure_ascii=False)}"])
         one_result = await self._run_one_shot_action(one_args, timeout_sec=_fallback_remaining)
         if isinstance(one_result, dict):
             return _enrich(one_result, "one_shot_worker")

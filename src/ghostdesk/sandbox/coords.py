@@ -177,8 +177,17 @@ class CoordinateMapper:
         vx_vis = (vx - cal.visual_offset_x) * cal.visual_scale
         vy_vis = (vy - cal.visual_offset_y) * cal.visual_scale
 
-        sx = int(round(cal.window_x + cal.chrome_left_offset + vx_vis * cal.dpr))
-        sy = int(round(cal.window_y + cal.chrome_top_offset + vy_vis * cal.dpr))
+        sx_f, sy_f = self.css_viewport_to_physical_point(
+            vx_vis,
+            vy_vis,
+            window_x=cal.window_x,
+            window_y=cal.window_y,
+            chrome_top_offset=cal.chrome_top_offset,
+            chrome_left_offset=cal.chrome_left_offset,
+            dpr=cal.dpr,
+        )
+        sx = int(round(sx_f))
+        sy = int(round(sy_f))
         sw = max(1, int(round(vw * cal.visual_scale * cal.dpr)))
         sh = max(1, int(round(vh * cal.visual_scale * cal.dpr)))
 
@@ -187,6 +196,24 @@ class CoordinateMapper:
             is_offscreen = True
 
         return ([sx, sy, sw, sh], is_offscreen)
+
+    @staticmethod
+    def css_viewport_to_physical_point(
+        vx: float,
+        vy: float,
+        *,
+        window_x: float = 0.0,
+        window_y: float = 0.0,
+        chrome_top_offset: float = 0.0,
+        chrome_left_offset: float = 0.0,
+        dpr: float = 1.0,
+    ) -> tuple[float, float]:
+        """Map one CSS-viewport point `(vx, vy)` to physical screen `(sx, sy)` (pure)."""
+        scale = float(dpr) if dpr and float(dpr) > 0 else 1.0
+        return (
+            float(window_x) + float(chrome_left_offset or 0.0) + float(vx) * scale,
+            float(window_y) + float(chrome_top_offset or 0.0) + float(vy) * scale,
+        )
 
     def atspi_to_screen(
         self,

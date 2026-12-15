@@ -490,8 +490,8 @@ class PipeCDPClient:
     async def get_layout_metrics(self, session_id: str) -> dict[str, Any]:
         return await self.send("Page.getLayoutMetrics", {}, session_id=session_id)
 
-    async def get_frame_tree(self, session_id: str) -> dict[str, Any]:
-        return await self.send("Page.getFrameTree", {}, session_id=session_id)
+    async def get_frame_tree(self, session_id: str, timeout: float = 15.0) -> dict[str, Any]:
+        return await self.send("Page.getFrameTree", {}, session_id=session_id, timeout=float(timeout))
 
     async def get_document(
         self,

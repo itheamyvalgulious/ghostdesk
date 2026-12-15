@@ -14,9 +14,11 @@ import asyncio
 import base64
 import contextlib
 import hmac
+import importlib
+import inspect
 import os
 import time
-from typing import Any, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, JSONResponse
@@ -28,9 +30,22 @@ from ghostdesk.sandbox.daemon_helpers import (
     validate_daemon_token,
 )
 
+if TYPE_CHECKING:
+    from ghostdesk.sandbox.daemon import GhostDeskDaemon
+
+
+def _opt_int(body: dict[str, Any], key: str, default: int) -> int:
+    val = body.get(key)
+    return int(val) if val is not None else default
+
+
+def _opt_float(body: dict[str, Any], key: str, default: float) -> float:
+    val = body.get(key)
+    return float(val) if val is not None else default
+
 
 def create_app(
-    daemon: Any = None,
+    daemon: GhostDeskDaemon | Any = None,
     daemon_token: str | None = None,
     *,
     daemon_factory: Callable[..., Any] | None = None,
@@ -51,9 +66,8 @@ def create_app(
             daemon_token if daemon_token is not None else os.environ.get("GHOSTDESK_DAEMON_TOKEN", "")
         )
         if daemon_factory is None:
-            from ghostdesk.sandbox.daemon import GhostDeskDaemon as _GhostDeskDaemon
-
-            _factory = _GhostDeskDaemon
+            _daemon_mod = importlib.import_module("ghostdesk.sandbox.daemon")
+            _factory = _daemon_mod.GhostDeskDaemon
         else:
             _factory = daemon_factory
         rt = _factory(daemon_token=daemon_token)
@@ -203,11 +217,11 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             mode=str(body.get("mode") or "auto"),
             include_screenshot=bool(body.get("include_screenshot", False)),
             som=bool(body.get("som", False)),
-            max_elements=int(body.get("max_elements") or 120),
+            max_elements=_opt_int(body, "max_elements", 120),
             view=str(body.get("view") or "auto"),
-            text_offset=int(body["text_offset"]) if body.get("text_offset") is not None else 0,
-            text_max_chars=int(body["text_max_chars"]) if body.get("text_max_chars") is not None else 6000,
-            text_scope=str(body.get("text_scope") or "document"),
+            text_offset=_opt_int(body, "text_offset", 0),
+            text_max_chars=_opt_int(body, "text_max_chars", 6000),
+            text_scope=str(body["text_scope"]) if body.get("text_scope") is not None else None,
             scope=str(body["scope"]) if body.get("scope") is not None else None,
             window_id=parse_http_window_id(body.get("window_id")),
             region=[int(v) for v in region] if isinstance(region, list) and len(region) == 4 else None,
@@ -232,8 +246,8 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             near_text=str(body["near_text"]) if body.get("near_text") else None,
             in_viewport=bool(body.get("in_viewport", False)),
             window_id=parse_http_window_id(body.get("window_id")),
-            offset=int(body.get("offset") or 0),
-            limit=int(body.get("limit") or 20),
+            offset=_opt_int(body, "offset", 0),
+            limit=_opt_int(body, "limit", 20),
         )
 
     @app.post("/screenshot")
@@ -241,7 +255,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         body = await request.json() if (await request.body()) else {}
         region = body.get("region")
         som = bool(body.get("som", False))
-        max_width = int(body.get("max_width") or 1920)
+        max_width = _opt_int(body, "max_width", 1920)
 
         png_bytes, (orig_w, orig_h) = await rt.sway.capture_screenshot(
             region=region,
@@ -256,19 +270,26 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         region_list = [int(v) for v in region] if isinstance(region, (list, tuple)) and len(region) == 4 else None
 
         snap_id: str | None = rt.latest_snapshot.snapshot_id if rt.latest_snapshot else None
+        som_skipped_stale = False
         if som:
             if rt.latest_snapshot is None:
                 snap = await rt.observe(mode="auto", include_screenshot=False, som=False)
                 snap_id = snap.snapshot_id
-            els = rt.latest_snapshot.elements if rt.latest_snapshot else []
-            reg_off = (int(region[0]), int(region[1])) if region and len(region) == 4 else (0, 0)
-            out_png, out_w, out_h = await asyncio.to_thread(
-                rt.som.annotate,
-                png_bytes,
-                els,
-                max_width=max_width,
-                region_offset=reg_off,
-            )
+            if getattr(rt, "_snapshot_invalidated", False):
+                som_skipped_stale = True
+                out_png, out_w, out_h = await asyncio.to_thread(
+                    rt.som.resize_image, png_bytes, max_width=max_width
+                )
+            else:
+                els = rt.latest_snapshot.elements if rt.latest_snapshot else []
+                reg_off = (int(region[0]), int(region[1])) if region and len(region) == 4 else (0, 0)
+                out_png, out_w, out_h = await asyncio.to_thread(
+                    rt.som.annotate,
+                    png_bytes,
+                    els,
+                    max_width=max_width,
+                    region_offset=reg_off,
+                )
         else:
             out_png, out_w, out_h = await asyncio.to_thread(
                 rt.som.resize_image, png_bytes, max_width=max_width
@@ -300,6 +321,9 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             snapshot_epoch=int(_snap_pair[0]) if _snap_pair is not None else None,
             current_epoch=int(rt.action_lock.stale_snapshot_epoch),
         )
+        shot_meta: dict[str, Any] = {"region": region_list}
+        if som_skipped_stale:
+            shot_meta["som_skipped_stale"] = True
         return {
             "ok": True,
             "image_b64": base64.b64encode(out_png).decode("ascii"),
@@ -308,7 +332,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             "height": out_h,
             "screen_size": [orig_w, orig_h],
             "region": region_list,
-            "meta": {"region": region_list},
+            "meta": shot_meta,
             "snapshot_id": snap_id,
             **freshness,
         }
@@ -318,11 +342,13 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         body = await request.json()
         ref = body.get("ref")
         bbox = body.get("bbox")
-        padding = int(body.get("padding") if body.get("padding") is not None else 24)
+        padding = _opt_int(body, "padding", 24)
+        offscreen = False
 
         if ref:
             el = rt._lookup_ref(str(ref), snapshot_id=body.get("snapshot_id"))
             target_bbox = el.bbox_screen
+            offscreen = "offscreen" in [str(s).lower() for s in (getattr(el, "states", None) or [])]
         elif isinstance(bbox, list) and len(bbox) == 4:
             target_bbox = [int(v) for v in bbox]
         else:
@@ -337,7 +363,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         cropped_png, actual_bbox = await asyncio.to_thread(
             rt.som.crop_zoom, png_bytes, target_bbox, padding=padding, grid=grid
         )
-        return {
+        out_crop: dict[str, Any] = {
             "ok": True,
             "image_b64": base64.b64encode(cropped_png).decode("ascii"),
             "mime": "image/png",
@@ -346,6 +372,10 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             "height": actual_bbox[3],
             "grid": grid,
         }
+        if offscreen:
+            out_crop["offscreen"] = True
+            out_crop["warning"] = "Target element is marked [offscreen]; crop bbox may be off-viewport"
+        return out_crop
 
     @app.post("/act/click")
     async def act_click(request: Request) -> dict[str, Any]:
@@ -408,7 +438,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             cadence_default=str(body.get("cadence") or "fast"),
             stop_on_error=bool(body.get("stop_on_error", True)),
             include_screenshot=bool(body.get("include_screenshot", False)),
-            max_width=int(body.get("max_width") or 1280),
+            max_width=_opt_int(body, "max_width", 1280),
             timeout_s=_batch_timeout_s,
         )
 
@@ -418,7 +448,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         return await rt.browser_eval(
             expression=str(body.get("expression") or ""),
             world=str(body.get("world") or "isolated"),
-            timeout_s=float(body.get("timeout_s") or 10.0),
+            timeout_s=_opt_float(body, "timeout_s", 10.0),
         )
 
     async def _handle_ui_action_request(request: Request) -> dict[str, Any]:
@@ -428,7 +458,7 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             action=str(body.get("action") or "invoke"),
             ref=str(body["ref"]) if body.get("ref") else None,
             text=str(body["text"]) if body.get("text") else None,
-            index=int(body.get("index") or 0),
+            index=_opt_int(body, "index", 0),
             role=str(body["role"]) if body.get("role") else None,
             near_text=str(body["near_text"]) if body.get("near_text") else None,
             window_id=parse_http_window_id(body.get("window_id")),
@@ -559,19 +589,135 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
                 raise HTTPException(status_code=400, detail=str(exc)) from exc
 
             if res.get("action") == "resolution" and res.get("ok"):
-                # Resolution change invalidates every pre-change coordinate
-                # space: bump the epoch so old `@eN` snapshots are void
-                # under lookup/freshness, not merely flag-stale.
-                rt._mark_snapshot_stale("window_resolution", bump_epoch=True)
-                sw, sh = res["screen_size"]
-                rt.coords.set_screen_size(sw, sh)
-                await rt.input_client.set_extent(sw, sh)
-                await rt.broadcast_event("state_changed", {"screen_size": [sw, sh]})
+                await _apply_resolution_update(res)
             else:
                 rt._mark_snapshot_stale("window_focus")
             return res
 
         return await rt._guarded_ai_call(_do_window_focus)
+
+    async def _apply_resolution_update(res: dict[str, Any]) -> None:
+        rt._mark_snapshot_stale("window_resolution", bump_epoch=True)
+        sw, sh = res["screen_size"]
+        rt.coords.set_screen_size(sw, sh)
+        await rt.input_client.set_extent(sw, sh)
+        await rt.broadcast_event("state_changed", {"screen_size": [sw, sh]})
+
+    async def _run_serial_unlocked(fn: Callable[[], Any]) -> Any:
+        serial = getattr(getattr(rt, "action_lock", None), "serial_lock", None)
+        if serial is not None:
+            async with serial:
+                return await fn()
+        return await fn()
+
+    @app.post("/ui/type")
+    async def ui_type(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        return await rt.execute_action(
+            "type",
+            {
+                "text": str(body.get("text") or ""),
+                "cadence": str(body.get("cadence") or "fast"),
+                "strategy": str(body.get("strategy") or "auto"),
+            },
+            allow_during_human_takeover=True,
+            verify_override="none",
+        )
+
+    @app.post("/ui/clipboard")
+    async def ui_clipboard_set(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        txt = str(body.get("text") or "")
+
+        async def _do_set() -> dict[str, Any]:
+            ok = await rt.input_client.set_clipboard_text(txt)
+            return {"ok": ok, "length": len(txt)}
+
+        return await _run_serial_unlocked(_do_set)
+
+    @app.post("/ui/resolution")
+    async def ui_resolution(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        res_spec = body.get("resolution")
+        if not res_spec:
+            w_val = body.get("width")
+            h_val = body.get("height")
+            if w_val is not None and h_val is not None:
+                try:
+                    w_i, h_i = int(w_val), int(h_val)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"width and height must be integers: {exc}") from exc
+                if w_i <= 0 or h_i <= 0:
+                    raise HTTPException(status_code=400, detail="width and height must be positive integers")
+                res_spec = f"{w_i}x{h_i}"
+        if not res_spec:
+            raise HTTPException(status_code=400, detail="width and height (or resolution) required")
+
+        async def _do_res() -> dict[str, Any]:
+            try:
+                res = await rt.sway.control_window(action="resolution", resolution=str(res_spec))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            if res.get("ok"):
+                await _apply_resolution_update(res)
+            return res
+
+        return await _run_serial_unlocked(_do_res)
+
+    @app.post("/ui/chrome")
+    async def ui_chrome(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        action = str(body.get("action") or "").strip().lower()
+        if action not in ("start", "stop", "restart"):
+            raise HTTPException(status_code=400, detail="action must be 'start', 'stop', or 'restart'")
+        url = str(body.get("url") or "").strip()
+        mode = str(body.get("mode") or "").strip() or None
+
+        async def _ensure_started_with_opts() -> None:
+            fn = rt.browser.ensure_started
+            try:
+                params = inspect.signature(fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            start_kwargs: dict[str, Any] = {}
+            if mode is not None and ("mode" in params or has_varkw):
+                start_kwargs["mode"] = mode
+            if url and ("initial_url" in params or has_varkw):
+                start_kwargs["initial_url"] = url
+            await fn(**start_kwargs)
+
+        async def _do_chrome() -> dict[str, Any]:
+            if action == "start":
+                was_running = bool(rt.browser.is_running)
+                await _ensure_started_with_opts()
+                if was_running and url and url != "about:blank" and callable(getattr(rt.browser, "open_url", None)):
+                    await rt.browser.open_url(url=url, mode=mode or getattr(rt.browser, "mode", "stealth_cdp"))
+                rt._mark_snapshot_stale("browser_start", bump_epoch=bool(was_running and url and url != "about:blank"))
+            elif action == "stop":
+                if rt.browser.is_running:
+                    await rt.browser.stop()
+                rt._mark_snapshot_stale("browser_stop")
+            else:
+                if rt.browser.is_running:
+                    await rt.browser.stop()
+                await _ensure_started_with_opts()
+                rt._mark_snapshot_stale("browser_restart", bump_epoch=True)
+            return {"ok": True, "action": action, "running": bool(rt.browser.is_running)}
+
+        return await _run_serial_unlocked(_do_chrome)
+
+    @app.post("/ui/terminal")
+    async def ui_terminal(request: Request) -> dict[str, Any]:
+        _ = await request.body()
+
+        async def _do_term() -> dict[str, Any]:
+            result = await rt.app_launcher.launch(command="foot", app_type="wayland")
+            if not isinstance(result, dict) or result.get("ok", True):
+                rt._mark_snapshot_stale("ui_terminal")
+            return result
+
+        return await _run_serial_unlocked(_do_term)
 
     @app.post("/desktop/app_launch")
     async def desktop_app_launch(request: Request) -> dict[str, Any]:
@@ -657,10 +803,10 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         return await asyncio.to_thread(rt.stage_files, body)
 
     @app.get("/traces")
-    async def get_traces(limit: int = 80) -> dict[str, Any]:
+    async def get_traces(limit: int = 80, include_thumbs: bool = False) -> dict[str, Any]:
         return {
             "ok": True,
-            "traces": rt.traces.list_traces(limit=limit, include_thumbs=True),
+            "traces": rt.traces.list_traces(limit=limit, include_thumbs=include_thumbs),
             "recordings": rt.traces.list_recordings(),
         }
 

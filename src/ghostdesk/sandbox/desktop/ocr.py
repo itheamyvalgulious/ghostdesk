@@ -7,6 +7,7 @@ import collections
 import hashlib
 import io
 import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -103,6 +104,10 @@ def _decode_rgb_roi(
         return np.asarray(full_im.crop((rx, ry, rx + rw, ry + rh)).convert("RGB"), dtype=np.uint8)
 
 
+_DEFAULT_DECODE_GRAY_ROI = _decode_gray_roi
+_DEFAULT_DECODE_RGB_ROI = _decode_rgb_roi
+
+
 @dataclass
 class _CachedOcrEntry:
     phash: int
@@ -172,7 +177,11 @@ class RapidOcrEngine:
                     from rapidocr_onnxruntime import RapidOCR
 
                     logger.info("Lazy-loading RapidOCR (PP-OCRv4 mobile ONNXRuntime)")
-                    self._engine = RapidOCR()
+                    threads = min(4, max(1, os.cpu_count() or 2))
+                    try:
+                        self._engine = RapidOCR(intra_op_num_threads=threads)
+                    except TypeError:
+                        self._engine = RapidOCR()
         return self._engine
 
     @staticmethod
@@ -349,9 +358,10 @@ class RapidOcrEngine:
         grid_thumb: np.ndarray,
         t0: float,
         image_size: tuple[int, int] | None = None,
+        rgb_crop: np.ndarray | None = None,
     ) -> tuple[list[UIElement], dict[str, Any]]:
         rx, ry, rw, rh = roi_rect
-        np_crop_rgb = _decode_rgb_roi(screenshot_bytes, roi_rect)
+        np_crop_rgb = rgb_crop if rgb_crop is not None else _decode_rgb_roi(screenshot_bytes, roi_rect)
         engine = self._ensure_engine()
         raw_res, _ = engine(np_crop_rgb)
 
@@ -457,7 +467,23 @@ class RapidOcrEngine:
         if fast_hit is not None:
             return self._result_from_byte_hit(fast_hit, t0)
 
-        gray_roi, (rx, ry, rw, rh) = _decode_gray_roi(screenshot_bytes, roi)
+        bgr_crop: np.ndarray | None = None
+        if (
+            _cv2 is not None
+            and _decode_gray_roi is _DEFAULT_DECODE_GRAY_ROI
+            and _decode_rgb_roi is _DEFAULT_DECODE_RGB_ROI
+        ):
+            buf = np.frombuffer(screenshot_bytes, dtype=np.uint8)
+            bgr = _cv2.imdecode(buf, _cv2.IMREAD_COLOR)
+            if bgr is not None:
+                img_h, img_w = bgr.shape[:2]
+                rx, ry, rw, rh = self._normalize_roi(img_w, img_h, roi)
+                bgr_crop = bgr[ry : ry + rh, rx : rx + rw]
+                gray_roi = _cv2.cvtColor(bgr_crop, _cv2.COLOR_BGR2GRAY)
+            else:
+                gray_roi, (rx, ry, rw, rh) = _decode_gray_roi(screenshot_bytes, roi)
+        else:
+            gray_roi, (rx, ry, rw, rh) = _decode_gray_roi(screenshot_bytes, roi)
         phash = compute_phash64(gray_roi)
         grid_thumb = _area_downsample_gray(gray_roi, (96, 54))
         cached = self._lookup_phash_cache(phash, (rw, rh), grid_thumb=grid_thumb)
@@ -474,8 +500,20 @@ class RapidOcrEngine:
             )
             return (els, meta)
 
+        rgb_crop = (
+            _cv2.cvtColor(bgr_crop, _cv2.COLOR_BGR2RGB)
+            if bgr_crop is not None and _cv2 is not None
+            else None
+        )
         return self._run_inference(
-            screenshot_bytes, (rx, ry, rw, rh), phash, digest, grid_thumb, t0, image_size=img_size
+            screenshot_bytes,
+            (rx, ry, rw, rh),
+            phash,
+            digest,
+            grid_thumb,
+            t0,
+            image_size=img_size,
+            rgb_crop=rgb_crop,
         )
 
     def recognize_sync(

@@ -756,6 +756,9 @@ class PageDomIndex:
         self.node_real_bid: dict[int, int] = {
             int(k): int(v) for k, v in (self.info.get("node_real_bid") or {}).items()
         }
+        self.real_to_internals: dict[int, list[int]] = {}
+        for _internal_bid, _real_bid in self.node_real_bid.items():
+            self.real_to_internals.setdefault(_real_bid, []).append(_internal_bid)
         self.frame_offset: dict[int, list[float]] = self.info.get("frame_offset") or {}
         self.document_root_bids: list[int] = list(self.info.get("document_root_bids") or [])
         _root_bid = self.info.get("document_root_bid")
@@ -813,6 +816,50 @@ class PageDomIndex:
         self._heading_before = self._compute_heading_before()
 
     # -- basic tree helpers -------------------------------------------------
+
+    def resolve_candidate_identity(self, bid_value: int) -> tuple[int | None, int]:
+        """Map an internal or real backend id onto `(doc_index, real_backend_id)`.
+
+        Ambiguous real ids shared across multiple snapshot documents return
+        `doc_index=None` so callers disambiguate by frame/session instead of
+        silently picking the first document.
+        """
+        bid_int = int(bid_value)
+        if bid_int in self.node_real_bid:
+            return (int(self.node_doc.get(bid_int, 0)), int(self.node_real_bid[bid_int]))
+        internals_for_real = self.real_to_internals.get(bid_int) or []
+        if len(internals_for_real) == 1:
+            return (int(self.node_doc.get(internals_for_real[0], 0)), bid_int)
+        if len(internals_for_real) >= 2:
+            return (None, bid_int)
+        return (0, bid_int)
+
+    def bid_composite_keys(
+        self,
+        internal_bids: Any,
+        sess: str,
+        spec: dict[str, Any] | None = None,
+    ) -> set[tuple[str, int]]:
+        """Return `(session_id, backend_id)` composite keys across internal and real ids."""
+        keys: set[tuple[str, int]] = set()
+        for _b in internal_bids or ():
+            try:
+                _bi = int(_b)
+            except (TypeError, ValueError):
+                continue
+            if _bi <= 0:
+                continue
+            keys.add((sess, _bi))
+            keys.add((sess, int(self.node_real_bid.get(_bi, _bi))))
+        if spec:
+            for _field in ("real_backend_node_id", "emit_real_backend_node_id"):
+                _v = spec.get(_field)
+                if _v:
+                    try:
+                        keys.add((sess, int(_v)))
+                    except (TypeError, ValueError):
+                        pass
+        return keys
 
     def node_tag(self, bid: int) -> str:
         return self.name.get(bid, "")

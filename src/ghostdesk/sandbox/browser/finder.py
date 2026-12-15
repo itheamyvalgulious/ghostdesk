@@ -482,16 +482,12 @@ class BrowserFinderMixin:
         # misses those. Entry candidate keys therefore include both the
         # internal bid and its real bid (plus spec real/emit-real ids), and
         # synthetic entries participate via their real bid.
-        _real_to_internal: dict[int, list[int]] = {}
-        for _internal_bid, _real_bid in (getattr(index, "node_real_bid", {}) or {}).items():
-            _real_to_internal.setdefault(int(_real_bid), []).append(int(_internal_bid))
-        # R23 item 3 (residual-path hardening): expand the *selector* side
-        # symmetrically — each hit bid contributes its internal equivalents
-        # (`_real_to_internal`) and its real equivalent (`node_real_bid`), so
-        # a builtin-fallback hit carrying a synthetic internal id also
-        # intersects entries keyed only by the real bid (and vice versa).
-        # Candidate keys (`_bid_composite_keys` below) already include the
-        # spec's `real_backend_node_id` / `emit_real_backend_node_id`.
+        _real_to_internal: dict[int, list[int]] = dict(
+            getattr(index, "real_to_internals", None) or {}
+        )
+        if not _real_to_internal:
+            for _internal_bid, _real_bid in (getattr(index, "node_real_bid", {}) or {}).items():
+                _real_to_internal.setdefault(int(_real_bid), []).append(int(_internal_bid))
         selector_keys: set[tuple[str, int]] | None = None
         if selector_bids is not None:
             _node_real_map = getattr(index, "node_real_bid", {}) or {}
@@ -508,26 +504,7 @@ class BrowserFinderMixin:
             sess: str,
             spec: dict[str, Any] | None = None,
         ) -> set[tuple[str, int]]:
-            keys: set[tuple[str, int]] = set()
-            real_map = getattr(index, "node_real_bid", {}) or {}
-            for _b in internal_bids or ():
-                try:
-                    _bi = int(_b)
-                except (TypeError, ValueError):
-                    continue
-                if _bi <= 0:
-                    continue
-                keys.add((sess, _bi))
-                keys.add((sess, int(real_map.get(_bi, _bi))))
-            if spec:
-                for _field in ("real_backend_node_id", "emit_real_backend_node_id"):
-                    _v = spec.get(_field)
-                    if _v:
-                        try:
-                            keys.add((sess, int(_v)))
-                        except (TypeError, ValueError):
-                            pass
-            return keys
+            return index.bid_composite_keys(internal_bids, sess, spec)
 
         # AX tree is loaded lazily: DOM-only candidates are tried first and
         # the full AX tree is pulled only when a heading/text role
@@ -1303,8 +1280,21 @@ class BrowserFinderMixin:
             spec = entry.get("spec")
             if spec is None:
                 rect = entry.get("rect")
+                _bid_int = int(entry["backend_node_id"])
+                _real_bid_val = (
+                    int(index.node_real_bid.get(_bid_int, _bid_int))
+                    if is_main_entry
+                    else _bid_int
+                )
+                _doc_idx_val = (
+                    int(index.node_doc.get(_bid_int, 0))
+                    if is_main_entry
+                    else 0
+                )
                 spec = {
                     "backend_node_id": entry["backend_node_id"],
+                    "real_backend_node_id": _real_bid_val,
+                    "doc_index": _doc_idx_val,
                     "emit_bid": entry["backend_node_id"],
                     "role": entry["role"] if entry["role"] != "text" else "text_block",
                     "name": entry["name"],

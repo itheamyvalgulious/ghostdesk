@@ -58,6 +58,8 @@ class TraceManager:
         max_memory_traces: int = 200,
         segment_seconds: float = 15.0,
         ring_segments: int = 4,
+        max_disk_traces: int = 500,
+        max_failure_mp4s: int = 20,
     ) -> None:
         xdg = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
         ws_dir = os.environ.get("GHOSTDESK_WORKSPACE_DIR", "/workspace")
@@ -76,6 +78,8 @@ class TraceManager:
         self.sway = sway or SwayController()
         self.segment_seconds = float(segment_seconds)
         self.ring_segments = max(2, int(ring_segments))
+        self.max_disk_traces = max(10, int(max_disk_traces))
+        self.max_failure_mp4s = max(1, int(max_failure_mp4s))
 
         self._traces: collections.deque[dict[str, Any]] = collections.deque(maxlen=max_memory_traces)
         self._step_seq = 0
@@ -136,10 +140,46 @@ class TraceManager:
 
             with open(self.trace_dir / "traces.jsonl", "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(disk_rec, ensure_ascii=False) + "\n")
+            self._prune_disk_traces()
         except Exception as exc:
             logger.debug("Trace disk write skipped: %s", exc)
 
         return entry
+
+    def _prune_disk_traces(self) -> None:
+        """Keep trace JPEGs and `traces.jsonl` bounded to `max_disk_traces`."""
+        cap = self.max_disk_traces
+        min_keep_seq = max(1, self._step_seq - cap + 1)
+        for jpg in self.trace_dir.glob("step_*.jpg"):
+            parts = jpg.name.split("_", 2)
+            if len(parts) >= 2 and parts[1].isdigit() and int(parts[1]) < min_keep_seq:
+                try:
+                    jpg.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        jsonl_path = self.trace_dir / "traces.jsonl"
+        if jsonl_path.is_file() and (self._step_seq % 50 == 0):
+            try:
+                lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+                if len(lines) > cap * 2:
+                    tmp = jsonl_path.with_suffix(".jsonl.tmp")
+                    tmp.write_text("\n".join(lines[-cap:]) + "\n", encoding="utf-8")
+                    tmp.replace(jsonl_path)
+            except OSError:
+                pass
+
+    def _prune_failure_recordings(self) -> None:
+        """Keep at most `max_failure_mp4s` sealed MP4 recordings on disk."""
+        try:
+            mp4s = sorted(self.trace_dir.glob("*.mp4"), key=lambda p: p.stat().st_mtime)
+        except OSError:
+            return
+        while len(mp4s) > self.max_failure_mp4s:
+            old = mp4s.pop(0)
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def list_traces(self, limit: int = 80, include_thumbs: bool = True) -> list[dict[str, Any]]:
         items = list(self._traces)[-max(1, limit) :]
@@ -243,12 +283,10 @@ class TraceManager:
                 env["WAYLAND_DISPLAY"] = wdisp
 
             try:
-                # `-D` (--no-damage) ensures wf-recorder pumps frames even on static headless screens
-                # so SIGINT exits promptly and finalizes the MP4 moov atom cleanly.
+                # Damage-driven capture (no `-D`) keeps idle CPU near 0% while
                 # `-c libx264 -F format=yuv420p -p preset=ultrafast` guarantees HTML5 <video> H.264 4:2:0 playback.
                 proc = await asyncio.create_subprocess_exec(
                     wf_bin,
-                    "-D",
                     "-o",
                     output_name,
                     "-c",
@@ -325,12 +363,15 @@ class TraceManager:
                 )
                 await asyncio.wait_for(proc.wait(), timeout=8.0)
                 if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 256:
+                    self._prune_failure_recordings()
                     return out_name
                 shutil.copyfile(segs[-1], out_path)
+                self._prune_failure_recordings()
                 return out_name
             except Exception:
                 try:
                     shutil.copyfile(segs[-1], out_path)
+                    self._prune_failure_recordings()
                     return out_name
                 except Exception:
                     return None

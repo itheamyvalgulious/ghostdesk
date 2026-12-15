@@ -15,6 +15,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 from typing import Any, Callable
 
@@ -54,6 +55,8 @@ ROLE_NORMALIZATION: dict[str, str] = {
     "document frame": "text_block",
     "document text": "text_block",
     "document web": "text_block",
+    "document": "text_block",
+    "paragraph": "text_block",
     "heading": "heading",
     "frame": "window",
     "window": "window",
@@ -256,6 +259,8 @@ _TEXT_SEGMENT_NAME_FALLBACK_ROLES: frozenset[str] = frozenset(
         "document frame",
         "document text",
         "document web",
+        "document",
+        "paragraph",
     }
 )
 
@@ -401,10 +406,14 @@ def _pid_ancestry(
 def fix_wayland_offset(
     raw_nodes: list[dict[str, Any]],
     sway_windows: list[dict[str, Any]],
+    *,
+    target_window_id: int | str | None = None,
 ) -> list[dict[str, Any]]:
     """Correct Wayland window-relative `(0, 0)` AT-SPI coordinates using Sway window rects.
 
     Matches each raw AT-SPI node's `app_pid` / `frame_title` / `app_name` against `sway_windows`.
+    When `target_window_id` is given, that Sway window takes precedence over focused/other
+    siblings so unfocused or same-title multi-window apps resolve to the requested window.
     When an AT-SPI root frame reports local `(root_x, root_y)` near `(0, 0)` while Sway places its
     `content_rect_screen` at `(wx, wy)` away from `(0, 0)`, shifts all nodes of that frame by
     `(wx - root_x, wy - root_y)`.
@@ -412,13 +421,30 @@ def fix_wayland_offset(
     if not raw_nodes or not sway_windows:
         return raw_nodes
 
+    target_win: dict[str, Any] | None = None
+    if target_window_id is not None:
+        target_id_str = str(target_window_id)
+        for w in sway_windows:
+            wid = w.get("id")
+            if wid is not None and (wid == target_window_id or str(wid) == target_id_str):
+                target_win = w
+                break
+
+    ordered_windows = (
+        [target_win, *[w for w in sway_windows if w is not target_win]]
+        if target_win is not None
+        else list(sway_windows)
+    )
+
     pid_to_win: dict[int, dict[str, Any]] = {}
-    for w in sway_windows:
+    for w in ordered_windows:
         wpid = w.get("pid")
         if wpid:
-            # Prefer focused/visible window if an app owns multiple windows
+            # Prefer explicit target_window_id first, then focused window if an app owns multiple
             prev = pid_to_win.get(int(wpid))
-            if prev is None or (w.get("focused") and not prev.get("focused")):
+            if prev is None or (
+                prev is not target_win and (w is target_win or (w.get("focused") and not prev.get("focused")))
+            ):
                 pid_to_win[int(wpid)] = w
 
     corrected: list[dict[str, Any]] = []
@@ -449,7 +475,7 @@ def fix_wayland_offset(
 
         # 1. Exact frame title + PID match (handles multi-window apps accurately)
         if frame_title:
-            for w in sway_windows:
+            for w in ordered_windows:
                 wname = str(w.get("name") or "").strip().lower()
                 if wname and (wname == frame_title or frame_title in wname or wname in frame_title):
                     if not app_pid or w.get("pid") == app_pid or (
@@ -468,7 +494,7 @@ def fix_wayland_offset(
 
         # 3. Fallback app_id / title match
         if matched_win is None and (frame_title or app_name):
-            for w in sway_windows:
+            for w in ordered_windows:
                 wapp = str(w.get("app_id") or w.get("window_class") or "").strip().lower()
                 wname = str(w.get("name") or "").strip().lower()
                 if (frame_title and wname and frame_title == wname) or (
@@ -854,7 +880,10 @@ def _traverse_desktop(
             except Exception:
                 app_pid = None
             if target_pid is not None and app_pid is not None and app_pid != target_pid:
-                if target_pid not in _pid_ancestry(app_pid, _ppid_cache=_ppid_cache):
+                if (
+                    target_pid not in _pid_ancestry(app_pid, _ppid_cache=_ppid_cache)
+                    and app_pid not in _pid_ancestry(target_pid, _ppid_cache=_ppid_cache)
+                ):
                     continue
             low_app = app_name.lower()
             raw_frame_count = int(app.get_child_count())
@@ -1100,6 +1129,8 @@ def _perform_action_on_accessible(
     kind: str,
     action_name: str | None = None,
     value: Any = None,
+    expected_meta: dict[str, Any] | None = None,
+    actual_app_pid: int | None = None,
 ) -> dict[str, Any]:
     """Invoke one AT-SPI semantic action on a resolved node (pure worker helper).
 
@@ -1163,6 +1194,54 @@ def _perform_action_on_accessible(
         "snapshot_stale": False,
         "mutated": False,
     }
+
+    if isinstance(expected_meta, dict) and expected_meta:
+        exp_pid = expected_meta.get("app_pid")
+        if exp_pid is not None and actual_app_pid is not None:
+            try:
+                exp_pid_int = int(exp_pid)
+                act_pid_int = int(actual_app_pid)
+                if (
+                    exp_pid_int != act_pid_int
+                    and exp_pid_int not in _pid_ancestry(act_pid_int)
+                    and act_pid_int not in _pid_ancestry(exp_pid_int)
+                ):
+                    return {
+                        **base,
+                        "ok": False,
+                        "error_code": "stale_atspi_path",
+                        "error": f"AT-SPI path resolved to pid={act_pid_int}, expected {exp_pid_int}",
+                    }
+            except (TypeError, ValueError):
+                pass
+        exp_role = str(expected_meta.get("role") or "").strip().lower()
+        if exp_role and norm_role != exp_role and raw_role != exp_role:
+            return {
+                **base,
+                "ok": False,
+                "error_code": "stale_atspi_path",
+                "error": f"AT-SPI path resolved to role={norm_role!r}, expected {exp_role!r}",
+            }
+        exp_name = re.sub(r"\s+", " ", str(expected_meta.get("name") or "")).strip()
+        if exp_name and node_name:
+            norm_node_name = re.sub(r"\s+", " ", node_name).strip()
+            exp_prefix = exp_name.rstrip(".…") if len(exp_name) >= 139 else exp_name
+            name_matches = (
+                norm_node_name == exp_name
+                or exp_name in norm_node_name
+                or (
+                    len(exp_name) >= 139
+                    and len(exp_prefix) >= 120
+                    and norm_node_name.startswith(exp_prefix)
+                )
+            )
+            if not name_matches:
+                return {
+                    **base,
+                    "ok": False,
+                    "error_code": "stale_atspi_path",
+                    "error": f"AT-SPI path resolved to name={node_name!r}, expected {exp_name!r}",
+                }
 
     if kind_norm == "invoke":
         act_iface = _iface("get_action_iface")
@@ -1420,6 +1499,7 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
     parser.add_argument("--action-kind", type=str, default=None)
     parser.add_argument("--action-name", type=str, default=None)
     parser.add_argument("--action-value", type=str, default=None)
+    parser.add_argument("--expected-meta", type=str, default=None)
     ns = parser.parse_args(argv)
 
     try:
@@ -1457,7 +1537,13 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
 
             try:
                 if op in ("invoke", "set_value"):
-                    node = _node_for_path(desktop, [int(x) for x in (rargs.get("path") or [])])
+                    req_path = [int(x) for x in (rargs.get("path") or [])]
+                    exp_meta = rargs.get("expected_meta") if isinstance(rargs.get("expected_meta"), dict) else None
+                    actual_app_pid: int | None = None
+                    if exp_meta is not None:
+                        node, _app_nm, actual_app_pid, _ft, _fb = _resolve_path_context(desktop, Atspi, req_path)
+                    else:
+                        node = _node_for_path(desktop, req_path)
                     if node is None:
                         action_result = {
                             "ok": False,
@@ -1471,6 +1557,8 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
                             kind=op,
                             action_name=rargs.get("action_name"),
                             value=rargs.get("value"),
+                            expected_meta=exp_meta,
+                            actual_app_pid=actual_app_pid,
                         )
                     rpc_out.write(
                         json.dumps(
@@ -1560,7 +1648,19 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
     if ns.action_path:
         try:
             target_path = [int(x) for x in json.loads(ns.action_path)]
-            node = _node_for_path(desktop, target_path)
+            exp_meta = None
+            if ns.expected_meta:
+                try:
+                    parsed_meta = json.loads(ns.expected_meta)
+                    if isinstance(parsed_meta, dict):
+                        exp_meta = parsed_meta
+                except Exception:
+                    exp_meta = None
+            actual_app_pid: int | None = None
+            if exp_meta is not None:
+                node, _app_nm, actual_app_pid, _ft, _fb = _resolve_path_context(desktop, Atspi, target_path)
+            else:
+                node = _node_for_path(desktop, target_path)
             if node is None:
                 action_result = {
                     "ok": False,
@@ -1574,6 +1674,8 @@ def _worker_main_impl(argv: list[str], rpc_out: Any) -> int:
                     kind=str(ns.action_kind or "invoke"),
                     action_name=ns.action_name,
                     value=ns.action_value,
+                    expected_meta=exp_meta,
+                    actual_app_pid=actual_app_pid,
                 )
             rpc_out.write(
                 json.dumps({"kind": "done", "ok": bool(action_result.get("ok")), "action_result": action_result}, ensure_ascii=False)

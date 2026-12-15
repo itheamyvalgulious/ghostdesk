@@ -15,6 +15,8 @@ from __future__ import annotations
 import asyncio
 import io
 import logging
+import os
+import shutil
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -24,6 +26,7 @@ import numpy as np
 from PIL import Image
 
 from ghostdesk.models import UIElement, VerifyResult
+from ghostdesk.proc_utils import reap_after_cancel
 from ghostdesk.sandbox.desktop.sway import SwayController
 
 logger = logging.getLogger(__name__)
@@ -31,11 +34,21 @@ logger = logging.getLogger(__name__)
 THUMB_SIZE = (160, 90)
 
 
-def png_to_gray_thumb(png_bytes: bytes, size: tuple[int, int] = THUMB_SIZE) -> np.ndarray:
-    """Decode PNG bytes into a compact `uint8` grayscale NumPy array `(H, W)` in < 1 ms."""
-    with Image.open(io.BytesIO(png_bytes)) as im:
+def png_to_gray_thumb(image_bytes: bytes, size: tuple[int, int] = THUMB_SIZE) -> np.ndarray:
+    """Decode PNG/PPM bytes into a compact `uint8` grayscale NumPy array `(H, W)` in < 1 ms."""
+    with Image.open(io.BytesIO(image_bytes)) as im:
         gray = im.convert("L").resize(size, Image.Resampling.BILINEAR)
         return np.asarray(gray, dtype=np.uint8)
+
+
+def _image_bytes_to_png(image_bytes: bytes) -> bytes:
+    """Encode raw image bytes (e.g., PPM) to PNG once for callers/traces."""
+    if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
+        return image_bytes
+    with Image.open(io.BytesIO(image_bytes)) as im:
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        return buf.getvalue()
 
 
 def compute_frame_diff_ratio(thumb_a: np.ndarray, thumb_b: np.ndarray, pixel_tol: int = 6) -> float:
@@ -154,6 +167,51 @@ class VerifyEngine:
             structure_known=bool(structure_known) if structure_known is not None else elements is not None,
         )
 
+    async def _capture_fast_frame(self) -> tuple[bytes, bool]:
+        """Capture uncompressed PPM via `grim -t ppm -` when real SwayController is active.
+
+        Returns `(image_bytes, is_ppm)`. Falls back to `self.sway.capture_screenshot`
+        whenever running against a test double or without `grim`/Wayland.
+        """
+        can_fast_ppm = (
+            type(self.sway).capture_screenshot is SwayController.capture_screenshot
+            and bool(shutil.which("grim"))
+            and bool(self.sway.resolve_wayland_display())
+        )
+        if can_fast_ppm:
+            grim_bin = shutil.which("grim")
+            wdisp = self.sway.resolve_wayland_display()
+            if grim_bin and wdisp:
+                env = dict(os.environ)
+                env["WAYLAND_DISPLAY"] = wdisp
+                proc = await asyncio.create_subprocess_exec(
+                    grim_bin,
+                    "-t",
+                    "ppm",
+                    "-",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                track = getattr(self.sway, "_track_child_proc", None)
+                untrack = getattr(self.sway, "_untrack_child_proc", None)
+                if callable(track):
+                    track(proc)
+                try:
+                    stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=5.0)
+                    if proc.returncode == 0 and stdout:
+                        return (stdout, True)
+                except asyncio.CancelledError:
+                    await asyncio.shield(reap_after_cancel(proc))
+                    raise
+                except Exception:
+                    await reap_after_cancel(proc)
+                finally:
+                    if callable(untrack):
+                        untrack(proc)
+        png_bytes, _ = await self.sway.capture_screenshot(allow_placeholder=True)
+        return (png_bytes, False)
+
     async def verify_post_action(
         self,
         pre: PreActionState,
@@ -167,21 +225,23 @@ class VerifyEngine:
 
         # Initial short wait for compositor repaint / event delivery
         await asyncio.sleep(poll_sec)
-        prev_png, _ = await self.sway.capture_screenshot(allow_placeholder=True)
-        prev_thumb = await asyncio.to_thread(png_to_gray_thumb, prev_png)
+        prev_bytes, prev_is_ppm = await self._capture_fast_frame()
+        prev_thumb = await asyncio.to_thread(png_to_gray_thumb, prev_bytes)
 
         settled = False
-        final_png = prev_png
+        final_bytes = prev_bytes
+        final_is_ppm = prev_is_ppm
         final_thumb = prev_thumb
         checks = 0
 
         while (time.perf_counter() - t0) < max_sec or checks < 2:
             await asyncio.sleep(poll_sec)
-            curr_png, _ = await self.sway.capture_screenshot(allow_placeholder=True)
-            curr_thumb = await asyncio.to_thread(png_to_gray_thumb, curr_png)
+            curr_bytes, curr_is_ppm = await self._capture_fast_frame()
+            curr_thumb = await asyncio.to_thread(png_to_gray_thumb, curr_bytes)
             step_diff = compute_frame_diff_ratio(prev_thumb, curr_thumb)
             checks += 1
-            final_png = curr_png
+            final_bytes = curr_bytes
+            final_is_ppm = curr_is_ppm
             final_thumb = curr_thumb
             prev_thumb = curr_thumb
             if step_diff < self.settle_threshold:
@@ -189,6 +249,12 @@ class VerifyEngine:
                 break
             if checks >= 8:
                 break
+
+        final_png = (
+            await asyncio.to_thread(_image_bytes_to_png, final_bytes)
+            if final_is_ppm
+            else final_bytes
+        )
 
         settle_ms = int(round((time.perf_counter() - t0) * 1000.0))
         total_diff = round(compute_frame_diff_ratio(pre.thumb, final_thumb), 5)

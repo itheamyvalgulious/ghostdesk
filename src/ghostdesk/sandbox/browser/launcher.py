@@ -23,12 +23,16 @@ import subprocess
 import time
 from typing import Any
 
+from ghostdesk.proc_utils import (
+    SINGLETON_FILES,
+    clear_stale_singleton_files,
+    is_pid_alive,
+    list_profile_processes,
+)
 from ghostdesk.sandbox.browser.cdp import PipeCDPClient
 from ghostdesk.sandbox.desktop.sway import SwayController
 
 logger = logging.getLogger(__name__)
-
-SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
 
 FORBIDDEN_CHROME_FLAGS = (
     "--no-sandbox",
@@ -102,68 +106,6 @@ def find_chrome_binary() -> str:
     )
 
 
-def _pid_is_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        stat_file = f"/proc/{pid}/stat"
-        if os.path.exists(stat_file):
-            with open(stat_file, "r", encoding="utf-8", errors="ignore") as fh:
-                raw = fh.read()
-            rparen = raw.rfind(")")
-            if rparen != -1:
-                state = raw[rparen + 2 :].split()[0]
-                if state == "Z":
-                    return False
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def list_profile_processes(profile_dir: str) -> list[dict[str, Any]]:
-    """List all running processes attached to `--user-data-dir=<profile_dir>` via `/proc` scan."""
-    target = os.path.realpath(os.path.abspath(profile_dir))
-    target_raw = os.path.abspath(profile_dir)
-    my_pid = os.getpid()
-    matches: list[dict[str, Any]] = []
-
-    if not os.path.isdir("/proc"):
-        return matches
-
-    patterns = {
-        f"--user-data-dir={target}",
-        f"--user-data-dir={target_raw}",
-        f'--user-data-dir="{target}"',
-        f"--user-data-dir='{target}'",
-    }
-
-    for entry in os.listdir("/proc"):
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        if pid == my_pid:
-            continue
-        cmd_path = f"/proc/{pid}/cmdline"
-        try:
-            with open(cmd_path, "rb") as fh:
-                raw = fh.read()
-            if not raw:
-                continue
-            tokens = [t.decode("utf-8", errors="replace") for t in raw.split(b"\x00") if t]
-            joined = " ".join(tokens)
-            if any(tok in patterns for tok in tokens) or any(p in joined for p in patterns):
-                if _pid_is_alive(pid):
-                    matches.append({"pid": pid, "argv": tokens})
-        except Exception:
-            continue
-
-    return matches
-
-
-
 def sync_system_ca_to_nssdb() -> int:
     """Import custom system/enterprise gateway CAs from `/usr/local/share/ca-certificates` into `~/.pki/nssdb`."""
     ca_dir = Path("/usr/local/share/ca-certificates")
@@ -209,51 +151,6 @@ def sync_system_ca_to_nssdb() -> int:
         return imported
     except Exception:
         return 0
-
-
-def clear_stale_singleton_files(profile_dir: str) -> dict[str, Any]:
-    """Remove `SingletonLock/Cookie/Socket` ONLY when owning Chrome processes are dead."""
-    os.makedirs(profile_dir, exist_ok=True)
-    live = list_profile_processes(profile_dir)
-    if live:
-        return {
-            "cleared": False,
-            "reason": "processes_still_running",
-            "pids": [p["pid"] for p in live],
-        }
-
-    lock_path = os.path.join(profile_dir, "SingletonLock")
-    if os.path.islink(lock_path):
-        try:
-            link_target = os.readlink(lock_path)
-            m = re.search(r"-(\d+)$", link_target)
-            if m:
-                lock_pid = int(m.group(1))
-                if _pid_is_alive(lock_pid):
-                    try:
-                        with open(f"/proc/{lock_pid}/comm", "r", encoding="utf-8") as fh:
-                            comm = fh.read().strip().lower()
-                        if "chrom" in comm:
-                            return {
-                                "cleared": False,
-                                "reason": "singleton_lock_pid_alive",
-                                "pids": [lock_pid],
-                            }
-                    except Exception:
-                        pass
-        except OSError:
-            pass
-
-    removed: list[str] = []
-    for name in SINGLETON_FILES:
-        fpath = os.path.join(profile_dir, name)
-        if os.path.lexists(fpath):
-            try:
-                os.unlink(fpath)
-                removed.append(name)
-            except OSError:
-                pass
-    return {"cleared": True, "removed": removed}
 
 
 def _derive_browser_lang() -> str:
@@ -388,11 +285,6 @@ def _make_chrome_preexec(
             os.set_inheritable(4, True)
 
     return _preexec
-
-
-def _make_child_fd34_preexec(child_read_fd: int, child_write_fd: int):
-    """Backwards-compatible wrapper mapping `child_read_fd -> FD 3` and `child_write_fd -> FD 4`."""
-    return _make_chrome_preexec(child_read_fd=child_read_fd, child_write_fd=child_write_fd)
 
 
 class ChromeLauncher:
@@ -546,8 +438,8 @@ class ChromeLauncher:
                 return self.cdp
             await self.stop()
 
-        sync_system_ca_to_nssdb()
-        clear_stale_singleton_files(self.profile_dir)
+        await asyncio.to_thread(sync_system_ca_to_nssdb)
+        await asyncio.to_thread(clear_stale_singleton_files, self.profile_dir)
         cmd = self.build_command_args(mode=mode, initial_url=initial_url, proxy_server=proxy_server)
         self.last_cmdline = list(cmd)
         self.mode = mode
@@ -640,62 +532,67 @@ class ChromeLauncher:
             await self.cdp.close()
             self.cdp = None
 
-        # Signal ONLY the main browser process (NOT utility children like NetworkService/StorageService!)
-        # so Chromium cleanly checkpoints SQLite Cookies and flushes LevelDB Local Storage before exiting.
-        main_pid = self.proc.pid if (self.proc is not None and self.proc.returncode is None) else self.pgid
-        if main_pid:
-            try:
-                os.kill(main_pid, signal.SIGTERM)
-                signaled_pids.add(main_pid)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        else:
-            for proc_info in list_profile_processes(self.profile_dir):
-                argv = proc_info.get("argv") or []
-                if not any(a.startswith("--type=") for a in argv):
-                    pid = int(proc_info["pid"])
+        # Fast path: if CDP Browser.close already terminated the process cleanly
+        # and no profile processes remain, skip SIGTERM and the polling loop.
+        proc_exited = self.proc is None or self.proc.returncode is not None
+        remaining = await asyncio.to_thread(list_profile_processes, self.profile_dir)
+        if not proc_exited or remaining:
+            # Signal ONLY the main browser process (NOT utility children like NetworkService/StorageService!)
+            # so Chromium cleanly checkpoints SQLite Cookies and flushes LevelDB Local Storage before exiting.
+            main_pid = self.proc.pid if (self.proc is not None and self.proc.returncode is None) else self.pgid
+            if main_pid and not proc_exited:
+                try:
+                    os.kill(main_pid, signal.SIGTERM)
+                    signaled_pids.add(main_pid)
+                except (ProcessLookupError, PermissionError, OSError):
+                    pass
+            elif remaining:
+                for proc_info in remaining:
+                    argv = proc_info.get("argv") or []
+                    if not any(a.startswith("--type=") for a in argv):
+                        pid = int(proc_info["pid"])
+                        try:
+                            os.kill(pid, signal.SIGTERM)
+                            signaled_pids.add(pid)
+                        except (ProcessLookupError, PermissionError):
+                            pass
+
+            deadline = time.monotonic() + timeout_sec
+            while time.monotonic() < deadline:
+                proc_done = self.proc is None or self.proc.returncode is not None
+                remaining = await asyncio.to_thread(list_profile_processes, self.profile_dir)
+                if proc_done and not remaining:
+                    break
+                if self.proc is not None and self.proc.returncode is None:
                     try:
-                        os.kill(pid, signal.SIGTERM)
-                        signaled_pids.add(pid)
-                    except (ProcessLookupError, PermissionError):
+                        await asyncio.wait_for(self.proc.wait(), timeout=0.15)
+                    except asyncio.TimeoutError:
                         pass
+                else:
+                    await asyncio.sleep(0.15)
 
-        deadline = time.monotonic() + timeout_sec
-        while time.monotonic() < deadline:
-            proc_done = self.proc is None or self.proc.returncode is not None
-            remaining = list_profile_processes(self.profile_dir)
-            if proc_done and not remaining:
-                break
-            if self.proc is not None and self.proc.returncode is None:
-                try:
-                    await asyncio.wait_for(self.proc.wait(), timeout=0.15)
-                except asyncio.TimeoutError:
-                    pass
-            else:
-                await asyncio.sleep(0.15)
-
-        # Escalate to SIGKILL only for stubborn survivors
-        survivors = list_profile_processes(self.profile_dir)
-        if survivors or (self.proc is not None and self.proc.returncode is None):
-            if self.pgid:
-                try:
-                    os.killpg(self.pgid, signal.SIGKILL)
-                except OSError:
-                    pass
-            for p in survivors:
-                try:
-                    os.kill(int(p["pid"]), signal.SIGKILL)
-                except OSError:
-                    pass
-            if self.proc is not None and self.proc.returncode is None:
-                try:
-                    await asyncio.wait_for(self.proc.wait(), timeout=1.5)
-                except Exception:
-                    pass
+            # Escalate to SIGKILL only for stubborn survivors
+            survivors = await asyncio.to_thread(list_profile_processes, self.profile_dir)
+            if survivors or (self.proc is not None and self.proc.returncode is None):
+                if self.pgid:
+                    try:
+                        os.killpg(self.pgid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                for p in survivors:
+                    try:
+                        os.kill(int(p["pid"]), signal.SIGKILL)
+                    except OSError:
+                        pass
+                if self.proc is not None and self.proc.returncode is None:
+                    try:
+                        await asyncio.wait_for(self.proc.wait(), timeout=1.5)
+                    except Exception:
+                        pass
 
         self.proc = None
         self.pgid = None
-        singleton_cleanup = clear_stale_singleton_files(self.profile_dir)
+        singleton_cleanup = await asyncio.to_thread(clear_stale_singleton_files, self.profile_dir)
         return {
             "ok": True,
             "signaled_pids": sorted(signaled_pids),
