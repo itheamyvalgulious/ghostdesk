@@ -11,7 +11,7 @@
 - **结构化优先 + 视觉兜底统一 `@eN` 闭环**：统一遵循 `Perceive → Ground (@eN) → Act → Verify`，签发 1k–3k token 紧凑 `@e1..@eN` 快照：
   - **Browser L0 / L0z**：`--remote-debugging-pipe` 原生客户端（零 TCP 9222 端口监听、永不发送 `Runtime.enable` / `Debugger.enable`），支持 Shadow DOM、多 Tab、iframe 与下载魔数嗅探，或切换 `zero_cdp` 零调试标志模式。
   - **Desktop L1 → L4**：`swaymsg` 窗口树 → 常驻 AT-SPI worker（1.5s 硬超时 SIGKILL 自愈，含 Wayland 相对坐标修正）→ pHash 缓存 RapidOCR（PP-OCRv4 mobile）→ Set-of-Mark 叠加、`crop_zoom` 局部高分放大与 `batch_actions` 低延迟宏动作序列。
-- **OAuth 2.1 Streamable HTTP MCP & Web Desktop Console**：同一 FastAPI 网关托管 OAuth 2.1（PKCE `authorization_code`、`client_credentials`、`refresh_token`、环境硬绑定）、`POST /mcp`（Streamable HTTP）与 `/ui`（零构建 noVNC ES Module、AI/人类三态控制权仲裁、`needs_human` 高亮接管、SVG `@eN` 实时感知叠加层、中文直输条、双向文件抽屉、步级 Trace 与 `wf-recorder` 60s 环形 MP4 回放），同时支持 `ghostdesk mcp-stdio` 与内置 OpenAI 兼容多模态代理执行器 `ghostdesk agent-run`。MCP 内置环境管理：`env_list` 列出容器、端口与在线状态（按调用方 `allowed_envs` 过滤，并带排他锁信息；`allow_js_eval` 为 deprecated 恒 `true` 兼容字段），`env_create` 新建独立环境（自动分配端口、独立 Profile/workspace，可选立即启动），`env_select` 上排他锁后换发目标环境的短期 Bearer token 实现无状态切换，另有 `env_unlock` / `env_stop`（默认释放锁）/ `env_delete`，`lock_token` 仅在 `env_select`/`env_create` 时返回一次（库内仅存哈希）。
+- **OAuth 2.1 Streamable HTTP MCP & Web Desktop Console**：同一 FastAPI 网关托管 OAuth 2.1（PKCE `authorization_code`、`client_credentials`、`refresh_token`、环境硬绑定）、`POST /mcp`（Streamable HTTP）与 `/ui`（零构建 noVNC ES Module、AI/人类三态控制权仲裁、`needs_human` 高亮接管、SVG `@eN` 实时感知叠加层、中文直输条、双向文件抽屉、步级 Trace 与 `wf-recorder` 60s 环形 MP4 回放），同时支持 `ghostdesk mcp-stdio` 与内置 OpenAI 兼容多模态代理执行器 `ghostdesk agent-run`。MCP 内置环境管理：`env_list` 列出容器、端口与在线状态（按调用方 `allowed_envs` 过滤，并带排他锁信息），`env_create` 新建独立环境（自动分配端口、独立 Profile/workspace，可选立即启动），`env_select` 上排他锁后换发目标环境的短期 Bearer token 实现无状态切换，另有 `env_unlock` / `env_stop`（默认释放锁）/ `env_delete`，`lock_token` 仅在 `env_select`/`env_create` 时返回一次（库内仅存哈希）。
 - **安全隔离与持久化 Profile**：fail-closed `SafetyReviewer` 高危动作拦截、不可信屏幕文本边界隔离、宿主机 RFC1918/链路本地网段出网屏蔽，以及 Profile 原子快照、克隆与一键回滚。
 
 ## 环境治理、观测与双轨执行
@@ -24,14 +24,15 @@
 ### 统一观测与检索
 
 - `observe(mode=...)`：`auto|markdown|browser|desktop|ocr|visual`（`text` 为 `markdown` 别名），`scope/view=main|viewport|document|desktop`（markdown 默认 `main` 去噪、browser 默认 `viewport`、desktop 默认活跃窗口，`scope="desktop"` 才跨窗概览），另有 `window_id`、`region=[x,y,w,h]`、`diff`+`base_snapshot_id`、`query`、`include_controls`。Browser 的 markdown 模式回填实时表单态并内联 `@eN`，browser 模式保留语义分组、侧边栏预算 ≤20%、真实 `scroll_y` 与 `|SCROLL|`；Native 走常驻 AT-SPI worker（1.5s 硬超时 SIGKILL 自愈），默认只扫活跃窗口。
-- `ui_find`：全页/全窗检索（`text` 子串、`pattern` 正则、`role`、`selector`（仅 Browser）、`checked`、`near_text` 消歧），不受 observe 显示预算限制，命中即注册为当前快照的 `@eN`；`scroll` 默认 `unit="viewport"`（`amount=0.8` 滚 80% 屏），`scroll_to` 按 `ref`/`selector`/`text`/`percent` 滚动到位；`batch_actions(verify="end")` 整批只在末尾验一次（上限 80 步），单步工具的 `verify=full|light|none` 控制动作后校验深度。
+- `ui_find`：全页/全窗检索（`text` 子串、`pattern` 正则、`role`、`selector`（仅 Browser）、`checked`、`near_text` 消歧），不受 observe 显示预算限制，返回结构化 JSON（含 `total`、`matches`、`elements`、`snapshot_id`、`untrusted_content`），命中即注册为当前快照的 `@eN`；`scroll` 默认 `unit="viewport"`（`amount=0.8` 滚 80% 屏），`scroll_to` 按 `ref`/`selector`/`text`/`percent` 滚动到位；`batch_actions(verify="end")` 整批只在末尾验一次（上限 80 步），单步工具的 `verify=full|light|none` 控制动作后校验深度；`terminal_exec(background=true)` 支持以 `job_id` 轮询后台任务（前台上限 120s、后台上限 600s）；`file_stage` 支持 128 MiB 双向文件传输。
 - 坐标：`click`/`hover`/`drag`/`type` 的 `coord_space` 默认 `screen`（物理像素），也可显式用 `norm1000`（0–999 屏幕千分比）免疫截图缩放。
 
 ### 双轨执行：`browser_eval` 与 `ui_action`
 
 - **高风控轨道（默认）**：零 JS，用 `observe(mode="markdown")` + `ui_find` + `batch_actions` 完成读页与操作。
-- **低风控轨道 `browser_eval`**：无 JS 内容拦截、agent 完全控制——不设 `allow_js_eval` 开关门禁（`env_create`/`config.toml` 的该键仅 deprecated 兼容解析/落盘，容器不再透传 `GHOSTDESK_ALLOW_JS_EVAL`），仅 env 排他锁与桌面 ActionLock（`needs_human` 接管）通过后即可执行任意表达式（cookie/storage 读取、绝对/私网 `fetch`、`eval`/`Function`、HTML 载体等均不再被拦）。默认在隔离世界执行（`Page.createIsolatedWorld` 后 `Runtime.evaluate`，**永不** `Runtime.enable`；`world="main"` 才走主世界），`timeout_s` 默认 10s、上限 30s（host HTTP 超时随之放宽）；返回值经 `sanitize_untrusted_text` 与 `[UNTRUSTED_PAGE_CONTENT]` 隔离并截断至 12KB，JS 异常结构化回传。
+- **低风控轨道 `browser_eval`**：无 JS 内容拦截、agent 完全控制——仅 env 排他锁与桌面 ActionLock（`needs_human` 接管）通过后即可执行任意表达式（cookie/storage 读取、绝对/私网 `fetch`、`eval`/`Function`、HTML 载体等均可用）。默认在隔离世界执行（`Page.createIsolatedWorld` 后 `Runtime.evaluate`，**永不** `Runtime.enable`；`world="main"` 才走主世界），`timeout_s` 默认 10s、上限 30s（host HTTP 超时随之放宽）；返回值经 `sanitize_untrusted_text` 与 `[UNTRUSTED_PAGE_CONTENT]` 隔离并截断至 12KB，JS 异常结构化回传。
 - **原生语义动作 `ui_action`**：`action="invoke"` 调 AT-SPI 默认动作（或 `action_name` 指定动作），`action="set_value"` 经 EditableText/Value 写控件值；用 `ref`（优先）或 `text` 子串+`index` 在活跃窗口全树定位，动作后 light verify（`verify=full|light|none`，默认 `light`）。控件无 Action/Value 接口时回结构化错误（含 role/actions 清单），不会假成功。
+- **分层 `SafetyReviewer`**：仅保留高危防御与边界隔离——`NetworkGuard` 阻断控制面/内网 SSRF 与沙箱逃逸，`terminal_exec`/`app_launch` 拦截 Chrome 凭据库访问（单次 `block`，不锁死桌面）与高危破坏性命令，`click`/`ui_action` 仅对高危支付/删库等触发 `needs_human` 确认；不对网页/表单打字（`type`）或观察到的页面文本施加粘性反越狱锁死，亦不对未配置 LLM Reviewer 的中风控通信标签误锁桌面。
 
 ### 错误语义：503 vs 504
 
