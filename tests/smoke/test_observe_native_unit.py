@@ -4285,6 +4285,50 @@ def test_daemon_ui_find_ocr_fallback_when_atspi_misses():
     assert result["ok"] is True
     assert result["source"] == "ocr_fallback"
     assert result["total"] == 1
+
+
+def test_search_native_elements_matches_backend_text_field():
+    # The collected `text` (backend_handle) joins name/value/context as a
+    # haystack for both the substring and regex matchers, so a term past
+    # the 160-char name truncation is still findable.
+    from ghostdesk.sandbox.daemon import search_native_elements
+
+    long_text = ("filler words here " * 20) + "tailterm"
+    assert len(long_text) > 160
+    els = [_del("label", long_text[:160], bbox=(10, 10, 400, 20), handle={"text": long_text})]
+    assert len(search_native_elements(els, text="tailterm")) == 1
+    assert len(search_native_elements(els, pattern="tailterm")) == 1
+    assert search_native_elements(els, text="absentterm") == []
+    # Elements without a text payload keep the historical name matching.
+    bare = [_del("button", "Plain Button", bbox=(10, 40, 120, 24))]
+    assert len(search_native_elements(bare, text="plain")) == 1
+
+
+def test_daemon_ui_find_native_include_text_long_tail_and_label():
+    # Native ui_find collects with include_text=True (like observe's
+    # markdown route), so pure-text label nodes survive the worker and a
+    # query term in the tail past the 160-char name truncation matches via
+    # the text field; OCR fallback still only fires on a native miss.
+    long_text = ("filler words here " * 20) + "deepneedle tail term"
+    long_el = _del(
+        "label", long_text[:160], bbox=(10, 10, 400, 20), handle={"text": long_text}
+    )
+    plain_label = _del(
+        "label", "", bbox=(10, 40, 300, 16), handle={"text": "Pure label needleword"}
+    )
+    ocr_twin = _del("text_block", "OCR deepneedle", bbox=(10, 80, 200, 20), source="ocr")
+    rt = _bare_native_daemon([long_el, plain_label], [ocr_twin])
+    result = asyncio.run(rt.ui_find(text="deepneedle"))
+    assert result["ok"] is True
+    assert result["source"] == "atspi"  # native hit: OCR fallback not consulted
+    assert result["total"] == 1
+    assert rt.atspi.calls and rt.atspi.calls[0].get("include_text") is True
+    assert rt.atspi.calls and rt.atspi.calls[0].get("max_nodes") == 5000
+    label_res = asyncio.run(rt.ui_find(text="needleword"))
+    assert label_res["ok"] is True
+    assert label_res["source"] == "atspi"
+    assert label_res["total"] == 1
+    assert label_res["matches"][0]["role"] == "label"
     assert result["matches"][0]["ref"] == "@e1"
 
 

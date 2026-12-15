@@ -2972,6 +2972,11 @@ class GhostDeskDaemon:
             window_id=eff_window_id,
             screen_size=(sw, sh),
             max_nodes=5000,
+            # Full-text collection (same as the observe markdown route):
+            # without it the worker drops pure-text label/static/paragraph
+            # nodes and long text is only searchable via the name, which is
+            # truncated at 160 chars upstream.
+            include_text=True,
         )
         # Surface collect completeness verbatim at the top level (only keys
         # collect actually returned — missing keys are never fabricated).
@@ -3424,6 +3429,7 @@ class GhostDeskDaemon:
                     window_id=eff_window_id,
                     screen_size=(sw, sh),
                     max_nodes=5000,
+                    include_text=True,
                 )
             except Exception as exc:
                 return _fail("target_search_failed", f"AT-SPI full-tree search failed: {exc}", target={"text": text, "actions": []})

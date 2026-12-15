@@ -914,7 +914,12 @@ def search_native_elements(
         handle = el.backend_handle or {}
         group_path = list(handle.get("group_path") or [])
         context = " / ".join(str(g) for g in group_path) or str(handle.get("frame_title") or "")
-        haystacks = [str(el.name or ""), str(el.value or ""), context]
+        # `text` (backend_handle) joins name/value/context: with
+        # include_text collection it carries the node's full text (up to the
+        # per-node cap), so a query/pattern term past the 160-char name
+        # truncation still matches. Feed it to both the substring and the
+        # regex matchers below.
+        haystacks = [str(el.name or ""), str(el.value or ""), context, str(handle.get("text") or "")]
         if needle and not any(needle in h.lower() for h in haystacks):
             continue
         if compiled is not None and not any(compiled.search(h) for h in haystacks):

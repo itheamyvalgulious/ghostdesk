@@ -294,7 +294,7 @@ def render_page_markdown(
         name = _control_display_name(spec)
         core = f"({ref_txt}{role})"
         named = f"{core} {name}" if name else core
-        if role in ("radio", "checkbox"):
+        if role in ("radio", "checkbox", "switch"):
             mark = "[x]" if spec.get("checked") else "[ ]"
             return f"{mark} {named}".strip()
         if role in ("textbox", "combobox", "slider"):
@@ -307,7 +307,7 @@ def render_page_markdown(
         consumed_emit.add(bid)
         role = str(spec.get("role") or "")
         pad = "  " * indent
-        if role in ("radio", "checkbox"):
+        if role in ("radio", "checkbox", "switch"):
             ref = _placeholder_ref(spec)
             ref_txt = f"{ref} " if ref else ""
             mark = "[x]" if spec.get("checked") else "[ ]"
@@ -604,7 +604,12 @@ def render_page_markdown(
                 text_low = block_texts[idx].lower()
                 if line["text"].startswith("#"):
                     level = len(line["text"]) - len(line["text"].lstrip("#"))
-                    heading_hits_all = all(tok in text_low for tok in tokens)
+                    # Token-boundary heading match, same `\w+` tokenization as
+                    # the BM25 body filter: a query token that is merely a
+                    # substring of a longer heading word ("cat" in
+                    # "Category") must not retain the whole section.
+                    heading_tokens = set(_bm25_tokenize(text_low))
+                    heading_hits_all = all(tok in heading_tokens for tok in tokens)
                     if heading_hits_all:
                         kept.append(line)
                         section_level = level

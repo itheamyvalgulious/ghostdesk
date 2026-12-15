@@ -2315,6 +2315,52 @@ def test_query_block_match_still_keeps_only_block_and_heading_context() -> None:
     assert "Detail block inside the same section" not in text
     assert "Option Alpha" not in text
 
+def _query_heading_substring_builder__r2() -> _PageBuilder:
+    b = _PageBuilder()
+    body = _shell__r2(b)
+    b.add(10, "H2", body, rect=[100, 200, 900, 30])
+    b.text(11, 10, "Category")
+    b.add(12, "P", body, rect=[100, 240, 900, 30])
+    b.text(13, 12, "Dog notes about pets and feeding schedules.")
+    b.add(14, "H2", body, rect=[100, 280, 900, 30])
+    b.text(15, 14, "Gravity basics")
+    b.add(16, "P", body, rect=[100, 320, 900, 30])
+    b.text(17, 16, "Orbital notes follow in this section.")
+    b.add(18, "H2", body, rect=[100, 360, 900, 30])
+    b.text(19, 18, "Measurements")
+    b.add(20, "P", body, rect=[100, 400, 900, 30])
+    b.text(21, 20, "Gravitywell readings fill this table.")
+    return b
+
+def test_query_substring_of_heading_word_does_not_retain_section() -> None:
+    # Heading matching uses the same `\w+` token口径 as the BM25 body
+    # filter: query "cat" is only a substring of the heading word
+    # "Category", so the section must NOT be retained wholesale (and no
+    # block contains the token "cat", so nothing survives at all).
+    rendered, _r, _s = _render__r2(
+        _query_heading_substring_builder__r2(), scope="document", query="cat", include_controls=False
+    )
+    text = rendered["text"]
+    assert "Category" not in text
+    assert "Dog notes" not in text
+    # Body side keeps the same token-boundary口径: "Gravitywell" never
+    # matches query "gravity" (already covered at the BM25 unit level).
+    rendered2, _r2, _s2 = _render__r2(
+        _query_heading_substring_builder__r2(), scope="document", query="gravity", include_controls=False
+    )
+    assert "Gravitywell readings" not in rendered2["text"]
+
+def test_query_token_in_heading_still_retains_whole_section() -> None:
+    # R15既有语义不回归: the query token is a whole heading word, so the
+    # heading's section is kept entirely while other sections drop out.
+    rendered, _r, _s = _render__r2(
+        _query_heading_substring_builder__r2(), scope="document", query="gravity", include_controls=False
+    )
+    text = rendered["text"]
+    assert "## Gravity basics" in text
+    assert "Orbital notes follow in this section." in text
+    assert "Dog notes" not in text
+
 # ---------------------------------------------------------------------------
 # BM25 query relevance (k1=1.2, b=0.75): IDF across candidate blocks + block
 # length normalization, zero-score blocks dropped, document order preserved.
@@ -5224,6 +5270,13 @@ def _aria_builder__r20() -> _PageBuilder:
         attrs={"role": "slider", "aria-valuenow": "30", "aria-label": "Level"},
         rect=[10, 165, 300, 18],
     )
+    # Unchecked switch next to the checked "Notifications" one above.
+    b.add(
+        55, "DIV", body,
+        attrs={"role": "switch", "aria-checked": "false"},
+        rect=[10, 190, 300, 18],
+    )
+    b.text(56, 55, "Sounds")
     return b
 
 def test_aria_controls_checked_value_and_no_native_duplicate() -> None:
@@ -5261,6 +5314,34 @@ def test_aria_controls_checked_value_and_no_native_duplicate() -> None:
     assert found["matches"][0]["checked"] is True
     agree = asyncio.run(adapter.ui_find(text="Agree terms", role="checkbox"))
     assert agree["total"] == 1 and agree["matches"][0]["checked"] is False
+
+def test_switch_checked_state_rendered_in_markdown_and_ui_find() -> None:
+    # Switch renders with the same [x]/[ ]口径 as checkbox/radio in
+    # markdown (previously the extracted aria-checked was dropped), while
+    # ui_find keeps exposing checked verbatim.
+    b = _aria_builder__r20()
+    index = PageDomIndex(_parse_dom_snapshot_info(b.snapshot(), BROWSER_RICH_STYLE_KEYS))
+    specs = {s["name"]: s for s in index.controls().values()}
+    assert specs["Notifications"]["role"] == "switch" and specs["Notifications"]["checked"] is True
+    assert specs["Sounds"]["role"] == "switch" and specs["Sounds"]["checked"] is False
+
+    counter = {"n": 0}
+
+    def factory(_spec: dict) -> str:
+        counter["n"] += 1
+        return f"@e{counter['n']}"
+
+    text = render_page_markdown(index, scope="document", ref_factory=factory)["text"]
+    assert re.search(r"- \[x\] \(@e\d+ switch\) Notifications", text), text
+    assert re.search(r"- \[ \] \(@e\d+ switch\) Sounds", text), text
+
+    adapter, _fake = _adapter_for__r20(b)
+    on = asyncio.run(adapter.ui_find(role="switch", checked=True))
+    assert on["total"] == 1
+    assert on["matches"][0]["name"] == "Notifications" and on["matches"][0]["checked"] is True
+    off = asyncio.run(adapter.ui_find(role="switch", checked=False))
+    assert off["total"] == 1
+    assert off["matches"][0]["name"] == "Sounds" and off["matches"][0]["checked"] is False
 
 def test_descendants_limit_truncates_to_prefix_of_full_traversal() -> None:
     builder, _ids = _build_quiz_page()
