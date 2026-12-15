@@ -8,7 +8,10 @@
 # Install as dedicated unprivileged user (e.g. `agentdev` or current user, NOT root):
 #   install -d -m 755 ~/.config/containers/systemd ~/.config/ghostdesk
 #   install -m 644 deploy/chrome-seccomp.json ~/.config/ghostdesk/chrome-seccomp.json
-#   install -m 644 deploy/ghostdesk.container ~/.config/containers/systemd/ghostdesk.container
+#   install -m 600 deploy/ghostdesk.container ~/.config/containers/systemd/ghostdesk.container
+# (0600, not 0644: once a real GHOSTDESK_DAEMON_TOKEN replaces REPLACE_ME
+# below, the installed unit carries that token in plaintext — same
+# rule as the driver-rendered Quadlet units, which are written 0600.)
 #   systemctl --user daemon-reload
 #   systemctl --user enable --now ghostdesk
 #
@@ -24,11 +27,16 @@ After=network-online.target
 Wants=network-online.target
 
 [Container]
-Image=localhost/ghostdesk:latest
+Image=localhost/ghostdesk-sandbox:latest
 ContainerName=ghostdesk
 
 # Strictly loopback-only daemon port for Host Control Plane; never exposed externally
 PublishPort=127.0.0.1:44780:44780
+# VNC (wayvnc, container port 5900): likewise loopback-only on the host.
+# The host gateway proxies /ws/vnc to this loopback port, so VNC is
+# reached through the authenticated gateway — never expose 5900 directly
+# on a LAN/WAN interface.
+PublishPort=127.0.0.1:5900:5900
 
 # 2 GiB /dev/shm eliminates Chrome tab OOMs and removes any need for --disable-dev-shm-usage
 ShmSize=2g
@@ -44,9 +52,17 @@ PidsLimit=4096
 # root, leaving the in-container `desktop` (UID 1000) unable to write mounted volumes.
 PodmanArgs=--cpus=4 --memory=6g --userns=keep-id --group-add=keep-groups
 
-# Isolated volumes ONLY: never mount host $HOME, /dat, docker.sock, ssh-agent, or /dev/uinput
-Volume=ghostdesk-workspace:/workspace
-Volume=ghostdesk-profile-default:/profiles/default
+# Isolated host bind mounts ONLY (no named volumes; aligned with
+# deploy/compose.yaml): never mount the whole host $HOME, /dat, docker.sock,
+# ssh-agent, or /dev/uinput. The host dirs are the canonical
+# state-dir workspace/profile dirs (%h/.local/share/ghostdesk/...,
+# the Quadlet placeholder style used for SeccompProfile above —
+# adjust if the state dir lives elsewhere, and create the dirs
+# before first start). The profile bind root IS the profile dir
+# (compose.yaml mounts it at /profiles, hence
+# GHOSTDESK_PROFILE_DIR=/profiles below), not its parent.
+Volume=%h/.local/share/ghostdesk/workspace:/workspace
+Volume=%h/.local/share/ghostdesk/profiles/default:/profiles
 
 # Default GPU_MODE=intel: passthrough Intel UHD 630 render node (zero GTX 1650 VRAM footprint)
 # For NVIDIA mode instead, comment renderD128 and uncomment:
@@ -65,11 +81,35 @@ Environment=TZ=Asia/Shanghai
 Environment=GHOSTDESK_RESOLUTION=1920x1080
 Environment=GHOSTDESK_DAEMON_HOST=0.0.0.0
 Environment=GHOSTDESK_DAEMON_PORT=44780
+# wayvnc binds all container interfaces (host exposure stays loopback-only
+# via the PublishPort above); container-side VNC port fixed at 5900,
+# mirroring the driver-rendered Quadlet units.
+Environment=GHOSTDESK_VNC_HOST=0.0.0.0
+Environment=GHOSTDESK_VNC_PORT=5900
+# REPLACE_ME is a placeholder ONLY: it must be replaced with the real
+# GHOSTDESK_DAEMON_TOKEN before installing/starting, and the installed
+# unit must be mode 0600 (`install -m 600`, see the header above) since
+# it then carries the real token in plaintext.
 Environment=GHOSTDESK_DAEMON_TOKEN=REPLACE_ME
+# Opt-ins default off (0), matching deploy/compose.yaml defaults. The
+# driver-rendered Quadlet/Compose paths override both values from the
+# env config (allow_js_eval / chrome_restore_on_startup) — edit these
+# only for a manual static install, and note RestoreOnStartup=1 also
+# needs the host-rendered chrome-policies bind mount (see
+# deploy/compose.yaml / deploy/compose.restore.yaml), not just this env.
+Environment=GHOSTDESK_ALLOW_JS_EVAL=0
+Environment=GHOSTDESK_CHROME_RESTORE_ON_STARTUP=0
+# Profile bind root is the profile dir itself (see Volume above).
+Environment=GHOSTDESK_PROFILE_DIR=/profiles
 
 [Service]
 Restart=on-failure
-TimeoutStopSec=20
+# Deployment-side stop timeout, aligned with deploy/compose.yaml
+# `stop_grace_period: 25s` and the driver-rendered Quadlet units
+# (container.py CONTAINER_STOP_TIMEOUT_S): >= the entrypoint's
+# GHOSTDESK_SHUTDOWN_GRACE_S total grace (16s default, phase 1 ~15s)
+# plus margin, so systemd does not SIGKILL the container mid-cleanup.
+TimeoutStopSec=25
 
 [Install]
 WantedBy=default.target

@@ -26,6 +26,11 @@ for_window [window_role="dialog"] floating enable
 for_window [window_type="dialog"] floating enable
 for_window [title="^(Open File|Open Files|Save File|Save As|Choose File|All Files|打开文件|保存文件|选择文件)"] floating enable
 
+# Keep the foot terminal (app_id "foot") floating and compact so it never tiles Chrome into
+# half the output — a tiled terminal would shift Chrome's content_rect_screen and invalidate
+# every physical-pixel coordinate the agent already resolved from a previous observe.
+for_window [app_id="foot"] floating enable, resize set 900 600
+
 # Clean solid dark desktop background (no swaybar clutter)
 output * bg #1e1e2e solid_color
 output HEADLESS-1 resolution ${GHOSTDESK_RESOLUTION} position 0,0 scale 1

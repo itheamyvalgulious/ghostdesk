@@ -6,14 +6,35 @@
 #     docker compose -f deploy/compose.yaml -f deploy/compose.nvidia.yaml up -d
 #   Windows 10/11 WSL2 (Docker Desktop):
 #     docker compose -f deploy/compose.yaml -f deploy/compose.wsl2.yaml up -d
+# Chrome RestoreOnStartup opt-in: additionally load the restore overlay.
+# The host driver renders the FINAL policy.json (base policy plus
+# RestoreOnStartup=1) into the per-env host chrome-policies dir, and
+# deploy/compose.restore.yaml bind-mounts that dir READ-ONLY over the
+# managed policy dir; the container never writes the managed policy
+# (its entrypoint only verifies the read-only mount is ready):
+#     docker compose -f deploy/compose.yaml -f deploy/compose.restore.yaml up -d
+# The base file intentionally has NO chrome-policies bind mount: an
+# unconditional mount of an empty host dir would shadow the baked base
+# policy.json (WebRTC etc.) in the image. Manual runs must either go
+# through the host driver or render that final policy.json themselves
+# into the host dir before `up` (see deploy/compose.restore.yaml).
 
 services:
   ghostdesk:
-    image: ${GHOSTDESK_IMAGE:-localhost/ghostdesk:latest}
+    image: ${GHOSTDESK_IMAGE:-localhost/ghostdesk-sandbox:latest}
     build:
       context: ..
       dockerfile: image/Containerfile
     container_name: ${GHOSTDESK_CONTAINER_NAME:-ghostdesk}
+    # Deployment-side stop timeout, aligned with the Quadlet driver
+    # (TimeoutStopSec=25 in the rendered unit / deploy/ghostdesk.container)
+    # and ComposeDriver's `down --timeout 25`: must be >= the entrypoint's
+    # GHOSTDESK_SHUTDOWN_GRACE_S total grace (16s default, phase 1 ~15s
+    # for the daemon's worst browser.stop() path) plus margin, otherwise
+    # Docker's 10s default SIGKILLs the container mid-cleanup and Chrome's
+    # profile flush is lost. If GHOSTDESK_SHUTDOWN_GRACE_S is raised,
+    # raise this to at least that value plus margin.
+    stop_grace_period: 25s
     init: true
     shm_size: "2g"
     security_opt:
@@ -24,6 +45,13 @@ services:
     mem_limit: 6g
     ports:
       - "127.0.0.1:${GHOSTDESK_HOST_DAEMON_PORT:-44780}:44780"
+      # VNC (wayvnc, container port 5900): host side loopback-only, same
+      # GHOSTDESK_HOST_*_PORT pattern as the daemon mapping above
+      # (ComposeDriver exports GHOSTDESK_HOST_VNC_PORT from env.vnc_port).
+      # The host gateway proxies /ws/vnc to this loopback port, so VNC is
+      # reached through the authenticated gateway — never expose 5900
+      # directly on a LAN/WAN interface.
+      - "127.0.0.1:${GHOSTDESK_HOST_VNC_PORT:-5900}:5900"
     environment:
       LANG: "${GHOSTDESK_LANG:-zh_CN.UTF-8}"
       TZ: "${GHOSTDESK_TZ:-Asia/Shanghai}"
@@ -34,13 +62,55 @@ services:
       GHOSTDESK_RESOLUTION: "${GHOSTDESK_RESOLUTION:-1920x1080}"
       GHOSTDESK_DAEMON_HOST: "0.0.0.0"
       GHOSTDESK_DAEMON_PORT: "44780"
-      GHOSTDESK_DAEMON_TOKEN: "${GHOSTDESK_DAEMON_TOKEN:-}"
-    # Strictly isolated workspace & profile volumes (no host $HOME, docker.sock, ssh-agent, or /dev/uinput)
+      # wayvnc must bind all container interfaces (host-side exposure is
+      # still loopback-only via the published port above, mirroring
+      # GHOSTDESK_DAEMON_HOST=0.0.0.0); the container-side VNC port is
+      # fixed at 5900 like the daemon's 44780 — GHOSTDESK_HOST_VNC_PORT
+      # only moves the host side.
+      GHOSTDESK_VNC_HOST: "0.0.0.0"
+      GHOSTDESK_VNC_PORT: "5900"
+      # Required (`:?`, no empty default): the daemon refuses to start
+      # with an empty/missing token, so fail loudly at `compose config`
+      # time instead of starting a container that cannot serve. The
+      # host drivers always set it from the env config; manual runs
+      # must export GHOSTDESK_DAEMON_TOKEN themselves.
+      GHOSTDESK_DAEMON_TOKEN: "${GHOSTDESK_DAEMON_TOKEN:?GHOSTDESK_DAEMON_TOKEN must be set}"
+      GHOSTDESK_ALLOW_JS_EVAL: "${GHOSTDESK_ALLOW_JS_EVAL:-0}"
+      GHOSTDESK_CHROME_RESTORE_ON_STARTUP: "${GHOSTDESK_CHROME_RESTORE_ON_STARTUP:-0}"
+      # The profile bind mount below targets /profiles and its root IS
+      # the profile dir (mirrors the Quadlet driver's /profiles/<profile>
+      # + GHOSTDESK_PROFILE_DIR pairing), so point the entrypoint at the
+      # mount root instead of its /profiles/default fallback.
+      GHOSTDESK_PROFILE_DIR: "/profiles"
+      # NOTE: GHOSTDESK_CHROME_POLICY_DIR /
+      # GHOSTDESK_CHROME_POLICY_CONTAINER_DIR and the chrome-policies
+      # bind mount live in deploy/compose.restore.yaml (loaded only for
+      # the RestoreOnStartup opt-in; ComposeDriver adds it automatically
+      # when chrome_restore_on_startup=true). The base file must stay
+      # mount-free so the baked policy.json stays visible and no empty
+      # host dir is auto-created over the managed policy dir.
+    # Strictly isolated workspace & profile dirs (no host $HOME, docker.sock, ssh-agent, or /dev/uinput):
+    # host bind mounts, NOT named volumes. ComposeDriver always exports
+    # GHOSTDESK_WORKSPACE_DIR (the env's workspace host dir) and
+    # GHOSTDESK_PROFILE_HOST_DIR (the env profile's host dir,
+    # <profiles_dir>/<profile>) and creates both dirs on `up`, so a
+    # driver-launched env shares host state with the Quadlet driver.
+    # Manual runs default to ./workspace and ./profiles relative to the
+    # Compose project directory (deploy/ in the documented invocations
+    # above); create them beforehand or accept Docker auto-creating
+    # them root-owned.
+    # Migration from the previous named volumes (ghostdesk_workspace /
+    # ghostdesk_profile_default): named-volume data is NOT carried over
+    # automatically — copy it once, or keep using an old compose file
+    # that pins the named volumes:
+    #   docker run --rm -v <project>_ghostdesk_workspace:/src:ro \
+    #     -v '<workspace-host-dir>:/dst' alpine cp -a /src/. /dst/
+    #   docker run --rm -v <project>_ghostdesk_profile_default:/src:ro \
+    #     -v '<profile-host-dir>:/dst' alpine sh -c 'cp -a /src/default/. /dst/'
+    # (<project>_ is the Compose project prefix; profile data lived
+    # under /profiles/default in the named volume while the bind root
+    # IS the profile dir — hence the extra `default/` level above.)
     volumes:
-      - ghostdesk_workspace:/workspace
-      - ghostdesk_profile_default:/profiles/default
+      - "${GHOSTDESK_WORKSPACE_DIR:-./workspace}:/workspace"
+      - "${GHOSTDESK_PROFILE_HOST_DIR:-./profiles}:/profiles"
     restart: unless-stopped
-
-volumes:
-  ghostdesk_workspace:
-  ghostdesk_profile_default:

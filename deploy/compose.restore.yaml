@@ -1,0 +1,54 @@
+# Chrome RestoreOnStartup overlay: bind-mounts the per-env host
+# chrome-policies dir READ-ONLY over the managed policy dir for the
+# host arch. The host driver (ComposeDriver) renders the final
+# policy.json there — base policy (image/chrome-policy.json, incl. the
+# WebRTC leak-protection keys) plus RestoreOnStartup=1 — before
+# starting the container; the container never writes it (its entrypoint
+# treats a read-only dir that already contains policy.json as the
+# mount-ready signal, and GHOSTDESK_CHROME_POLICY_DIR only names that
+# mount point). Read-only means not even a rootful container process
+# can tamper with the managed policy.
+#
+# ComposeDriver loads this overlay automatically when
+# chrome_restore_on_startup=true. Manual runs:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.restore.yaml up -d
+# with GHOSTDESK_CHROME_POLICIES_HOST_DIR set to the host config's
+# per-env policy dir: <state_dir>/envs/<env>/chrome-policies, where
+# <state_dir> is GhostDeskConfig.state_dir (default
+# ~/.local/share/ghostdesk). Keep path and state_dir in sync when
+# running compose by hand; the dir must already exist (ComposeDriver
+# creates it) so Docker does not auto-create it root-owned. Manual
+# users must either start via the driver (which renders the final
+# policy.json) or render that final policy.json themselves into the
+# host dir (base policy + "RestoreOnStartup": 1) before `up` — an
+# empty or base-only host dir mounted read-only will NOT enable
+# session restore (the entrypoint then finds no writable candidate
+# and warns, or shadows the baked base policy). It must never be
+# loaded unconditionally: an empty mount would shadow the baked base
+# policy.json in the image.
+
+services:
+  ghostdesk:
+    environment:
+      # Same expressions ComposeDriver sets in the compose process env
+      # when chrome_restore_on_startup=true; base compose.yaml does not
+      # define these keys, so the merged result has no duplicates.
+      # GHOSTDESK_CHROME_POLICY_DIR defaults to the bind target itself
+      # (the exact same expression as the volume target below), NOT to
+      # empty: the entrypoint only recognises a read-only mount as
+      # mount-ready at candidate index 0, so with an empty default a
+      # manual `docker compose ... up` (host env var unset) would mount
+      # the policy read-only yet still warn "RestoreOnStartup 未生效"
+      # (a false alarm — the mount had in fact taken effect). The
+      # default is the x86_64 managed dir; on arm64 the driver sets
+      # GHOSTDESK_CHROME_POLICY_CONTAINER_DIR (chromium dir) in the
+      # compose env, which both variables then follow, and manual arm
+      # runs must set it the same way.
+      GHOSTDESK_CHROME_POLICY_DIR: "${GHOSTDESK_CHROME_POLICY_CONTAINER_DIR:-/etc/opt/chrome/policies/managed}"
+      GHOSTDESK_CHROME_POLICY_CONTAINER_DIR: "${GHOSTDESK_CHROME_POLICY_CONTAINER_DIR:-/etc/opt/chrome/policies/managed}"
+    volumes:
+      # `:?` required assertion: without the variable the interpolation
+      # would be empty and Compose would fail later with an opaque
+      # `invalid spec: :/...:ro: empty section between colons`; fail
+      # here with a readable message instead (the driver/render sets it).
+      - "${GHOSTDESK_CHROME_POLICIES_HOST_DIR:?GHOSTDESK_CHROME_POLICIES_HOST_DIR must be set (driver/render sets it)}:${GHOSTDESK_CHROME_POLICY_CONTAINER_DIR:-/etc/opt/chrome/policies/managed}:ro"

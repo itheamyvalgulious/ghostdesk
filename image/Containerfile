@@ -1,8 +1,8 @@
 # GhostDesk OCI Container Image
 #
 # Build from repository root:
-#   podman build -f image/Containerfile -t localhost/ghostdesk:latest .
-#   docker build -f image/Containerfile -t localhost/ghostdesk:latest .
+#   podman build -f image/Containerfile -t localhost/ghostdesk-sandbox:latest .
+#   docker build -f image/Containerfile -t localhost/ghostdesk-sandbox:latest .
 
 FROM ubuntu:24.04
 
@@ -74,19 +74,54 @@ RUN make -C /tmp/wlr-inputd clean all \
 
 # Install Chrome & Chromium managed policy (WebRTC non-proxied UDP leak protection & first-run noise suppression)
 COPY image/chrome-policy.json /etc/opt/chrome/policies/managed/policy.json
-RUN install -d -m 0755 /etc/chromium/policies/managed \
+# Second copy baked at a stable path for the entrypoint: when the host
+# bind-mounts its per-env chrome-policies dir over a managed dir (see
+# below), an initially empty mount hides the baked policy.json, so the
+# entrypoint seeds policy.json from here (never overwriting an existing
+# one) to keep the WebRTC etc. base policies.
+COPY image/chrome-policy.json /opt/ghostdesk/chrome-policy.json
+# The managed dirs stay root:root 0755 and policy.json root:root 0644, so
+# the unprivileged `desktop` user can read the managed policy but can
+# neither modify it nor unlink/rename it (that needs write access to the
+# directory). Allowing desktop to own/write these dirs (an earlier build
+# did so the post-drop entrypoint could write its opt-in drop-in) let any
+# compromised desktop process tamper with the root-owned managed policy
+# (e.g. the WebRTC leak protection) — a policy-integrity hole.
+# Instead, when RestoreOnStartup is opted in, the host drivers
+# (Quadlet/Compose) render the final policy.json (base policy +
+# RestoreOnStartup=1) on the host and bind-mount the chrome-policies
+# dir READ-ONLY (:ro) over the managed dir, setting
+# GHOSTDESK_CHROME_POLICY_DIR to that mount point; the entrypoint
+# helper (see _ghostdesk_manage_restore_on_startup_policy in
+# entrypoint.sh) then treats the read-only dir containing policy.json
+# as the mount-ready signal and writes nothing. Only on the manual
+# compatibility path (a writable policy dir, no host-rendered mount)
+# does the helper write its opt-in drop-in (0644) and, if missing, the
+# seeded base policy.json. The helper runs as root before the
+# `exec su desktop` drop in a rootful start and as `desktop` at entry
+# in a keep-id/non-root start. Default remains off: the baked
+# policy.json never contains RestoreOnStartup, and the drop-in is only
+# written manually when GHOSTDESK_CHROME_RESTORE_ON_STARTUP=1.
+RUN install -d -m 0755 /etc/opt/chrome/policies/managed /etc/chromium/policies/managed \
     && install -m 0644 /etc/opt/chrome/policies/managed/policy.json /etc/chromium/policies/managed/policy.json \
-    && chmod 0644 /etc/opt/chrome/policies/managed/policy.json
+    && chown root:root /etc/opt/chrome/policies/managed /etc/chromium/policies/managed \
+        /etc/opt/chrome/policies/managed/policy.json /etc/chromium/policies/managed/policy.json /opt/ghostdesk/chrome-policy.json \
+    && chmod 0755 /etc/opt/chrome/policies/managed /etc/chromium/policies/managed \
+    && chmod 0644 /etc/opt/chrome/policies/managed/policy.json /etc/chromium/policies/managed/policy.json /opt/ghostdesk/chrome-policy.json
 
 # Install Sway template and desktop entrypoint
 RUN install -d -m 0755 /etc/ghostdesk
 COPY image/sway.conf.tmpl /etc/ghostdesk/sway.conf.tmpl
 COPY image/entrypoint.sh /usr/local/bin/ghostdesk-entrypoint.sh
+COPY image/policy_helper.py /opt/ghostdesk/policy_helper.py
 RUN chmod 0644 /etc/ghostdesk/sway.conf.tmpl \
     && chmod 0755 /usr/local/bin/ghostdesk-entrypoint.sh
 
 # Install ghostdesk Python runtime into venv inheriting system python3-pyatspi / GI bindings
-COPY pyproject.toml PLAN.md /opt/ghostdesk/
+# NOTE: no PLAN.md copy — the repo-root plan file is now lowercase `plan.md`
+# and nothing at runtime reads it (host/config.py repo-root detection is
+# satisfied by pyproject.toml alone), so it must not break the build.
+COPY pyproject.toml /opt/ghostdesk/
 COPY src /opt/ghostdesk/src
 RUN python3 -m venv --system-site-packages /opt/ghostdesk-venv \
     && /opt/ghostdesk-venv/bin/pip install --no-cache-dir --upgrade pip \
