@@ -191,7 +191,7 @@ def test_entrypoint_is_syntactically_valid_bash() -> None:
 def test_shutdown_budget_covers_daemon_worst_path_and_deploy_alignment() -> None:
     # Numeric oracle parsed from the script itself: total grace default
     # and its illegal-value fallback agree; phase-2 reserve is exactly
-    # 1s (5 ticks of 0.2s); phase 1 therefore covers the daemon's worst
+    # 1s (20 ticks of 0.05s); phase 1 therefore covers the daemon's worst
     # browser.stop() path (~13s); every deployment stop timeout (25s)
     # exceeds the 16s total.
     script = _script()
@@ -201,7 +201,7 @@ def test_shutdown_budget_covers_daemon_worst_path_and_deploy_alignment() -> None
     assert f"'' | *[!0-9]*) grace_s={total_s} ;;" in script
     reserve_m = re.search(r"reserve_ticks=(\d+)", script)
     assert reserve_m, "reserve_ticks not found"
-    assert int(reserve_m.group(1)) * 0.2 == 1.0
+    assert int(reserve_m.group(1)) * 0.05 == 1.0
     worst_path_s = 2.0 + 3.5 + 6.0 + 1.5  # CDP close + proc.wait + profile poll + post-KILL wait
     assert total_s == 16
     assert total_s - 1.0 > worst_path_s
@@ -346,7 +346,7 @@ def test_cleanup_stubborn_daemon_killed_before_sway_term(tmp_path: Path) -> None
     sway_lines = [ln for ln in order if ln.startswith("sway-term-daemon-")]
     assert len(sway_lines) == 1, order
     assert not sway_lines[0].endswith(("running", "sleeping", "idle", "R", "S", "D")), order
-    assert 1.2 <= elapsed < 15, elapsed
+    assert 1.0 <= elapsed < 15, elapsed
 
 
 @requires_bash
@@ -885,6 +885,86 @@ def test_policy_helper_scan_enumerates_real_proc_output_format() -> None:
         assert proc.returncode == 0, proc.stderr
         for ln in proc.stdout.splitlines():
             assert ln.strip().isdigit(), ln
+
+
+@requires_bash
+def test_cleanup_skips_orphan_scan_on_clean_exit_but_runs_on_nonzero(tmp_path: Path) -> None:
+    stub_helper = tmp_path / "stub_helper.py"
+    stub_helper.write_text(
+        "import os, sys\n"
+        "with open(os.environ['HELPER_LOG'], 'a', encoding='utf-8') as f:\n"
+        "    f.write(sys.argv[1] + '\\n')\n",
+        encoding="utf-8",
+    )
+    script = _script()
+
+    def _run_case(mode: str) -> list[str]:
+        work = tmp_path / mode
+        work.mkdir()
+        log_file = work / "helper.log"
+        if mode == "clean_term":
+            main_spawn = 'bash -c \'trap "exit 0" TERM; while true; do sleep 0.05; done\' &\nMAIN_PID="$!"'
+            pre_cleanup = "sleep 0.1"
+        elif mode == "clean_pre_exit":
+            main_spawn = 'bash -c \'exit 0\' &\nMAIN_PID="$!"'
+            pre_cleanup = "sleep 0.2"
+        else:
+            main_spawn = 'bash -c \'trap "exit 2" TERM; while true; do sleep 0.05; done\' &\nMAIN_PID="$!"'
+            pre_cleanup = "sleep 0.1"
+
+        harness = work / "harness.sh"
+        harness.write_text(
+            "\n".join([
+                "#!/usr/bin/env bash",
+                "set -euo pipefail",
+                _harness_snippet(script),
+                "CHILD_PIDS=()",
+                main_spawn,
+                'CHILD_PIDS+=("${MAIN_PID}")',
+                pre_cleanup,
+                "cleanup",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "GHOSTDESK_POLICY_HELPER": str(stub_helper),
+            "GHOSTDESK_POLICY_HELPER_PYTHON": sys.executable,
+            "HELPER_LOG": str(log_file),
+            "GHOSTDESK_SHUTDOWN_GRACE_SECONDS": "2",
+        }
+        proc = subprocess.run(
+            ["bash", str(harness)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=env,
+            cwd=str(work),
+        )
+        assert proc.returncode == 0, f"{mode}: rc={proc.returncode} stderr={proc.stderr}"
+        if not log_file.exists():
+            return []
+        return [ln.strip() for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+    calls_term = _run_case("clean_term")
+    assert "chrome-descendants" in calls_term
+    assert "chrome-orphans" not in calls_term, calls_term
+
+    calls_pre = _run_case("clean_pre_exit")
+    assert "chrome-descendants" not in calls_pre, calls_pre
+    assert "chrome-orphans" not in calls_pre, calls_pre
+
+    calls_err = _run_case("nonzero_exit")
+    assert "chrome-orphans" in calls_err, calls_err
+
+
+def test_entrypoint_direct_daemon_launch_socket_polling_and_display_discovery() -> None:
+    script = _script()
+    assert "ghostdesk-daemon --help" not in script
+    assert 'ghostdesk-daemon --host "${GHOSTDESK_DAEMON_HOST}" --port "${GHOSTDESK_DAEMON_PORT}"' in script
+    assert '"${XDG_RUNTIME_DIR}/pipewire-0"' in script
+    assert '"${XDG_RUNTIME_DIR}/pulse/native"' in script
+    assert "/tmp/.X11-unix/X0" in script and "/tmp/.X11-unix/X*" in script
 
 
 # ---------------------------------------------------------------------------
@@ -1527,6 +1607,16 @@ def test_containerfile_copy_sources_and_managed_policy_permissions() -> None:
             assert "desktop" not in ln, f"managed policy dir chowned to desktop: {ln!r}"
     # Hardening lands before the image drops to USER desktop.
     assert containerfile.index("chown root:root") < containerfile.index("\nUSER desktop")
+
+
+def test_containerfile_installs_ffmpeg_and_wine_lean() -> None:
+    containerfile = (IMAGE_DIR / "Containerfile").read_text(encoding="utf-8")
+    apt_block = containerfile[
+        containerfile.index("apt-get install -y --no-install-recommends") : containerfile.index("rm -rf /var/lib/apt/lists/*")
+    ]
+    tokens = set(apt_block.split())
+    assert "ffmpeg" in tokens
+    assert "wine" in tokens
 
 
 def test_sway_template_floats_foot_terminal() -> None:

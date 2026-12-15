@@ -286,3 +286,209 @@ def test_m0_webui_bootstrap_cookie_novnc_rfb_and_wayvnc_ondemand_idle(
             break
         time.sleep(0.25)
     assert exited, f"wayvnc did not auto-exit after GHOSTDESK_WAYVNC_IDLE_SEC=2: {st_after}"
+
+
+def test_gateway_multi_env_ws_vnc_preserves_env_port(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from ghostdesk.host import gateway as gw_mod
+    from ghostdesk.host.config import GhostDeskConfig, SandboxEnvConfig
+
+    cfg = GhostDeskConfig(
+        state_dir=tmp_path / "state",
+        workspace_dir=tmp_path / "ws",
+        profiles_dir=tmp_path / "profiles",
+        envs={
+            "default": SandboxEnvConfig(
+                name="default",
+                daemon_host="127.0.0.1",
+                daemon_port=18100,
+                daemon_token="tok-a",
+                vnc_host="127.0.0.1",
+                vnc_port=5900,
+                workspace_dir=tmp_path / "ws_a",
+            ),
+            "env2": SandboxEnvConfig(
+                name="env2",
+                daemon_host="127.0.0.1",
+                daemon_port=18101,
+                daemon_token="tok-b",
+                vnc_host="127.0.0.1",
+                vnc_port=5907,
+                workspace_dir=tmp_path / "ws_b",
+            ),
+        },
+        default_env="env2",
+    )
+    cfg.ensure_dirs()
+    cfg.save()
+
+    daemon_calls: list[tuple[str, str, str, Any]] = []
+    connect_targets: list[tuple[str, int]] = []
+
+    async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
+        daemon_calls.append((env.name, method, path, json_body))
+        if path == "/wayvnc/acquire":
+            # Simulate container-internal 0.0.0.0:5900 returned by sandbox daemon
+            return {"ok": True, "host": "0.0.0.0", "port": 5900}
+        return {"ok": True}
+
+    class _FakeReader:
+        def __init__(self) -> None:
+            self._sent = False
+
+        async def read(self, _n: int) -> bytes:
+            if not self._sent:
+                self._sent = True
+                return b"RFB 003.008\n"
+            await asyncio.sleep(0.05)
+            return b""
+
+    class _FakeWriter:
+        def __init__(self) -> None:
+            self.written: list[bytes] = []
+
+        def write(self, data: bytes) -> None:
+            self.written.append(data)
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    async def _fake_open_connection(host: str, port: int):
+        connect_targets.append((host, port))
+        return _FakeReader(), _FakeWriter()
+
+    monkeypatch.setattr(gw_mod, "_daemon_request", _fake_daemon)
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_connection)
+
+    app = gw_mod.create_gateway_app(cfg)
+    boot = oauth.create_ui_bootstrap_token(cfg, env_name="env2")
+    with TestClient(app) as client:
+        assert app.state.daemon_client is not None
+        assert client.get(f"/ui?token={boot}").status_code == 200
+        with client.websocket_connect("/ws/vnc", subprotocols=["binary"]) as ws:
+            banner = ws.receive_bytes()
+            assert banner == b"RFB 003.008\n"
+            ws.send_bytes(b"RFB 003.008\n")
+
+    assert connect_targets == [("127.0.0.1", 5907)]
+    assert any(c[:3] == ("env2", "POST", "/wayvnc/acquire") for c in daemon_calls)
+    assert any(c[:3] == ("env2", "POST", "/wayvnc/release") for c in daemon_calls)
+
+
+def test_gateway_takeover_ui_routes_and_ok_false_propagation(tmp_path: Path, monkeypatch) -> None:
+    from fastapi.testclient import TestClient
+    from ghostdesk.host import gateway as gw_mod
+    from ghostdesk.host.config import GhostDeskConfig, SandboxEnvConfig
+
+    cfg = GhostDeskConfig(
+        state_dir=tmp_path / "state",
+        workspace_dir=tmp_path / "ws",
+        profiles_dir=tmp_path / "profiles",
+        envs={
+            "default": SandboxEnvConfig(
+                name="default",
+                daemon_host="127.0.0.1",
+                daemon_port=18100,
+                daemon_token="tok-secret-1",
+                workspace_dir=tmp_path / "ws",
+            )
+        },
+        default_env="default",
+    )
+    cfg.ensure_dirs()
+    cfg.save()
+
+    calls: list[tuple[str, str, Any]] = []
+    state: dict[str, Any] = {"ok": True}
+
+    async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
+        calls.append((method, path, json_body))
+        if path == "/healthz":
+            return {"chrome_running": False}
+        if not state["ok"]:
+            return {"ok": False, "error_code": "rejected", "error": "boom"}
+        return {"ok": True, "traces": [], "recordings": []}
+
+    monkeypatch.setattr(gw_mod, "_daemon_request", _fake_daemon)
+    app = gw_mod.create_gateway_app(cfg)
+    boot = oauth.create_ui_bootstrap_token(cfg, env_name="default")
+
+    with TestClient(app) as client:
+        assert client.get(f"/ui?token={boot}").status_code == 200
+        assert client.post("/api/ui/chinese_input", json={"text": "你好"}).status_code == 200
+        assert client.post("/api/ui/clipboard", json={"text": "clip"}).status_code == 200
+        assert client.post("/api/ui/resolution", json={"resolution": "1280x720"}).status_code == 200
+        assert client.post("/api/ui/chrome", json={"action": "toggle"}).status_code == 200
+        assert client.post("/api/ui/terminal", json={}).status_code == 200
+        assert client.get("/api/ui/traces").status_code == 200
+
+        state["ok"] = False
+        for method, path, body in (
+            ("POST", "/api/ui/control", {"mode": "ai_auto"}),
+            ("POST", "/api/ui/clipboard", {"text": "x"}),
+            ("POST", "/api/ui/chrome", {"action": "start"}),
+            ("POST", "/api/ui/terminal", {}),
+        ):
+            r = client.request(method, path, json=body)
+            assert r.status_code >= 400, (path, r.text)
+            assert r.json()["ok"] is False
+
+    assert ("POST", "/ui/type", {"text": "你好", "cadence": "fast", "submit": False, "clear_first": False, "strategy": "auto"}) in calls
+    assert ("POST", "/ui/clipboard", {"text": "clip"}) in calls
+    assert ("POST", "/ui/resolution", {"width": 1280, "height": 720}) in calls
+    assert ("POST", "/ui/chrome", {"action": "start", "url": "about:blank"}) in calls
+    assert ("POST", "/ui/terminal", {}) in calls
+    assert ("GET", "/traces?include_thumbs=false", None) in calls
+
+
+def test_gateway_reload_evicts_deleted_reviewer_and_refreshes_guard(tmp_path: Path, monkeypatch) -> None:
+    from ghostdesk.host import gateway as gw_mod
+    from ghostdesk.host.config import GhostDeskConfig, SandboxEnvConfig, load_config
+
+    cfg = GhostDeskConfig(
+        state_dir=tmp_path / "state",
+        workspace_dir=tmp_path / "ws",
+        profiles_dir=tmp_path / "profiles",
+        envs={
+            "env1": SandboxEnvConfig(name="env1", daemon_port=18100, daemon_token="t1"),
+            "env2": SandboxEnvConfig(name="env2", daemon_port=18101, daemon_token="t2"),
+        },
+        default_env="env1",
+    )
+    cfg.ensure_dirs()
+    config_path = cfg.save()
+
+    app = gw_mod.create_gateway_app(cfg)
+    r1 = gw_mod._get_reviewer(app, "env1")
+    _r2 = gw_mod._get_reviewer(app, "env2")
+
+    refreshed: list[bool] = []
+    monkeypatch.setattr(r1, "refresh_network_guard", lambda _cfg: refreshed.append(True))
+
+    cfg2 = load_config(config_path)
+    cfg2.envs.pop("env2")
+    cfg2.save()
+
+    assert asyncio.run(gw_mod._reload_cfg_or_false(app)) is True
+    assert "env2" not in app.state.reviewers
+    assert "env1" in app.state.reviewers
+    assert refreshed == [True]
+
+
+def test_webui_app_js_takeover_and_ws_fixes() -> None:
+    app_js = (Path(__file__).resolve().parents[2] / "src/ghostdesk/host/static/app.js").read_text(
+        encoding="utf-8"
+    )
+    assert "data && data.ok === false" in app_js
+    assert "tr.op" in app_js and "tr.status" in app_js and "tr.resolved_target" in app_js
+    assert "ev.code === 4401" in app_js
+    assert "rfb.addEventListener('connect'" in app_js
+    connect_block = app_js.split("rfb.addEventListener('connect'", 1)[1].split("});", 1)[0]
+    assert "observeCanvasGeometry()" in connect_block
+

@@ -39,6 +39,12 @@ def test_gd_if_02_04_mcp_tool_schemas_include_batch_actions_and_coord_space() ->
         assert "norm1000" in props["coord_space"]["description"]
 
     assert "image/png" in tool_by_name["screenshot"]["description"]
+    assert "allow_js_eval" not in tool_by_name["env_create"]["inputSchema"]["properties"]
+    assert "snapshot_id" in tool_by_name["click"]["inputSchema"]["properties"]
+    assert "snapshot_id" in tool_by_name["hover"]["inputSchema"]["properties"]
+    assert "near_text" in tool_by_name["hover"]["inputSchema"]["properties"]
+    assert "window_id" in tool_by_name["scroll"]["inputSchema"]["properties"]
+    assert "job_id" in tool_by_name["terminal_exec"]["inputSchema"]["properties"]
 
     oai_tools = [mcp_tool_to_openai_tool(x) for x in mcp_tools.TOOLS]
     assert len(oai_tools) == len(mcp_tools.TOOLS)

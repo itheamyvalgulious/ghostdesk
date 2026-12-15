@@ -5954,3 +5954,284 @@ def test_prepare_unmarked_handle_falls_back_to_session_rule__r24() -> None:
         asyncio.run(adapter.prepare_element_for_action(child_el))
         assert child_el.bbox_viewport == [110.0, 210.0, 40.0, 20.0], marker
 
+
+# ============================================================================
+# Wave 2 regression coverage
+# ============================================================================
+
+
+def _w2_markdown_page_snapshot(text: str = "Article lead paragraph") -> dict:
+    builder = _PageBuilder()
+    builder.add(100, "#DOCUMENT", None, node_type=9)
+    builder.add(101, "HTML", 100, rect=[0, 0, 1280, 1200])
+    builder.add(102, "HEAD", 101)
+    builder.add(1, "BODY", 101, rect=[0, 0, 1280, 1200])
+    builder.add(2, "MAIN", 1, rect=[40, 20, 900, 900])
+    builder.add(3, "H1", 2, rect=[40, 20, 400, 40])
+    builder.text(4, 3, "Account Overview")
+    builder.add(5, "P", 2, rect=[40, 70, 800, 120])
+    builder.text(6, 5, text)
+    builder.add(7, "BUTTON", 2, rect=[40, 220, 160, 40], clickable=True)
+    builder.text(8, 7, "Save Settings")
+    return builder.snapshot()
+
+
+def test_observe_page_preserve_refs_keeps_registry_intact__w2() -> None:
+    snap1 = _w2_markdown_page_snapshot("First page body " * 30)
+    cdp = _FakeCDP(snap1, [])
+    adapter = BrowserAdapter(coords=CoordinateMapper(), sway=_PrepareSway__r10())  # type: ignore[arg-type]
+    adapter.launcher.cdp = cdp  # type: ignore[assignment]
+    adapter.launcher.mode = "stealth_cdp"
+
+    first = asyncio.run(adapter.observe_page(mode="markdown", scope="main"))
+    assert first["ok"] is True
+    orig_snap_id = adapter.last_page_snapshot_id
+    orig_refs = list(adapter.current_ref_elements())
+    orig_by_id = dict(adapter._ref_by_id)
+    orig_doc_key = adapter._ref_document_key
+    assert orig_snap_id and orig_refs
+
+    # Navigate stub snapshot to a different document & observe read-only.
+    builder2 = _PageBuilder()
+    builder2.add(900, "#DOCUMENT", None, node_type=9)
+    builder2.add(901, "HTML", 900, rect=[0, 0, 1280, 800])
+    builder2.add(902, "BODY", 901, rect=[0, 0, 1280, 800])
+    builder2.add(903, "BUTTON", 902, rect=[10, 10, 120, 30], clickable=True)
+    builder2.text(904, 903, "Other Action")
+    cdp.snapshot = builder2.snapshot()
+
+    ro_md = asyncio.run(adapter.observe_page(mode="markdown", scope="document", preserve_refs=True))
+    ro_br = asyncio.run(adapter.observe_page(mode="browser", scope="viewport", preserve_refs=True))
+    assert ro_md["ok"] is True and ro_br["ok"] is True
+    assert adapter.last_page_snapshot_id == orig_snap_id
+    assert adapter.current_ref_elements() == orig_refs
+    assert adapter._ref_by_id == orig_by_id
+    assert adapter._ref_document_key == orig_doc_key
+    assert orig_snap_id in adapter._page_snapshots
+
+
+def test_frame_maps_for_session_skips_get_document_when_no_subframes__w2() -> None:
+    snap = _w2_markdown_page_snapshot()
+    index = PageDomIndex(_parse_dom_snapshot_info(snap, BROWSER_RICH_STYLE_KEYS))
+    cdp = _FakeCDP(snap, [])
+    adapter = BrowserAdapter.__new__(BrowserAdapter)
+
+    fid, doc_fids, same_off, oopif_off = asyncio.run(
+        adapter._frame_maps_for_session(cdp, "sid-1", index, "t1")
+    )
+    assert fid == "t1"
+    assert doc_fids == {0: "t1"} and same_off == {} and oopif_off == {}
+    assert "DOM.getDocument" not in cdp.sent_methods_log
+
+    # Adding an iframe target triggers DOM.getDocument walk.
+    cdp.targets["sub-1"] = {"targetId": "sub-1", "type": "iframe", "url": "https://sub.test"}
+    asyncio.run(adapter._frame_maps_for_session(cdp, "sid-1", index, "t1"))
+    assert "DOM.getDocument" in cdp.sent_methods_log
+
+
+def test_observe_with_windows_skips_find_chrome_window_rpc__w2() -> None:
+    class _CountingSway(_PrepareSway__r10):
+        def __init__(self) -> None:
+            self.find_calls = 0
+
+        async def find_chrome_window(self, pid: int | None = None) -> None:
+            self.find_calls += 1
+            return None
+
+    snap = _w2_markdown_page_snapshot()
+    cdp = _FakeCDP(snap, [])
+    sway = _CountingSway()
+    adapter = BrowserAdapter(coords=CoordinateMapper(), sway=sway)  # type: ignore[arg-type]
+    adapter.launcher.cdp = cdp  # type: ignore[assignment]
+    adapter.launcher.mode = "stealth_cdp"
+    adapter.launcher.proc = types.SimpleNamespace(pid=4242, returncode=None)  # type: ignore[assignment]
+
+    wins = [{"id": 7, "pid": 4242, "app_id": "google-chrome", "focused": True, "visible": True, "rect": {"x": 0, "y": 0, "width": 1280, "height": 800}}]
+    _els, bstate, _nh, _reason = asyncio.run(adapter.observe(windows=wins, active_win=wins[0]))
+    assert bstate["running"] is True
+    assert sway.find_calls == 0
+
+
+def test_observe_browser_skips_oopif_extraction_when_budget_filled__w2() -> None:
+    builder = _PageBuilder()
+    builder.add(100, "#DOCUMENT", None, node_type=9)
+    builder.add(101, "HTML", 100, rect=[0, 0, 1280, 900])
+    builder.add(102, "BODY", 101, rect=[0, 0, 1280, 900])
+    for i in range(5):
+        bid = 200 + i * 2
+        builder.add(bid, "BUTTON", 102, rect=[20, 20 + i * 40, 140, 30], clickable=True)
+        builder.text(bid + 1, bid, f"Btn {i}")
+    snap = builder.snapshot()
+
+    class _OOPIFFakeCDP(_FakeCDP):
+        def __init__(self) -> None:
+            super().__init__(snap, [])
+            self.attach_calls: list[str] = []
+            self.targets["oopif-cf"] = {
+                "targetId": "oopif-cf",
+                "type": "iframe",
+                "parentTargetId": "t1",
+                "url": "https://challenges.cloudflare.com/turnstile",
+            }
+
+        async def attach_to_target(self, target_id: str) -> str:
+            self.attach_calls.append(target_id)
+            return f"sid-{target_id}"
+
+    cdp = _OOPIFFakeCDP()
+    adapter = BrowserAdapter(coords=CoordinateMapper(), sway=_PrepareSway__r10())  # type: ignore[arg-type]
+    adapter.launcher.cdp = cdp  # type: ignore[assignment]
+    adapter.launcher.mode = "stealth_cdp"
+
+    res = asyncio.run(adapter.observe_page(mode="browser", scope="document", max_elements=3))
+    assert res["ok"] is True
+    assert len(res["elements"]) == 3
+    assert "oopif-cf" not in cdp.attach_calls
+    # Iframe URL was still harvested for HITL challenge detection.
+    assert res["needs_human"] is True
+
+
+def test_finder_synthetic_spec_copies_real_bid_and_doc_index__w2() -> None:
+    strings: list[str] = []
+    doc0 = _doc_from_specs(
+        strings,
+        [
+            (9000, 9, "#DOCUMENT", None, "", {}, None, None),
+            (1, 1, "HTML", 9000, "", {}, [0, 0, 1280, 2000], None),
+            (2, 1, "BODY", 1, "", {}, [0, 0, 1280, 2000], None),
+            (60, 1, "IFRAME", 2, "", {"src": "https://example.test/frame.html"}, [100, 200, 400, 200], None),
+        ],
+        "https://example.test/main",
+    )
+    doc1 = _doc_from_specs(
+        strings,
+        [
+            (1001, 9, "#DOCUMENT", None, "", {}, None, None),
+            (1002, 1, "HTML", 1001, "", {}, [0, 0, 400, 600], None),
+            (1003, 1, "BODY", 1002, "", {}, [0, 0, 400, 600], None),
+            (81, 1, "P", 1003, "", {}, [10, 10, 200, 30], None),
+            (82, 3, "#text", 81, "Subframe Link", {}, None, None),
+        ],
+        "https://example.test/frame.html",
+    )
+    snap = {"strings": strings, "documents": [doc0, doc1]}
+    index = PageDomIndex(_parse_dom_snapshot_info(snap, BROWSER_RICH_STYLE_KEYS))
+    cdp = _FakeCDP(snap, [])
+    cdp.targets["t1"] = {"targetId": "t1", "type": "page", "url": "https://example.test/main", "title": "Two doc"}
+
+    adapter = BrowserAdapter(coords=CoordinateMapper(), sway=_PrepareSway__r10())  # type: ignore[arg-type]
+    adapter.launcher.cdp = cdp  # type: ignore[assignment]
+    adapter.launcher.mode = "stealth_cdp"
+    adapter._remember_page_index(index)
+    res = asyncio.run(adapter.ui_find(text="Subframe Link"))
+    assert res["ok"] is True
+    matches = res.get("matches") or []
+    assert matches
+    ref = matches[0]["ref"]
+    el = adapter.lookup_ref(ref)
+    assert el is not None
+    handle = el.backend_handle or {}
+    assert handle.get("docIndex") == 1
+    assert handle.get("realBackendNodeId") == 81
+
+
+def test_markdown_heading_bm25_viewport_zero_rect_text_cap_and_img_alt__w2() -> None:
+    from ghostdesk.sandbox.browser.markdown import render_page_markdown
+
+    builder = _PageBuilder()
+    builder.add(100, "#DOCUMENT", None, node_type=9)
+    builder.add(101, "HTML", 100)
+    builder.add(102, "BODY", 101)
+    builder.add(2, "MAIN", 102)
+    builder.add(3, "H1", 2, rect=[40, 20, 400, 40])
+    builder.text(4, 3, "Account Overview")
+    long_text = "x" * 1700
+    builder.add(5, "P", 2, rect=[40, 70, 800, 120])
+    builder.text(6, 5, long_text)
+    builder.add(7, "P", 2)
+    builder.text(8, 7, "ZeroRectLead")
+    builder.add(9, "IMG", 2, attrs={"alt": "Company Logo"}, rect=[40, 210, 120, 40])
+
+    index = PageDomIndex(_parse_dom_snapshot_info(builder.snapshot(), BROWSER_RICH_STYLE_KEYS))
+
+    # 1. Partial-token heading survives BM25 filtering + >1200 text cap + <img alt>
+    res_q = render_page_markdown(index, scope="main", query="overview billing", max_chars=4000)
+    assert "## Account Overview" in res_q["text"] or "# Account Overview" in res_q["text"]
+
+    res_full = render_page_markdown(index, scope="main", max_chars=4000)
+    assert ("x" * 1650) in res_full["text"]
+    assert "Company Logo" in res_full["text"]
+
+    # 2. scope="viewport": (0,0) zero-rect line preserved at top=0, dropped once scrolled down
+    res_top = render_page_markdown(index, scope="viewport", viewport=(0.0, 500.0), max_chars=4000)
+    assert "ZeroRectLead" in res_top["text"]
+    res_scrolled = render_page_markdown(index, scope="viewport", viewport=(400.0, 900.0), max_chars=4000)
+    assert "ZeroRectLead" not in res_scrolled["text"]
+
+
+def test_prepare_element_skips_scroll_on_stale_offscreen_and_subcontainer__w2() -> None:
+    cdp = _LabelPrepareCDP__r12()
+    # Force every get_box_model call to return on-screen (y=100) for the first adapter run.
+    class _OnScreenCDP(_LabelPrepareCDP__r12):
+        async def get_box_model(self, session_id: str, backend_node_id: int | None = None) -> dict:  # noqa: ARG002
+            self.box_calls.append(backend_node_id)
+            return {"model": {"border": [100, 100, 400, 100, 400, 140, 100, 140]}}
+
+    onscreen_cdp = _OnScreenCDP()
+    adapter, fake_input = _prepare_adapter__r12(onscreen_cdp)  # type: ignore[arg-type]
+    el_stale = UIElement(
+        ref="@e1",
+        source="cdp_ax",
+        role="button",
+        name="Visible now",
+        states=["offscreen"],
+        bbox_screen=[0, 0, 10, 10],
+        backend_handle={"backendNodeId": 300, "sessionId": "sid-1", "frameOffsetCss": [0.0, 0.0]},
+    )
+    asyncio.run(adapter.prepare_element_for_action(el_stale))
+    assert fake_input.scroll_calls == []
+    assert onscreen_cdp.scroll_view_calls == []
+    assert "offscreen" not in el_stale.states
+
+    # Sub-container element: scroll_into_view_if_needed runs first and skips outer viewport wheel when on-screen.
+    adapter2, fake_input2 = _prepare_adapter__r12(cdp)
+    el_sub = UIElement(
+        ref="@e2",
+        source="cdp_ax",
+        role="button",
+        name="Inside pane",
+        states=["offscreen"],
+        bbox_screen=[0, 0, 10, 10],
+        backend_handle={
+            "backendNodeId": 300,
+            "sessionId": "sid-1",
+            "frameOffsetCss": [0.0, 0.0],
+            "scroll_container": {"backend_node_id": 2, "tag": "div"},
+        },
+    )
+    asyncio.run(adapter2.prepare_element_for_action(el_sub))
+    assert cdp.scroll_view_calls == [300]
+    assert fake_input2.scroll_calls == []
+    assert "offscreen" not in el_sub.states
+
+
+def test_chrome_launcher_fast_stop_skips_kill_and_poll__w2(tmp_path, monkeypatch) -> None:
+    from ghostdesk.sandbox.browser import launcher as launcher_mod
+
+    profile_dir = tmp_path / "profile"
+    profile_dir.mkdir()
+    ln = launcher_mod.ChromeLauncher(profile_dir=str(profile_dir), sway=_PrepareSway__r10())  # type: ignore[arg-type]
+    ln.proc = types.SimpleNamespace(pid=999999, returncode=0)  # type: ignore[assignment]
+    ln.pgid = 999999
+
+    killed: list[tuple[int, int]] = []
+    monkeypatch.setattr(launcher_mod, "list_profile_processes", lambda _pd: [])
+    monkeypatch.setattr(launcher_mod.os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(launcher_mod.os, "killpg", lambda pgid, sig: killed.append((pgid, sig)))
+
+    res = asyncio.run(ln.stop(timeout_sec=5.0))
+    assert res["ok"] is True
+    assert res["signaled_pids"] == []
+    assert killed == []
+
+

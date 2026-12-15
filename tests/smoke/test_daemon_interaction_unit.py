@@ -6267,12 +6267,7 @@ def test_host_dispatch_ui_find_and_scroll_to_reach_fake_daemon(tmp_path: Path, m
 
     found, scrolled = asyncio.run(_run())
     found_text = found["content"][0]["text"]
-    assert found_text.count("[UNTRUSTED_PAGE_CONTENT]") == 1
-    assert found_text.count("[/UNTRUSTED_PAGE_CONTENT]") == 1
-    found_inner = found_text.removeprefix("[UNTRUSTED_PAGE_CONTENT]\n").removesuffix(
-        "\n[/UNTRUSTED_PAGE_CONTENT]"
-    )
-    found_payload = json.loads(found_inner)
+    found_payload = json.loads(found_text)
     assert found_payload["total"] == 1
     scrolled_payload = json.loads(scrolled["content"][0]["text"])
     assert scrolled_payload["op"] == "scroll_to"
@@ -6765,4 +6760,191 @@ def test_tracked_child_pids_includes_atspi_one_shot_inflight_r23():
     finally:
         _builtins.open, os.listdir, os.waitpid = orig_open, orig_listdir, orig_waitpid
     assert waitpid_calls == [orphan_pid]
+
+
+# ---------------------------------------------------------------------------
+# 18. Wave 2 架构拆分与回归修复单测
+# ---------------------------------------------------------------------------
+
+
+def test_wave2_ui_routes_bypass_takeover_and_handle_zero_args(tmp_path):
+    from ghostdesk.models import ControlMode
+    from ghostdesk.sandbox.trace import TraceManager
+
+    rt = _lock_route_daemon()
+    rt.action_lock.set_mode(ControlMode.HUMAN_TAKEOVER.value, reason="human", origin="test")
+    rt.traces = TraceManager(trace_dir=str(tmp_path / "traces"), sway=rt.sway)
+    rt.input_client.set_clipboard_text = lambda txt: asyncio.sleep(0, result=True)
+    rt.browser.ensure_started = lambda **kw: asyncio.sleep(0, result={"ok": True})
+    rt.browser.stop = lambda: asyncio.sleep(0, result={"ok": True})
+    app_launches: list[tuple[Any, Any]] = []
+    rt.app_launcher = SimpleNamespace(
+        launch=lambda **kw: asyncio.sleep(0, result={"ok": True, "launched": kw.get("command")})
+        if not app_launches.append((kw.get("command"), kw.get("app_type")))
+        else {"ok": True}
+    )
+    rt.sway.control_window = lambda **kw: asyncio.sleep(
+        0,
+        result={"ok": True, "action": kw.get("action"), "screen_size": [1280, 720]},
+    )
+    client = _client(rt)
+
+    r_type = client.post("/ui/type", json={"text": "hello", "cadence": "fast"})
+    assert r_type.status_code == 200 and r_type.json()["ok"] is True
+
+    r_clip = client.post("/ui/clipboard", json={"text": "abc"})
+    assert r_clip.status_code == 200 and r_clip.json() == {"ok": True, "length": 3}
+
+    r_res = client.post("/ui/resolution", json={"width": 1280, "height": 720})
+    assert r_res.status_code == 200 and r_res.json()["screen_size"] == [1280, 720]
+    assert (rt.coords.screen_w, rt.coords.screen_h) == (1280, 720)
+
+    r_chrome = client.post("/ui/chrome", json={"action": "restart"})
+    assert r_chrome.status_code == 200 and r_chrome.json()["ok"] is True
+
+    r_term = client.post("/ui/terminal", json={})
+    assert r_term.status_code == 200 and r_term.json()["launched"] == "foot"
+    assert app_launches == [("foot", "wayland")]
+
+    # GET /traces defaults to include_thumbs=False, opt-in include_thumbs=true returns thumbs
+    rt.traces.record_step(
+        op="click",
+        args={},
+        resolved_target={},
+        latency_ms=5.0,
+        verify_dict={"changed": True},
+        before_png=_png(),
+        after_png=_png(),
+    )
+    r_tr_default = client.get("/traces")
+    assert r_tr_default.status_code == 200
+    assert "thumb_before_b64" not in r_tr_default.json()["traces"][-1]
+    r_tr_thumbs = client.get("/traces?include_thumbs=true")
+    assert r_tr_thumbs.status_code == 200
+    assert r_tr_thumbs.json()["traces"][-1].get("thumb_before_b64")
+
+
+def test_wave2_batch_wait_zero_and_crop_offscreen_and_stale_som():
+    rt = _bare_daemon(windows=[_native_win()])
+    off_el = _el(ref="@e1", role="button", name="OffBtn", bbox=(10, 10, 50, 20), states=["offscreen"])
+    _snapshot(rt, [off_el])
+    client = _client(rt)
+
+    # Batch wait ms=0 keeps wait_ms=0 (not coerced to 200 by `or 200`)
+    batch_res = asyncio.run(rt.execute_batch([{"action": "wait", "ms": 0}], verify="none"))
+    assert batch_res["ok"] is True
+    assert batch_res["results"][0]["wait_ms"] == 0
+
+    # crop_zoom warns when element is marked [offscreen]
+    crop_res = client.post("/crop_zoom", json={"ref": "@e1", "fresh": True})
+    assert crop_res.status_code == 200
+    assert crop_res.json().get("offscreen") is True
+    assert "offscreen" in (crop_res.json().get("warning") or "").lower()
+
+    # /screenshot som=True skips annotating stale boxes when _snapshot_invalidated is True
+    annotate_calls: list[Any] = []
+    orig_annotate = rt.som.annotate
+
+    def _spy_annotate(*a, **kw):
+        annotate_calls.append(a)
+        return orig_annotate(*a, **kw)
+
+    rt.som.annotate = _spy_annotate  # type: ignore[method-assign]
+    rt._mark_snapshot_stale("click")
+    shot_res = client.post("/screenshot", json={"som": True, "max_width": 0})
+    assert shot_res.status_code == 200
+    assert annotate_calls == []
+    assert shot_res.json()["meta"].get("som_skipped_stale") is True
+
+
+def test_wave2_observe_scope_desktop_and_text_scope_markdown():
+    chrome = _chrome_win(wid=1, focused=True)
+    rt = _bare_daemon(windows=[chrome])
+    rt.browser = _FakeBrowserChannel([], "chrome table", "browser")
+    rt.atspi = _FakeAtspiCollect([_el(role="button", name="DesktopBtn", source="atspi")])
+    rt.ocr = SimpleNamespace(recognize=lambda png, roi=None: asyncio.sleep(0, result=([], {})))
+
+    snap_desk = asyncio.run(rt.observe(mode="auto", scope="desktop"))
+    assert snap_desk.meta["observe_channel"] == "other"
+    assert snap_desk.mode_used.startswith("desktop")
+
+    snap_md = asyncio.run(rt.observe(mode="markdown", text_scope="main"))
+    assert snap_md.meta["scope"] == "main"
+
+
+def test_wave2_trace_pruning_and_concurrent_shutdown(tmp_path):
+    from ghostdesk.sandbox.trace import TraceManager
+
+    tm = TraceManager(
+        trace_dir=str(tmp_path / "traces"),
+        max_memory_traces=50,
+        max_disk_traces=10,
+        max_failure_mp4s=2,
+    )
+    png = _png()
+    for idx in range(12):
+        tm.record_step(op=f"op{idx}", args={}, resolved_target={}, latency_ms=1.0, before_png=png)
+    assert len(list(tm.trace_dir.glob("step_*_before.jpg"))) == 10
+
+    for idx in range(4):
+        p = tm.trace_dir / f"failure_{idx}.mp4"
+        p.write_bytes(b"mp4")
+        os.utime(p, (1000 + idx, 1000 + idx))
+    tm._prune_failure_recordings()
+    remaining = sorted(x.name for x in tm.trace_dir.glob("*.mp4"))
+    assert remaining == ["failure_2.mp4", "failure_3.mp4"]
+
+    # Concurrent shutdown runs subsystems via gather without dropping later steps on exception
+    stopped: list[str] = []
+
+    async def _slow(name: str):
+        await asyncio.sleep(0.05)
+        stopped.append(name)
+
+    rt = _bare_daemon(windows=[])
+    rt.traces = SimpleNamespace(stop_ring_recorder=lambda: _slow("traces"))
+    rt.atspi = SimpleNamespace(close=lambda: _slow("atspi"))
+    rt.wayvnc = SimpleNamespace(stop_now=lambda: _slow("wayvnc"))
+    rt.app_launcher = SimpleNamespace(cleanup_all=lambda: _slow("apps"))
+    rt.browser = SimpleNamespace(is_running=False)
+    rt.input_client = SimpleNamespace(close=lambda: _slow("input"))
+    asyncio.run(rt.shutdown())
+    assert set(stopped) == {"traces", "atspi", "wayvnc", "apps", "input"}
+
+
+def test_wave3_observe_passes_windows_and_ui_chrome_forwards_url_mode():
+    chrome = _chrome_win(wid=1, focused=True)
+    rt = _bare_daemon(windows=[chrome])
+    seen_obs: list[dict[str, Any]] = []
+
+    async def _fake_obs_page(**kw):
+        seen_obs.append(kw)
+        return {"ok": True, "mode": "auto", "mode_used": "browser_cdp", "browser_state": {}, "compact_table": ""}
+
+    rt.browser = SimpleNamespace(
+        is_running=True,
+        launcher=SimpleNamespace(pid=4242, cdp=None),
+        get_browser_state=lambda: asyncio.sleep(0, result={"running": True}),
+        observe_page=_fake_obs_page,
+        current_ref_elements=lambda: [],
+    )
+    asyncio.run(rt.observe(mode="auto"))
+    assert len(seen_obs) == 1
+    assert seen_obs[0]["windows"] == [chrome]
+    assert seen_obs[0]["active_win"] == chrome
+
+    ensure_calls: list[dict[str, Any]] = []
+
+    async def _fake_ensure_started(mode=None, initial_url="about:blank"):
+        ensure_calls.append({"mode": mode, "initial_url": initial_url})
+
+    rt2 = _lock_route_daemon()
+    rt2.browser.ensure_started = _fake_ensure_started
+    rt2.browser.stop = lambda: asyncio.sleep(0, result={"ok": True})
+    client = _client(rt2)
+    res = client.post("/ui/chrome", json={"action": "restart", "url": "https://example.com", "mode": "zero_cdp"})
+    assert res.status_code == 200 and res.json()["ok"] is True
+    assert ensure_calls == [{"mode": "zero_cdp", "initial_url": "https://example.com"}]
+
+
 

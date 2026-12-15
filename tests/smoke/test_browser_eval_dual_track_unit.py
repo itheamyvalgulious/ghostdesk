@@ -1791,3 +1791,87 @@ def test_browser_eval_protocol_context_loss_recreates_and_retries_once__r23() ->
     assert [p.get("contextId") for p in evals] == [77, 77, 78]
     assert "Runtime.enable" not in cdp.methods()
 
+
+def test_browser_eval_passes_timeout_to_frame_tree_and_adds_pipe_slack__w2() -> None:
+    class _TimeoutRecordingCDP:
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.targets = {
+                "tid1": {"targetId": "tid1", "type": "page", "url": "https://example.test/", "title": "Example"},
+            }
+            self.target_to_session = {"tid1": "sid1"}
+            self.session_to_target = {"sid1": "tid1"}
+            self.frame_tree_timeouts: list[float] = []
+            self.eval_calls: list[dict] = []
+
+        async def get_targets(self):
+            return list(self.targets.values())
+
+        async def attach_to_target(self, target_id):  # noqa: ARG002
+            return "sid1"
+
+        async def enable_child_auto_attach(self, session_id):  # noqa: ARG002
+            return None
+
+        async def get_frame_tree(self, session_id, timeout=15.0):  # noqa: ARG002
+            self.frame_tree_timeouts.append(float(timeout))
+            return {"frameTree": {"frame": {"id": "main-frame-1"}}}
+
+        async def create_isolated_world(self, session_id, frame_id, world_name, timeout=10.0):  # noqa: ARG002
+            return {"executionContextId": 91}
+
+        async def evaluate(self, session_id, expression, *, context_id=None, timeout=10.0):  # noqa: ARG002
+            self.eval_calls.append({"timeout": float(timeout)})
+            return {"result": {"type": "string", "value": "ok"}}
+
+        async def send(self, method, params=None, session_id=None, timeout=15.0):  # noqa: ARG002
+            if method == "Runtime.evaluate":
+                self.eval_calls.append({"timeout": float(timeout), "params": dict(params or {})})
+                return {"result": {"type": "string", "value": "ok"}}
+            return {}
+
+    fake = _TimeoutRecordingCDP()
+    adapter = _bare_adapter__r17e(fake)
+    res = asyncio.run(adapter.browser_eval("1 + 1", timeout_s=4.0))
+    assert res["ok"] is True
+    assert fake.frame_tree_timeouts == [4.0]
+    assert fake.eval_calls and fake.eval_calls[0]["timeout"] == 5.0
+
+
+def test_on_target_destroyed_scopes_eval_world_eviction__w2() -> None:
+    class _EventFakeCDP:
+        def __init__(self) -> None:
+            self.is_connected = True
+            self.handlers: dict[str, list] = {}
+            self.targets = {
+                "tid1": {"targetId": "tid1", "type": "page"},
+                "tid2": {"targetId": "tid2", "type": "page"},
+            }
+            self.target_to_session = {"tid1": "sid1", "tid2": "sid2"}
+            self.session_to_target = {"sid1": "tid1", "sid2": "tid2"}
+
+        def on(self, method: str, cb) -> None:
+            self.handlers.setdefault(method, []).append(cb)
+
+        def emit(self, method: str, params: dict, session_id: str | None = None) -> None:
+            for cb in self.handlers.get(method, []):
+                cb(params, session_id)
+
+    cdp = _EventFakeCDP()
+    adapter = _bare_adapter__r17e(cdp)
+    adapter._bind_cdp_events(cdp)  # type: ignore[arg-type]
+    adapter.active_target_id = "tid1"
+    adapter._eval_isolated_worlds = {
+        ("sid1", "tid1"): 11,
+        ("sid1", "frame-a"): 12,
+        ("sid2", "tid2"): 21,
+        ("sid2", "frame-b"): 22,
+    }
+    cdp.emit("Target.targetDestroyed", {"targetId": "tid1"})
+
+    assert adapter.active_target_id is None
+    assert ("sid1", "tid1") not in adapter._eval_isolated_worlds
+    assert ("sid1", "frame-a") not in adapter._eval_isolated_worlds
+    assert adapter._eval_isolated_worlds == {("sid2", "tid2"): 21, ("sid2", "frame-b"): 22}
+
+

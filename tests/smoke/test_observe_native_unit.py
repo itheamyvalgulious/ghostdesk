@@ -4929,3 +4929,228 @@ def test_collect_fallback_argv_equals_forms(tmp_path: Path):
 
     asyncio.run(scenario())
 
+
+def test_fix_wayland_offset_prioritizes_target_window_id():
+    from ghostdesk.sandbox.desktop import atspi_worker
+
+    nodes = [
+        {
+            "role": "button",
+            "name": "Save",
+            "app_name": "App",
+            "app_pid": 42,
+            "frame_title": "Doc",
+            "frame_bbox": [0, 0, 400, 300],
+            "bbox": [20, 30, 60, 24],
+        }
+    ]
+    windows = [
+        {
+            "id": 1,
+            "pid": 42,
+            "focused": True,
+            "name": "Doc",
+            "content_rect_screen": {"x": 0, "y": 0, "width": 400, "height": 300},
+        },
+        {
+            "id": 2,
+            "pid": 42,
+            "focused": False,
+            "name": "Doc",
+            "content_rect_screen": {"x": 500, "y": 300, "width": 400, "height": 300},
+        },
+    ]
+    shifted = atspi_worker.fix_wayland_offset(nodes, windows, target_window_id=2)
+    assert shifted[0]["bbox"] == [520, 330, 60, 24]
+
+
+def test_atspi_worker_doc_paragraph_norm_and_bidirectional_pid(monkeypatch):
+    from ghostdesk.sandbox.desktop import atspi_worker
+
+    assert atspi_worker.ROLE_NORMALIZATION["paragraph"] == "text_block"
+    assert atspi_worker.ROLE_NORMALIZATION["document"] == "text_block"
+    assert "paragraph" in atspi_worker._TEXT_SEGMENT_NAME_FALLBACK_ROLES
+    assert "document" in atspi_worker._TEXT_SEGMENT_NAME_FALLBACK_ROLES
+
+    fake_ancestry = {100: {100, 1}, 200: {200, 100, 1}}
+    monkeypatch.setattr(
+        atspi_worker,
+        "_pid_ancestry",
+        lambda pid, **_kw: fake_ancestry.get(int(pid), {int(pid)}),
+    )
+    btn = _FakeAcc("push button", "OK", bbox=(10, 10, 80, 28), actions=["click"])
+    frame = _FakeAcc("frame", "ChildWindow", bbox=(0, 0, 800, 600), children=[btn])
+    app = _FakeAcc("application", "HelperApp", pid=100, children=[frame])
+    desktop = _FakeAcc("desktop", "Desktop", children=[app])
+    records, _meta = atspi_worker._traverse_desktop(desktop, _FakeAtspi, target_pid=200, max_nodes=20)
+    assert any(item["name"] == "OK" for item in records)
+
+
+def test_perform_action_expected_meta_returns_stale_atspi_path():
+    from ghostdesk.sandbox.desktop import atspi_worker
+
+    node = _FakeAcc("push button", "ActualName", bbox=(10, 10, 80, 28), actions=["click"])
+    res = atspi_worker._perform_action_on_accessible(
+        node,
+        kind="invoke",
+        expected_meta={"app_pid": 999, "role": "button", "name": "OldName"},
+        actual_app_pid=77,
+    )
+    assert res["ok"] is False
+    assert res["error_code"] == "stale_atspi_path"
+
+    # Multiline raw AT-SPI node name must still match whitespace-collapsed expected_meta["name"]
+    multiline_node = _FakeAcc(
+        "push button",
+        "Line 1\n  Line 2\tItem",
+        bbox=(10, 10, 80, 28),
+        actions=["click"],
+    )
+    res_ml = atspi_worker._perform_action_on_accessible(
+        multiline_node,
+        kind="invoke",
+        expected_meta={"app_pid": 77, "role": "button", "name": "Line 1 Line 2 Item"},
+        actual_app_pid=77,
+    )
+    assert res_ml["ok"] is True
+
+    # >140 char node name truncated by sanitize_untrusted_text must still match
+    long_raw = "VeryLongLabel " * 15
+    long_node = _FakeAcc("push button", long_raw, bbox=(10, 10, 80, 28), actions=["click"])
+    long_collapsed = " ".join(long_raw.split())
+    truncated_exp = long_collapsed[:139] + "…"
+    res_long = atspi_worker._perform_action_on_accessible(
+        long_node,
+        kind="invoke",
+        expected_meta={"app_pid": 77, "role": "button", "name": truncated_exp},
+        actual_app_pid=77,
+    )
+    assert res_long["ok"] is True
+
+
+def test_extract_text_propagates_worker_error(monkeypatch):
+    async def scenario():
+        collector = atspi_mod.AtspiCollector()
+
+        async def _fake_call_worker(_op, _args, **_kw):
+            return (
+                [],
+                {"kind": "done", "ok": False, "error_code": "atspi_walk_error", "error": "dbus hung"},
+                False,
+            )
+
+        monkeypatch.setattr(collector, "_call_worker", _fake_call_worker)
+        res = await collector.extract_text(sway_windows=[{"id": 1, "pid": 10, "name": "W"}], window_id=1)
+        assert res["partial"] is True
+        assert res["truncated"] is True
+        assert res["error_code"] == "atspi_walk_error"
+        assert "dbus hung" in res["error"]
+
+    asyncio.run(scenario())
+
+
+def test_ocr_single_imdecode_and_thread_cap(monkeypatch):
+    import types
+
+    seen_kwargs: list[dict[str, Any]] = []
+
+    class _FakeRapidOCR:
+        def __init__(self, **kwargs):
+            seen_kwargs.append(dict(kwargs))
+
+        def __call__(self, _arr):
+            return ([([[2, 2], [40, 2], [40, 20], [2, 20]], "Alpha", 0.99)], None)
+
+    fake_mod = types.ModuleType("rapidocr_onnxruntime")
+    fake_mod.RapidOCR = _FakeRapidOCR
+    prev_mod = sys.modules.get("rapidocr_onnxruntime")
+    sys.modules["rapidocr_onnxruntime"] = fake_mod
+    try:
+        engine = RapidOcrEngine()
+        png = _solid_png(140, 64, 48)
+        imdecode_calls = 0
+        if ocr_mod._cv2 is not None:
+            orig_imdecode = ocr_mod._cv2.imdecode
+
+            def _counting_imdecode(*args, **kwargs):
+                nonlocal imdecode_calls
+                imdecode_calls += 1
+                return orig_imdecode(*args, **kwargs)
+
+            monkeypatch.setattr(ocr_mod._cv2, "imdecode", _counting_imdecode)
+
+        els, meta = engine.recognize_sync(png, roi=None)
+        assert meta["cache_hit"] is False
+        assert [e.name for e in els] == ["Alpha"]
+        assert len(seen_kwargs) == 1
+        assert 1 <= seen_kwargs[0]["intra_op_num_threads"] <= 4
+        if ocr_mod._cv2 is not None:
+            assert imdecode_calls == 1
+    finally:
+        if prev_mod is None:
+            sys.modules.pop("rapidocr_onnxruntime", None)
+        else:
+            sys.modules["rapidocr_onnxruntime"] = prev_mod
+
+
+def test_app_launcher_cleanup_no_sleep_and_electron_wine_defaults(monkeypatch, tmp_path: Path):
+    from ghostdesk.sandbox.desktop.app_launcher import DesktopAppLauncher
+
+    async def scenario():
+        launcher = DesktopAppLauncher(
+            sway=SimpleNamespace(
+                display=":0",
+                wayland_display="wayland-1",
+                resolve_wayland_display=lambda: "wayland-1",
+                resolve_swaysock=lambda: "/tmp/sway.sock",
+                resolve_xwayland_display=lambda: ":0",
+                resolve_x11_display=lambda: ":0",
+            )
+        )
+        slept = []
+        orig_sleep = asyncio.sleep
+
+        async def _spy_sleep(sec):
+            slept.append(sec)
+            return await orig_sleep(0)
+
+        monkeypatch.setattr("ghostdesk.sandbox.desktop.app_launcher.asyncio.sleep", _spy_sleep)
+        await launcher.cleanup_all()
+        assert slept == []
+
+        seen_launch: list[tuple[list[str], dict[str, str]]] = []
+
+        class _FakeProc:
+            pid = 424242
+            returncode = None
+
+            def terminate(self):
+                self.returncode = 0
+
+            def kill(self):
+                self.returncode = -9
+
+            async def wait(self):
+                return 0
+
+        async def _fake_exec(*cmd, **kwargs):
+            seen_launch.append((list(cmd), dict(kwargs.get("env") or {})))
+            return _FakeProc()
+
+        monkeypatch.setattr("ghostdesk.sandbox.desktop.app_launcher.asyncio.create_subprocess_exec", _fake_exec)
+        monkeypatch.setattr("ghostdesk.sandbox.desktop.app_launcher.shutil.which", lambda name: f"/usr/bin/{name}")
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setattr(Path, "home", staticmethod(lambda: tmp_path))
+        monkeypatch.delenv("WINEPREFIX", raising=False)
+
+        await launcher.launch("code", app_type="auto")
+        cmd_e, env_e = seen_launch[-1]
+        assert "--force-renderer-accessibility" in cmd_e
+        assert env_e.get("ELECTRON_OZONE_PLATFORM_HINT") == "auto"
+
+        await launcher.launch("notepad.exe", app_type="wine")
+        assert str(tmp_path / ".wine") in launcher.spawned_wineprefixes
+
+    asyncio.run(scenario())
+
+

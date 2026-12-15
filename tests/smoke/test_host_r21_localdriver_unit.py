@@ -155,3 +155,127 @@ def test_local_up_sway_running_false_when_no_wayland_sock(
     record = json.loads((Path(result["xdg_runtime_dir"]) / "pids.json").read_text(encoding="utf-8"))
     assert record["sway_running"] is False
     assert record["wayland_display"] == ""
+
+
+def test_quadlet_keep_groups_ring_recorder_default_and_skip_unchanged_reload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in list(os.environ):
+        if key.startswith("GHOSTDESK_") or key == "GPU_MODE":
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(container, "_probe_daemon_health", lambda env, timeout=1.5: None)
+
+    calls: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kwargs: Any) -> Any:
+        calls.append(list(argv))
+        return type("Res", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+    monkeypatch.setattr(container.subprocess, "run", _fake_run)
+    cfg = _cfg(tmp_path, name="quadlet-opt")
+    drv = container.PodmanQuadletDriver(cfg)
+
+    rendered = drv.render_quadlet("default")
+    assert "--group-add=keep-groups" in rendered
+    assert "Environment=GHOSTDESK_RING_RECORDER=0" in rendered
+
+    res1 = drv.up("default")
+    assert res1["ok"] is True
+    assert res1["daemon_reloaded"] is True
+    assert sum(1 for c in calls if "daemon-reload" in c) == 1
+
+    calls.clear()
+    res2 = drv.up("default")
+    assert res2["ok"] is True
+    assert res2["daemon_reloaded"] is False
+    assert not any("daemon-reload" in c for c in calls)
+    assert any(c[-2:] == ["start", "ghostdesk-default.service"] for c in calls)
+
+
+def test_compose_driver_vnc_port_separation_and_ring_recorder_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for key in list(os.environ):
+        if key.startswith("GHOSTDESK_") or key == "GPU_MODE":
+            monkeypatch.delenv(key, raising=False)
+    cfg = _cfg(tmp_path, name="compose-vnc")
+    cfg.ensure_env("default").vnc_port = 15907
+
+    _cmd, cenv = container.ComposeDriver(cfg).render_compose_command(["config"], "default")
+    assert cenv["GHOSTDESK_VNC_PORT"] == "5900"
+    assert cenv["GHOSTDESK_HOST_VNC_PORT"] == "15907"
+    assert cenv["GHOSTDESK_RING_RECORDER"] == "0"
+
+
+def test_local_up_gvfs_env_and_ring_recorder_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _result, captured = _run_up(tmp_path, monkeypatch, wlr_backends=None, sway_creates_sock=True)
+    sway = _sway_spawn(captured)
+    assert sway["env"]["GIO_USE_VFS"] == "local"
+    assert sway["env"]["GVFS_DISABLE_FUSE"] == "1"
+    assert sway["env"]["GHOSTDESK_RING_RECORDER"] == "0"
+
+
+def test_local_spawn_rotates_oversized_log_and_down_uses_zombie_poll(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Log rotation in LocalProcessDriver._spawn
+    cfg = _cfg(tmp_path, name="log-rot")
+    drv = LocalProcessDriver(cfg)
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    log_file = log_dir / "sway.log"
+    log_file.write_bytes(b"x" * 256)
+    monkeypatch.setattr(container, "_MAX_LOCAL_LOG_BYTES", 128)
+    spawned = drv._spawn("sway", [container.sys.executable, "-c", "pass"], dict(os.environ), log_dir)
+    proc = LocalProcessDriver._live_popens.pop(spawned["pid"], None)
+    if proc is not None:
+        proc.wait(timeout=5)
+    assert (log_dir / "sway.log.1").is_file()
+    assert log_file.stat().st_size < 128
+
+    # Cross-process down uses _local_pid_exited and _cleanup_stale_gvfs_mount
+    pfile = drv.pids_file("default")
+    pfile.write_text(
+        json.dumps({"processes": [{"name": "sway", "pid": 424242}], "swaysock": ""}),
+        encoding="utf-8",
+    )
+    exited_checked: list[int] = []
+    unmount_checked: list[Path] = []
+    monkeypatch.setattr(container.os, "killpg", lambda *_a: (_ for _ in ()).throw(OSError("nope")))
+    monkeypatch.setattr(container.os, "kill", lambda *_a: (_ for _ in ()).throw(OSError("gone")))
+    monkeypatch.setattr(
+        container, "_local_pid_exited", lambda pid: (exited_checked.append(pid), True)[1]
+    )
+    monkeypatch.setattr(
+        container, "_cleanup_stale_gvfs_mount", lambda rdir: unmount_checked.append(rdir)
+    )
+    down_res = drv.down("default")
+    assert down_res["ok"] is True
+    assert 424242 in exited_checked
+    assert unmount_checked == [cfg.state_dir / "run" / "default"]
+
+    drv.remove("default")
+    assert unmount_checked == [cfg.state_dir / "run" / "default", cfg.state_dir / "run" / "default"]
+
+
+def test_cli_env_list_omits_deprecated_allow_js_eval_and_uses_direct_imports(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ghostdesk.host import cli, mcp_env_tools, mcp_format
+
+    assert cli.purge_env_runtime is mcp_env_tools.purge_env_runtime
+    assert cli.remove_env_workspace is mcp_env_tools.remove_env_workspace
+    assert cli._scrub_token_text is mcp_format._scrub_token_text
+
+    cfg_path = tmp_path / "config.toml"
+    cfg = _cfg(tmp_path, name="cli-env-list")
+    cfg.config_path = cfg_path
+    cfg.save()
+    rc = cli.main(["--config", str(cfg_path), "env", "list"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["count"] >= 1
+    assert "allow_js_eval" not in payload["environments"][0]
