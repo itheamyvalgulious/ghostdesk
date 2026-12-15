@@ -3150,6 +3150,325 @@ def test_llm_api_error_body_is_redacted() -> None:
     assert "***" in msg
     assert "HTTP 400" in msg
 
+def test_mcp_jsonrpc_error_body_is_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R28: a 200 JSON-RPC error body must not leak credentials into the exception.
+
+    `error.message` carries all four recorded shapes (double-quoted
+    kv, bare `daemon_token=` kv, single-quoted repr kv) plus a bare
+    known literal (the client's own `client_secret` value with no
+    `key=` prefix); the exception keeps the method + category words.
+    """
+    known_secret = "RPCKNOWNSECRET28"
+    message_text = (
+        'boom "lock_token":"RPCDOUBLESECRET28" '
+        "daemon_token=RPCDAEMONSECRET28 "
+        "{'access_token': 'RPCREPRSECRET28'} "
+        f"bare {known_secret} tail-normal"
+    )
+    bodies = (
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": -32000, "message": message_text},
+        },
+        {"jsonrpc": "2.0", "id": 1, "error": message_text},
+    )
+    for body in bodies:
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, _body: Any = body) -> None:
+                self._body = _body
+                self.text = json.dumps(_body)
+
+            def json(self) -> Any:
+                return self._body
+
+        class _Http:
+            async def post(self, *args: Any, **kwargs: Any) -> _Resp:
+                return _Resp()
+
+        client = GhostDeskMCPClient(
+            gateway_url="http://127.0.0.1:9",
+            client_id="cid",
+            client_secret=known_secret,
+        )
+
+        async def _ensure_http() -> _Http:
+            return _Http()
+
+        async def _ensure_token() -> str:
+            return "tok"
+
+        monkeypatch.setattr(client, "_ensure_http", _ensure_http)
+        monkeypatch.setattr(client, "_ensure_token", _ensure_token)
+        with pytest.raises(RuntimeError) as exc_info:
+            asyncio.run(client._rpc("tools/call", {"name": "observe"}))
+        msg = str(exc_info.value)
+        for secret in (
+            "RPCDOUBLESECRET28",
+            "RPCDAEMONSECRET28",
+            "RPCREPRSECRET28",
+            known_secret,
+        ):
+            assert secret not in msg, (body, msg)
+        assert "***" in msg
+        assert "tools/call" in msg
+        assert "JSON-RPC" in msg
+        assert "boom" in msg and "tail-normal" in msg
+        if isinstance(body["error"], dict):
+            # Dict-form errors keep their diagnostic code after redaction.
+            assert "-32000" in msg
+
+def test_mcp_rpc_error_sibling_bare_redacted_r29(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R29: a bare repeat of a sibling-keyed credential must not leak via _rpc.
+
+    Str form: the value first appears keyed (`"lock_token":"..."`)
+    inside the message text and then again bare; the shape sweep must
+    recycle the matched value into the same string's bare sweep.
+    Dict form: `lock_token` and the bare repeat sit in sibling dict
+    fields; `_rpc` must merge the structurally collected values into
+    the known set. The client secret is neither sibling value, so
+    only the R29 mechanisms can scrub them. `tail-normal` survives.
+    """
+    str_secret = "SIBSTRSECRET29"
+    dict_secret = "SIBDICTSECRET29"
+    bodies = (
+        f'first "lock_token":"{str_secret}" then bare {str_secret} tail-normal',
+        {
+            "code": -32000,
+            "message": f'first "lock_token":"{str_secret}" then bare {str_secret} tail-normal',
+        },
+        {"lock_token": dict_secret, "message": f"oops {dict_secret} tail-normal"},
+    )
+    for body in bodies:
+
+        class _Resp:
+            status_code = 200
+
+            def __init__(self, _error: Any = body) -> None:
+                self._body = {"jsonrpc": "2.0", "id": 1, "error": _error}
+                self.text = json.dumps(self._body)
+
+            def json(self) -> Any:
+                return self._body
+
+        class _Http:
+            async def post(self, *args: Any, **kwargs: Any) -> _Resp:
+                return _Resp()
+
+        client = GhostDeskMCPClient(
+            gateway_url="http://127.0.0.1:9",
+            client_id="cid",
+            client_secret="clientsecret29long",
+        )
+
+        async def _ensure_http() -> _Http:
+            return _Http()
+
+        async def _ensure_token() -> str:
+            return "tok"
+
+        monkeypatch.setattr(client, "_ensure_http", _ensure_http)
+        monkeypatch.setattr(client, "_ensure_token", _ensure_token)
+        with pytest.raises(RuntimeError) as exc_info:
+            asyncio.run(client._rpc("tools/call", {"name": "observe"}))
+        msg = str(exc_info.value)
+        assert str_secret not in msg, (body, msg)
+        assert dict_secret not in msg, (body, msg)
+        assert "***" in msg
+        assert "tail-normal" in msg
+        if isinstance(body, dict) and body.get("code") == -32000:
+            assert "-32000" in msg
+
+def test_redact_sibling_bare_short_value_not_swept_r29() -> None:
+    """R29: bare values shorter than 4 chars keep the existing threshold.
+
+    Keyed shapes still sweep regardless of length, but a <4-char bare
+    repeat is ordinary prose and must not be mangled; a >=4-char bare
+    repeat of a keyed value is recycled and scrubbed.
+    """
+    out = redact_sensitive_data(
+        'first "lock_token":"ab" then bare ab tail-normal'
+    )
+    assert "***" in out
+    assert "bare ab tail-normal" in out
+
+    out_dict = redact_sensitive_data(
+        {"lock_token": "ab", "message": "oops ab tail-normal"}
+    )
+    assert out_dict["lock_token"] == "***"
+    assert out_dict["message"] == "oops ab tail-normal"
+
+    out4 = redact_sensitive_data(
+        'first "lock_token":"wxyz" then bare wxyz tail-normal'
+    )
+    assert "wxyz" not in out4
+    assert "tail-normal" in out4
+
+def test_agent_runner_loop_rpc_error_transcript_zero_hits(tmp_path: Path) -> None:
+    """R28: an RPC error captured by the main loop lands scrubbed on disk.
+
+    The stub MCP raises the raw four-shape + bare-known text; the loop
+    capture and the transcript flush must both zero-hit every secret
+    while unrelated fields (final answer, tool name, tail wording)
+    survive intact.
+    """
+    known_client_secret = "LOOPKNOWNSECRET28"
+    llm_key = "LOOPLLMKEY28"
+    loop_secrets = (
+        known_client_secret,
+        llm_key,
+        "LOOPDOUBLESECRET28",
+        "LOOPDAEMONSECRET28",
+        "LOOPREPRSECRET28",
+        "LOOPENVTOKEN28",
+        "LOOPLOCKTOKEN28",
+    )
+    raw_error = (
+        "MCP JSON-RPC error in tools/call: boom "
+        '"lock_token":"LOOPDOUBLESECRET28" '
+        "daemon_token=LOOPDAEMONSECRET28 "
+        "{'access_token': 'LOOPREPRSECRET28'} "
+        f"bare {known_client_secret} bare-llm {llm_key} tail-normal"
+    )
+
+    class _StubMCP:
+        def __init__(self) -> None:
+            self.client_secret = known_client_secret
+            self.access_token = ""
+            self.token_expires_at = 0.0
+
+        async def authenticate(self) -> dict[str, Any]:
+            return {"token_type": "Bearer", "expires_in": 3600, "scope": "mcp"}
+
+        async def initialize(self) -> dict[str, Any]:
+            return {"protocolVersion": "2025-06-18"}
+
+        async def list_tools(self) -> list[dict[str, Any]]:
+            return [
+                {
+                    "name": "observe",
+                    "description": "look",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            if name == "env_select":
+                return {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": json.dumps(
+                                {
+                                    "ok": True,
+                                    "env": "default",
+                                    "access_token": "LOOPENVTOKEN28",
+                                    "lock_token": "LOOPLOCKTOKEN28",
+                                    "expires_in": 3600,
+                                }
+                            ),
+                        }
+                    ],
+                    "isError": False,
+                }
+            if name == "observe":
+                raise RuntimeError(raw_error)
+            if name == "env_unlock":
+                return {
+                    "content": [
+                        {"type": "text", "text": json.dumps({"ok": True})}
+                    ],
+                    "isError": False,
+                }
+            raise AssertionError(f"unexpected tool call {name}")
+
+    transcript_path = tmp_path / "transcript.json"
+    runner = GhostDeskAgentRunner(
+        gateway_url="http://127.0.0.1:9",
+        client_id="cid",
+        client_secret=known_client_secret,
+        llm_base_url="http://127.0.0.1:9/v1",
+        llm_api_key=llm_key,
+        model="m",
+        transcript_path=transcript_path,
+        env_name="default",
+    )
+    runner.mcp = _StubMCP()  # type: ignore[assignment]
+
+    llm_calls = {"n": 0}
+
+    async def _fake_llm(
+        http: Any = None,
+        messages: Any = None,
+        openai_tools: Any = None,
+        max_retries: int = 8,
+    ) -> dict[str, Any]:
+        llm_calls["n"] += 1
+        if llm_calls["n"] == 1:
+            return {
+                "choices": [
+                    {
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": "c1",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "observe",
+                                        "arguments": "{}",
+                                    },
+                                }
+                            ],
+                        },
+                    }
+                ],
+                "usage": {},
+            }
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {"content": "loop done normal", "tool_calls": []},
+                }
+            ],
+            "usage": {},
+        }
+
+    runner._call_chat_completions = _fake_llm  # type: ignore[method-assign]
+    result = asyncio.run(runner.run("task prompt normal"))
+    assert result.ok is True
+    assert result.final_answer == "loop done normal"
+    # In-memory step text is already scrubbed at the capture point.
+    step0 = result.transcript[0]
+    call0 = step0["tool_calls"][0]
+    for secret in loop_secrets:
+        assert secret not in call0["response_text"]
+    assert "tail-normal" in call0["response_text"]
+    # On-disk transcript: zero hits, unrelated fields intact.
+    text = transcript_path.read_text(encoding="utf-8")
+    for secret in loop_secrets:
+        assert secret not in text
+    data = json.loads(text)
+    assert data["model"] == "m"
+    assert data["final_answer"] == "loop done normal"
+    step = data["transcript"][0]
+    assert step["step"] == 1
+    call = step["tool_calls"][0]
+    assert call["name"] == "observe"
+    assert call["is_error"] is True
+    assert "***" in call["response_text"]
+    assert "tail-normal" in call["response_text"]
+
 def test_transcript_flush_all_shapes_zero_hits(tmp_path: Path) -> None:
     transcript_path = tmp_path / "transcript.json"
     runner = GhostDeskAgentRunner(

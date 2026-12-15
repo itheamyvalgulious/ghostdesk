@@ -56,7 +56,9 @@ def mcp_tool_to_openai_tool(mcp_tool: dict[str, Any]) -> dict[str, Any]:
     """Convert a single MCP `tools/list` entry into an OpenAI Chat Completions `tools` item."""
     name = str(mcp_tool.get("name") or "").strip()
     if not name:
-        raise ValueError(f"MCP tool missing 'name': {mcp_tool!r}")
+        # R28: tool entries are server response bodies -- never repr the
+        # raw entry (it can carry credential-shaped fields) into logs.
+        raise ValueError(f"MCP tool missing 'name': {redact_sensitive_data(mcp_tool)!r}")
     description = str(mcp_tool.get("description") or "")
     raw_schema = copy.deepcopy(mcp_tool.get("inputSchema") or {"type": "object", "properties": {}})
     if not isinstance(raw_schema, dict):
@@ -106,7 +108,7 @@ _DIAGNOSTIC_TRANSCRIPT_KEYS = frozenset(
 _SENSITIVE_STRING_RE = re.compile(
     r"(?i)\b(lock_token|access_token|claim_token|refresh_token|client_secret"
     r"|daemon_token|id_token|bearer_token|api_key|token)"
-    r"\b[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"',}\]]+)"
+    r"\b[\"']?\s*[:=]\s*(\"[^\"]*\"|'[^']*'|[^\s\"',}\]]+)"
 )
 
 
@@ -166,7 +168,10 @@ def redact_sensitive_data(value: Any, _known_values: Any = None) -> Any:
     occurrences of credential values known in scope from sensitive
     dict keys elsewhere in the same structure. All other fields pass
     through untouched. Returns a redacted deep copy; the input is
-    never mutated.
+    never mutated. R29: values matched by the shape sweep itself are
+    recycled into the same string's bare exact-value sweep (len >= 4
+    only), so a bare repeat of a keyed value in the same payload is
+    scrubbed even under an explicitly supplied known set.
 
     R19 diagnostic whitelist: `locked_by`/`purpose`/`expires_at`/
     `error_code`/`hint` values are diagnostics, not credentials --
@@ -206,13 +211,32 @@ def redact_sensitive_data(value: Any, _known_values: Any = None) -> Any:
                     redact_sensitive_data(parsed, _known_values),
                     ensure_ascii=False,
                 )
-        scrubbed = value
-        for known in sorted(_known_values, key=len, reverse=True):
+        # R29 sibling-bare: recycle every credential value the shape
+        # sweep matches (len >= 4, mirroring `_collect_sensitive_values`)
+        # into this string's bare exact-value sweep, so a bare repeat
+        # of a value first seen keyed (`"lock_token":"v" ... v ...`)
+        # is scrubbed even when `_known_values` was explicitly given
+        # and therefore never structurally collected it.
+        recycled: set[str] = set()
+
+        def _shape_repl(m: re.Match[str]) -> str:
+            raw = m.group(2) or ""
+            matched = (
+                raw[1:-1]
+                if len(raw) >= 2 and raw[0] in "\"'" and raw[-1] == raw[0]
+                else raw
+            )
+            if len(matched) >= 4 and matched != "***":
+                recycled.add(matched)
+            return f"{m.group(1)}=***"
+
+        scrubbed = _SENSITIVE_STRING_RE.sub(_shape_repl, value)
+        for known in sorted(
+            set(_known_values or ()) | recycled, key=len, reverse=True
+        ):
             if known:
                 scrubbed = scrubbed.replace(known, "***")
-        return _SENSITIVE_STRING_RE.sub(
-            lambda m: f"{m.group(1)}=***", scrubbed
-        )
+        return scrubbed
     return value
 
 
@@ -415,7 +439,25 @@ class GhostDeskMCPClient:
             )
         body = resp.json()
         if isinstance(body, dict) and "error" in body and body["error"]:
-            raise RuntimeError(f"MCP JSON-RPC error in {method}: {body['error']}")
+            # R28: a 200 JSON-RPC error can echo credentials inside
+            # `error.message` in every recorded shape (double-quoted,
+            # single-quoted repr, bare `key=value`) plus bare known
+            # literals; scrub with the same known-secret set as the
+            # OAuth/HTTP branches above before it enters an exception.
+            # Keep the method and the redacted error (code/category
+            # wording) for diagnosis.
+            # R29: also merge credential values structurally present
+            # in the error payload itself, so a dict sibling field
+            # (`{"lock_token": v, "message": "... v ..."}`) cannot
+            # leak its bare repeat past the explicit known set.
+            _rpc_error = redact_sensitive_data(
+                body["error"],
+                self._secret_values() | _collect_sensitive_values(body["error"]),
+            )
+            raise RuntimeError(
+                f"MCP JSON-RPC error in {method}: "
+                f"{_rpc_error if isinstance(_rpc_error, str) else str(_rpc_error)}"
+            )
         return body.get("result") if isinstance(body, dict) else {"result": body}
 
     async def initialize(self) -> dict[str, Any]:
@@ -548,6 +590,28 @@ class GhostDeskAgentRunner:
         self.mcp.target_env = self.env_name
         self.mcp._reauth_callback = self._reauth_target_env
 
+    def _known_secret_values(self, extra: Any = None) -> frozenset[str]:
+        """Known credential literals for the exact-value scrub (R28).
+
+        The runner-side counterpart of `GhostDeskMCPClient._secret_values`:
+        the LLM API key, the MCP client secret / current access token,
+        and the active env lock token. `extra` (e.g. in-flight tool
+        arguments or a transcript dict) contributes any credential
+        values it carries under sensitive keys. Values shorter than 4
+        chars are skipped, mirroring `_collect_sensitive_values`, so a
+        placeholder-ish secret cannot mangle ordinary prose; keyed
+        shapes are swept by the string pattern regardless of length.
+        """
+        values = {getattr(self, "llm_api_key", ""), getattr(self, "_active_lock_token", "")}
+        mcp = getattr(self, "mcp", None)
+        if mcp is not None:
+            values.add(getattr(mcp, "client_secret", ""))
+            values.add(getattr(mcp, "access_token", ""))
+        known = {v for v in values if isinstance(v, str) and len(v) >= 4}
+        if extra is not None:
+            known |= _collect_sensitive_values(extra)
+        return frozenset(known)
+
     async def aclose(self) -> None:
         await self.mcp.aclose()
 
@@ -607,15 +671,7 @@ class GhostDeskAgentRunner:
                     )
                     await asyncio.sleep(delay)
                     continue
-                _known_secrets = frozenset(
-                    v
-                    for v in (
-                        self.llm_api_key,
-                        self.mcp.client_secret,
-                        self.mcp.access_token,
-                    )
-                    if isinstance(v, str) and v
-                )
+                _known_secrets = self._known_secret_values()
                 raise RuntimeError(
                     f"LLM API HTTP {resp.status_code}: "
                     f"{redact_sensitive_data(resp.text[:800], _known_secrets)[:800]}"
@@ -633,9 +689,18 @@ class GhostDeskAgentRunner:
                     )
                     await asyncio.sleep(delay)
                     continue
-                raise RuntimeError(f"LLM API request failed after {max_retries} attempts: {exc}") from exc
+                # R28: scrub transport-exception text (and drop the
+                # raw chain) so a bare known secret can never ride
+                # the exception into caller logs/transcripts.
+                raise RuntimeError(
+                    f"LLM API request failed after {max_retries} attempts: "
+                    f"{redact_sensitive_data(str(exc), self._known_secret_values())}"
+                ) from None
 
-        raise RuntimeError(f"LLM API request failed: {last_err}")
+        raise RuntimeError(
+            f"LLM API request failed: "
+            f"{redact_sensitive_data(str(last_err), self._known_secret_values())}"
+        )
 
     def _flush_transcript(self, result: AgentRunResult) -> None:
         if self.transcript_path is None:
@@ -647,8 +712,20 @@ class GhostDeskAgentRunner:
         # arguments and in recorded tool-response text, including
         # successful env_select responses) are redacted recursively
         # before landing on disk. In-memory state is untouched.
+        # R28: merge the runner's known secrets (client secret, current
+        # access token, LLM key, active lock token) into the scrub set
+        # so a bare known literal with no `key=` shape anywhere in the
+        # recorded text is still swept on disk.
+        _result_dict = result.to_dict()
         tmp.write_text(
-            json.dumps(redact_sensitive_data(result.to_dict()), ensure_ascii=False, indent=2) + "\n",
+            json.dumps(
+                redact_sensitive_data(
+                    _result_dict, self._known_secret_values(_result_dict)
+                ),
+                ensure_ascii=False,
+                indent=2,
+            )
+            + "\n",
             encoding="utf-8",
         )
         tmp.replace(self.transcript_path)
@@ -952,7 +1029,14 @@ class GhostDeskAgentRunner:
                             else:
                                 parse_err = f"Tool arguments must be a JSON object, got {type(parsed).__name__}"
                         except json.JSONDecodeError as exc:
-                            parse_err = f"Invalid JSON tool arguments: {exc}"
+                            # R28: this text lands in the transcript
+                            # step; scrub it with the known-secret set.
+                            parse_err = (
+                                "Invalid JSON tool arguments: "
+                                + redact_sensitive_data(
+                                    str(exc), self._known_secret_values(raw_args_str)
+                                )
+                            )
 
                     call_t0 = time.time()
                     is_error = False
@@ -1013,8 +1097,23 @@ class GhostDeskAgentRunner:
                                     )
                         except Exception as exc:
                             is_error = True
+                            # R28: this text is recorded verbatim in the
+                            # transcript step (and fed back to the LLM);
+                            # scrub exception text with the known-secret
+                            # set plus any credential values carried by
+                            # the in-flight tool arguments, so even a
+                            # bare known literal cannot reach disk.
                             text_parts.append(
-                                json.dumps({"error": f"MCP tools/call exception: {exc}"}, ensure_ascii=False)
+                                json.dumps(
+                                    {
+                                        "error": "MCP tools/call exception: "
+                                        + redact_sensitive_data(
+                                            str(exc),
+                                            self._known_secret_values(t_args),
+                                        )
+                                    },
+                                    ensure_ascii=False,
+                                )
                             )
 
                     call_elapsed_ms = round((time.time() - call_t0) * 1000.0, 1)
