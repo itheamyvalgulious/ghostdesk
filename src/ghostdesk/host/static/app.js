@@ -450,7 +450,7 @@ elChineseForm.addEventListener('submit', async (ev) => {
   const text = elChineseInput.value;
   if (!text) return;
   try {
-    await apiFetch('/api/ui/chinese_input', {
+    const res = await apiFetch('/api/ui/chinese_input', {
       method: 'POST',
       body: JSON.stringify({
         text,
@@ -458,9 +458,19 @@ elChineseForm.addEventListener('submit', async (ev) => {
         strategy: 'auto',
       }),
     });
+    // Business-field check on top of apiFetch's HTTP-ok check: a 200
+    // carrying ok:false / needs_human (lock period) must not clear the
+    // input box or claim success -- keep the text for a retry.
+    if (!res || res.ok === false || res.needs_human === true || res.error_code === 'needs_human' || res.error_code === 'desktop_locked') {
+      throw new Error(
+        (res && (res.error || res.error_code)) || '中文输入未注入；接管期间请用 noVNC 键盘直接输入'
+      );
+    }
     elChineseInput.value = '';
     showToast('中文已无损注入当前焦点控件');
   } catch (err) {
+    // Failure (incl. needs_human during takeover): do NOT clear the
+    // input box; surface the guidance so the user can type via noVNC.
     showToast(`中文输入失败: ${err.message}`);
   }
 });
@@ -551,16 +561,25 @@ document.getElementById('btn-clip-push').addEventListener('click', async () => {
 // Preset Physical Resolution Switcher
 elSelectResolution.addEventListener('change', async () => {
   const resolution = elSelectResolution.value;
+  const previousResolution = `${state.screenSize[0]}x${state.screenSize[1]}`;
   try {
-    await apiFetch('/api/ui/resolution', {
+    const res = await apiFetch('/api/ui/resolution', {
       method: 'POST',
       body: JSON.stringify({ resolution }),
     });
+    // Business-field check: a 200 with ok:false is still a failure.
+    if (!res || res.ok === false) {
+      throw new Error((res && (res.error || res.error_code)) || '分辨率切换未生效');
+    }
     const [w, h] = resolution.split('x').map(Number);
     state.screenSize = [w, h];
     setTimeout(syncOverlayGeometry, 250);
     showToast(`容器物理分辨率已切换为 ${resolution}`);
   } catch (err) {
+    // Revert the select to the still-active resolution on failure.
+    if ([...elSelectResolution.options].some((o) => o.value === previousResolution)) {
+      elSelectResolution.value = previousResolution;
+    }
     showToast(`切换分辨率失败: ${err.message}`);
   }
 });

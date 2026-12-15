@@ -19,6 +19,59 @@ import httpx
 from .config import GhostDeskConfig, SandboxEnvConfig
 from .profiles import ProfileManager
 
+# Deployment-side container stop timeout (seconds). The in-container
+# entrypoint's total shutdown grace defaults to 16s
+# (GHOSTDESK_SHUTDOWN_GRACE_S; phase 1 alone may use ~15s to cover the
+# daemon's worst browser.stop() path), so every container-manager stop
+# timeout must be at least that total plus margin -- otherwise the
+# manager SIGKILLs the container (Docker default: 10s) before the
+# entrypoint's graceful cleanup finishes. Keep this value in sync with
+# `stop_grace_period: 25s` in deploy/compose.yaml and
+# `TimeoutStopSec=25` in deploy/ghostdesk.container.
+CONTAINER_STOP_TIMEOUT_S = 25
+
+
+def _local_daemon_stop_wait_timeout_s() -> float:
+    """Grace budget for `LocalProcessDriver.down`'s in-process daemon wait.
+
+    Read from `CONTAINER_STOP_TIMEOUT_S` at call time (never above it):
+    the daemon's worst shutdown path is `browser.stop()` inside its
+    lifespan (~13-15s, inside the entrypoint's 16s default total grace),
+    so 20s -- the 16s grace plus margin, capped by the 25s deployment
+    stop timeout -- lets a slow-but-clean daemon flush finish instead of
+    the old 4s budget timing out and falling through to killpg.
+    """
+    return min(float(CONTAINER_STOP_TIMEOUT_S), 20.0)
+
+
+def _local_pid_exited(pid: int) -> bool:
+    """True when `pid` no longer runs: `/proc/<pid>` gone or a zombie (Z).
+
+    Cross-process `LocalProcessDriver.down` (R20) polls this for the
+    daemon recorded in `pids.json`: a daemon that exited but whose
+    parent (the `up`-ing process) has not reaped it yet stays visible
+    in /proc as a zombie — that counts as exited, since its shutdown
+    flush is already finished. Falls back to a signal-0 probe where
+    /proc is unavailable.
+    """
+    proc_stat = Path(f"/proc/{int(pid)}/stat")
+    if proc_stat.is_file():
+        try:
+            # Field 2 (comm) is parenthesised and may itself contain
+            # spaces/parens; state is the first field after the last ')'.
+            tail = proc_stat.read_text(encoding="utf-8", errors="ignore").rsplit(")", 1)[-1]
+            fields = tail.split()
+            return not fields or fields[0] == "Z"
+        except OSError:
+            return True
+    if Path("/proc").is_dir():
+        return True
+    try:
+        os.kill(int(pid), 0)
+    except OSError:
+        return True
+    return False
+
 
 def build_gpu_env(gpu_mode: str) -> dict[str, str]:
     """Return wlroots/Mesa GPU environment variables per `PLAN.md` §3.1.2."""
@@ -56,6 +109,97 @@ def build_gpu_env(gpu_mode: str) -> dict[str, str]:
         "LIBGL_ALWAYS_SOFTWARE": "1",
         "WLR_NO_HARDWARE_CURSORS": "1",
     }
+
+
+def chrome_policy_container_dir() -> str:
+    """Managed-policy dir inside the image for this host architecture.
+
+    Chrome reads ``/etc/opt/chrome/policies/managed`` on x86_64; the
+    Chromium build installed on other arches reads
+    ``/etc/chromium/policies/managed``.
+    """
+    try:
+        machine = os.uname().machine.strip().lower()
+    except (AttributeError, OSError):
+        machine = ""
+    if machine in ("x86_64", "amd64"):
+        return "/etc/opt/chrome/policies/managed"
+    return "/etc/chromium/policies/managed"
+
+
+def chrome_policy_host_dir(cfg: GhostDeskConfig, env_name: str = "default") -> Path:
+    """Host bind-mount source for the Chrome managed-policy dir of `env_name`.
+
+    Uses the same per-env layout as the non-default workspace dirs
+    (``state_dir/envs/<env>/workspace``): ``state_dir/envs/<env>/chrome-policies``.
+    """
+    return cfg.state_dir / "envs" / env_name / "chrome-policies"
+
+
+def _ensure_chrome_policy_host_dir(cfg: GhostDeskConfig, env_name: str = "default") -> Path:
+    host_dir = chrome_policy_host_dir(cfg, env_name)
+    host_dir.mkdir(parents=True, exist_ok=True)
+    return host_dir
+
+
+def _load_chrome_base_policy(cfg: GhostDeskConfig) -> dict[str, Any]:
+    """Base Chrome managed policy dict, in spec parsing order.
+
+    ``cfg.project_root/image/chrome-policy.json`` -> baked seed copy at
+    ``/opt/ghostdesk/chrome-policy.json`` (present when the host driver
+    itself runs inside the image) -> empty {}. An unreadable/invalid or
+    non-dict candidate falls through to the next one.
+    """
+    for candidate in (
+        cfg.project_root / "image" / "chrome-policy.json",
+        Path("/opt/ghostdesk/chrome-policy.json"),
+    ):
+        if not candidate.is_file():
+            continue
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            return dict(data)
+    return {}
+
+
+def _ensure_chrome_restore_policy_file(cfg: GhostDeskConfig, env_name: str = "default") -> Path:
+    """Render the final host-side ``policy.json`` for RestoreOnStartup.
+
+    Only meaningful (and only writing) when
+    ``cfg.chrome_restore_on_startup`` is true: the base policy (see
+    :func:`_load_chrome_base_policy`, e.g. the WebRTC leak-protection
+    keys) plus ``RestoreOnStartup=1`` is written atomically (temp file
+    in the same dir, 0644, ``os.replace`` — re-running `up` idempotently
+    overwrites a previous render) into the per-env host chrome-policies
+    dir. The drivers then bind-mount that dir *read-only* over the
+    container managed dir, so no process inside the container (not even
+    a rootful entrypoint or a compromised `desktop`) can alter it.
+    With restore off this writes nothing and creates nothing.
+    """
+    host_dir = chrome_policy_host_dir(cfg, env_name)
+    if not cfg.chrome_restore_on_startup:
+        return host_dir / "policy.json"
+    _ensure_chrome_policy_host_dir(cfg, env_name)
+    policy = _load_chrome_base_policy(cfg)
+    policy["RestoreOnStartup"] = 1
+    target = host_dir / "policy.json"
+    tmp = host_dir / f".policy.json.tmp-{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(policy, ensure_ascii=False, indent=2) + "\n")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+    os.chmod(target, 0o644)
+    return target
 
 
 def _probe_daemon_health(env: SandboxEnvConfig, timeout: float = 1.5) -> dict[str, Any] | None:
@@ -169,6 +313,16 @@ class RuntimeDriver(ABC):
     def status(self, env_name: str = "default") -> dict[str, Any]:
         """Return runtime status and daemon health for `env_name`."""
 
+    def remove(self, env_name: str = "default") -> dict[str, Any]:
+        """Remove persistent per-env runtime units (Quadlet file + daemon-reload)."""
+        return {
+            "ok": True,
+            "driver": self.driver_name,
+            "env": env_name,
+            "removed": False,
+            "detail": "driver keeps no persistent per-environment unit files",
+        }
+
     def doctor(self, env_name: str = "default") -> dict[str, Any]:
         """Run full environment and host/sandbox diagnostic checks."""
         return run_system_doctor(self.cfg, env_name=env_name, driver=self)
@@ -214,6 +368,25 @@ class PodmanQuadletDriver(RuntimeDriver):
         (ws_dir / "uploads").mkdir(parents=True, exist_ok=True)
         (ws_dir / "downloads").mkdir(parents=True, exist_ok=True)
 
+        # RestoreOnStartup=true: the host renders the final policy.json
+        # (base policy + RestoreOnStartup=1) into the per-env
+        # chrome-policies dir and bind-mounts it over the managed dir
+        # for this host arch *read-only* (:ro,Z below), pointing the
+        # entrypoint at it via GHOSTDESK_CHROME_POLICY_DIR merely as the
+        # mount-point marker. The baked dirs are root-owned 0755 and the
+        # main (keep-id) deployment runs the entrypoint as `desktop`,
+        # which cannot write them — under the old writable-mount scheme
+        # the container itself wrote a drop-in there, which also meant a
+        # compromised container process could rewrite the managed
+        # policy. Without this mount the env flag alone would silently
+        # do nothing.
+        policy_host_dir: Path | None = None
+        policy_container_dir = ""
+        if self.cfg.chrome_restore_on_startup:
+            _ensure_chrome_restore_policy_file(self.cfg, env.name)
+            policy_host_dir = _ensure_chrome_policy_host_dir(self.cfg, env.name)
+            policy_container_dir = chrome_policy_container_dir()
+
         seccomp_path = self.cfg.project_root / "deploy" / "chrome-seccomp.json"
         gpu_env = build_gpu_env(env.gpu_mode)
 
@@ -242,6 +415,8 @@ class PodmanQuadletDriver(RuntimeDriver):
                 f"Volume={profile_host_dir}:/profiles/{env.profile}:Z",
             ]
         )
+        if policy_host_dir is not None:
+            lines.append(f"Volume={policy_host_dir}:{policy_container_dir}:ro,Z")
 
         if env.gpu_mode == "intel":
             lines.append("AddDevice=/dev/dri/renderD128")
@@ -270,8 +445,12 @@ class PodmanQuadletDriver(RuntimeDriver):
             # Optional wf-recorder 60s failure-replay ring buffer (PLAN 6.3); costs ~0.5 CPU core
             # while idle on headless sway, so it follows the host env and can be disabled.
             "GHOSTDESK_RING_RECORDER": os.environ.get("GHOSTDESK_RING_RECORDER", "1"),
+            "GHOSTDESK_ALLOW_JS_EVAL": "1" if env.allow_js_eval else "0",
+            "GHOSTDESK_CHROME_RESTORE_ON_STARTUP": "1" if self.cfg.chrome_restore_on_startup else "0",
             **gpu_env,
         }
+        if policy_host_dir is not None:
+            env_vars["GHOSTDESK_CHROME_POLICY_DIR"] = policy_container_dir
         if meta.get("proxy"):
             env_vars["GHOSTDESK_PROXY"] = str(meta["proxy"])
 
@@ -284,6 +463,14 @@ class PodmanQuadletDriver(RuntimeDriver):
                 # in-container `desktop` user (UID 1000) cannot write the host-mounted
                 # /workspace and /profiles volumes. keep-id preserves 1:1 UID mapping.
                 "PodmanArgs=--cpus=4 --memory=6g --userns=keep-id",
+                "",
+                "[Service]",
+                # Deployment-side stop timeout, aligned with
+                # deploy/compose.yaml `stop_grace_period: 25s` and
+                # deploy/ghostdesk.container: >= the entrypoint's 16s
+                # default total shutdown grace plus margin, so systemd
+                # does not SIGKILL the container mid-cleanup.
+                f"TimeoutStopSec={CONTAINER_STOP_TIMEOUT_S}",
                 "",
                 "[Install]",
                 "WantedBy=default.target",
@@ -303,13 +490,40 @@ class PodmanQuadletDriver(RuntimeDriver):
 
     def up(self, env_name: str = "default") -> dict[str, Any]:
         env = self.cfg.ensure_env(env_name)
+        if self.cfg.chrome_restore_on_startup:
+            _ensure_chrome_restore_policy_file(self.cfg, env.name)
         ProfileManager(self.cfg).clean_singleton_locks(env.profile, terminate_active=False)
         if env.gpu_mode == "nvidia":
             self.apply_nvidia_cdi_fix()
 
         qpath = self.quadlet_path(env_name)
         qpath.parent.mkdir(parents=True, exist_ok=True)
-        qpath.write_text(self.render_quadlet(env_name), encoding="utf-8")
+        content = self.render_quadlet(env_name)
+        # The unit carries GHOSTDESK_DAEMON_TOKEN in plaintext, so it
+        # must land 0600: os.open creates a new file 0600 (no
+        # write-then-chmod window under the umask default), and
+        # fchmod(0600) before writing the first byte also tightens a
+        # pre-existing wider-than-0600 unit left by an older render
+        # (whose mode os.open's argument cannot change). Same pattern
+        # as the daemon.token solidification in host/config.py.
+        fd = os.open(qpath, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            fp = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            os.close(fd)
+            raise
+        with fp:
+            try:
+                os.fchmod(fp.fileno(), 0o600)
+            except OSError:
+                pass
+            fp.write(content)
+            fp.flush()
+            os.fsync(fp.fileno())
+        try:
+            qpath.chmod(0o600)
+        except OSError:
+            pass
 
         reload_res = subprocess.run(
             ["systemctl", "--user", "daemon-reload"],
@@ -354,6 +568,51 @@ class PodmanQuadletDriver(RuntimeDriver):
             "driver": self.driver_name,
             "service": svc,
             "error": res.stderr.strip() if res.returncode != 0 else "",
+        }
+
+    def remove(self, env_name: str = "default") -> dict[str, Any]:
+        """Delete the generated Quadlet `.container` unit and reload systemd."""
+        qpath = self.quadlet_path(env_name)
+        removed = False
+        error = ""
+        if qpath.exists():
+            try:
+                qpath.unlink()
+                removed = True
+            except OSError as exc:
+                return {
+                    "ok": False,
+                    "driver": self.driver_name,
+                    "env": env_name,
+                    "quadlet_path": str(qpath),
+                    "removed": False,
+                    "error": str(exc),
+                }
+        reload_error = ""
+        if shutil.which("systemctl"):
+            try:
+                reload_res = subprocess.run(
+                    ["systemctl", "--user", "daemon-reload"],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                if reload_res.returncode != 0:
+                    reload_error = (
+                        reload_res.stderr.strip() or "systemctl --user daemon-reload failed"
+                    )
+            except Exception as exc:
+                reload_error = str(exc)
+        if reload_error:
+            error = reload_error
+        return {
+            "ok": not error,
+            "driver": self.driver_name,
+            "env": env_name,
+            "quadlet_path": str(qpath),
+            "removed": removed,
+            "daemon_reloaded": not reload_error,
+            "error": error,
         }
 
     def status(self, env_name: str = "default") -> dict[str, Any]:
@@ -412,7 +671,34 @@ class ComposeDriver(RuntimeDriver):
             files.append(overlay)
         elif mode == "cpu" and (deploy_dir / "compose.cpu.yaml").is_file():
             files.append(deploy_dir / "compose.cpu.yaml")
+        if self.cfg.chrome_restore_on_startup:
+            # RestoreOnStartup needs the chrome-policies bind mount +
+            # policy-dir env, which live in the restore overlay (not the
+            # base file, where an unconditional mount would shadow the
+            # baked policy.json). Appended like the GPU overlays above,
+            # i.e. listed even if missing so validate_compose() reports
+            # it; render_compose_command() then fails loudly (see there).
+            files.append(deploy_dir / "compose.restore.yaml")
         return files
+
+    def _ensure_bind_dirs(self, env: SandboxEnvConfig) -> tuple[Path, Path]:
+        """Create the host dirs behind the compose.yaml bind mounts.
+
+        deploy/compose.yaml bind-mounts ``${GHOSTDESK_WORKSPACE_DIR}``
+        at ``/workspace`` and ``${GHOSTDESK_PROFILE_HOST_DIR}`` at
+        ``/profiles`` (no named volumes), so render/up must create both
+        host dirs first — otherwise Docker auto-creates a missing bind
+        source root-owned. Same pattern as the restore chrome-policies
+        host dir (created on render and on ``up``).
+        """
+        ws_dir = env.workspace_dir or self.cfg.workspace_dir
+        assert ws_dir is not None
+        profile_host_dir = ProfileManager(self.cfg).profile_path(env.profile)
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        (ws_dir / "uploads").mkdir(parents=True, exist_ok=True)
+        (ws_dir / "downloads").mkdir(parents=True, exist_ok=True)
+        profile_host_dir.mkdir(parents=True, exist_ok=True)
+        return ws_dir, profile_host_dir
 
     def render_compose_command(
         self,
@@ -432,9 +718,43 @@ class ComposeDriver(RuntimeDriver):
             lang=env.lang,
             resolution=env.resolution,
         )
-        ws_dir = env.workspace_dir or self.cfg.workspace_dir
-        assert ws_dir is not None
         assert self.cfg.profiles_dir is not None
+        # Bind-mount contract: compose.yaml mounts GHOSTDESK_WORKSPACE_DIR
+        # and GHOSTDESK_PROFILE_HOST_DIR (set unconditionally in
+        # compose_env below, overriding any leaked host values) over
+        # /workspace and /profiles, so both per-env host dirs are created
+        # here on every render, like the restore chrome-policies dir.
+        ws_dir, profile_host_dir = self._ensure_bind_dirs(env)
+
+        # Same true path as Quadlet: when RestoreOnStartup is opted in,
+        # the host renders the final policy.json (base policy +
+        # RestoreOnStartup=1) into this env's chrome-policies dir, and
+        # deploy/compose.restore.yaml (appended by compose_files())
+        # bind-mounts GHOSTDESK_CHROME_POLICIES_HOST_DIR
+        # (state_dir/envs/<env>/chrome-policies) *read-only* over the
+        # managed dir for the host arch; GHOSTDESK_CHROME_POLICY_DIR
+        # only marks that mount point for the entrypoint, which must
+        # not write there. The base file carries no such mount, so
+        # restore=false merges to a spec without any chrome-policies
+        # bind (and no file is rendered below).
+        policy_host_dir: Path | None = None
+        policy_container_dir = ""
+        if self.cfg.chrome_restore_on_startup:
+            restore_overlay = self.cfg.project_root / "deploy" / "compose.restore.yaml"
+            if not restore_overlay.is_file():
+                # Explicit failure, never a silent fallback: without the
+                # overlay the mount + policy-dir env would be missing and
+                # RestoreOnStartup=true would silently do nothing.
+                # validate_compose() checks missing files before rendering
+                # and reports this path via `missing_files` instead.
+                raise FileNotFoundError(
+                    f"chrome_restore_on_startup=true requires the compose restore "
+                    f"overlay '{restore_overlay}', but it does not exist; refusing to "
+                    f"render a compose command without the chrome-policies bind mount"
+                )
+            _ensure_chrome_restore_policy_file(self.cfg, env.name)
+            policy_host_dir = _ensure_chrome_policy_host_dir(self.cfg, env.name)
+            policy_container_dir = chrome_policy_container_dir()
 
         cmd = [*self._engine_cmd(), "-p", f"ghostdesk-{env.name}"]
         for fpath in self.compose_files(mode):
@@ -449,7 +769,7 @@ class ComposeDriver(RuntimeDriver):
             "GHOSTDESK_WORKSPACE_DIR": str(ws_dir),
             "GHOSTDESK_PROFILES_DIR": str(self.cfg.profiles_dir),
             "GHOSTDESK_PROFILE": env.profile,
-            "GHOSTDESK_PROFILE_HOST_DIR": str(pm.profile_path(env.profile)),
+            "GHOSTDESK_PROFILE_HOST_DIR": str(profile_host_dir),
             "GHOSTDESK_DAEMON_PORT": str(env.daemon_port),
             "GHOSTDESK_HOST_DAEMON_PORT": str(env.daemon_port),
             "GHOSTDESK_VNC_PORT": str(env.vnc_port),
@@ -459,10 +779,28 @@ class ComposeDriver(RuntimeDriver):
             "GHOSTDESK_ACCEPT_LANGUAGE": meta["accept_language"],
             "GHOSTDESK_LANG": meta["lang"],
             "GHOSTDESK_TZ": meta["tz"],
+            "GHOSTDESK_ALLOW_JS_EVAL": "1" if env.allow_js_eval else "0",
+            "GHOSTDESK_CHROME_RESTORE_ON_STARTUP": "1" if self.cfg.chrome_restore_on_startup else "0",
             "LANG": meta["lang"],
             "TZ": meta["tz"],
             **build_gpu_env(mode),
         }
+        if policy_host_dir is not None:
+            compose_env["GHOSTDESK_CHROME_POLICIES_HOST_DIR"] = str(policy_host_dir)
+            compose_env["GHOSTDESK_CHROME_POLICY_DIR"] = policy_container_dir
+            compose_env["GHOSTDESK_CHROME_POLICY_CONTAINER_DIR"] = policy_container_dir
+        else:
+            # compose_env spreads os.environ above, so a host process that
+            # still carries these three keys from an earlier opt-in run
+            # would leak them into interpolation (half-on state: policy
+            # dirs set, but no restore overlay/mount). With restore off,
+            # drop all three explicitly; RESTORE=0 above stays as-is.
+            for _policy_key in (
+                "GHOSTDESK_CHROME_POLICY_DIR",
+                "GHOSTDESK_CHROME_POLICIES_HOST_DIR",
+                "GHOSTDESK_CHROME_POLICY_CONTAINER_DIR",
+            ):
+                compose_env.pop(_policy_key, None)
         return cmd, compose_env
 
     def validate_compose(
@@ -472,9 +810,12 @@ class ComposeDriver(RuntimeDriver):
     ) -> dict[str, Any]:
         files = self.compose_files(gpu_mode)
         missing = [str(f) for f in files if not f.is_file()]
-        cmd, cenv = self.render_compose_command(["config", "-q"], env_name=env_name, gpu_mode=gpu_mode)
         if missing:
-            return {"ok": False, "missing_files": missing, "command": cmd}
+            # Checked before rendering: render_compose_command() raises
+            # FileNotFoundError for a missing restore overlay, while this
+            # validation entry point reports it as data instead.
+            return {"ok": False, "missing_files": missing, "command": []}
+        cmd, cenv = self.render_compose_command(["config", "-q"], env_name=env_name, gpu_mode=gpu_mode)
         try:
             res = subprocess.run(cmd, env=cenv, capture_output=True, text=True, timeout=15)
             return {
@@ -488,6 +829,12 @@ class ComposeDriver(RuntimeDriver):
 
     def up(self, env_name: str = "default") -> dict[str, Any]:
         env = self.cfg.ensure_env(env_name)
+        if self.cfg.chrome_restore_on_startup:
+            _ensure_chrome_restore_policy_file(self.cfg, env.name)
+        # Create the workspace/profile bind-mount host dirs before `up`
+        # (render_compose_command ensures them again, idempotently) so
+        # Docker never auto-creates them root-owned.
+        self._ensure_bind_dirs(env)
         ProfileManager(self.cfg).clean_singleton_locks(env.profile, terminate_active=False)
         cmd, cenv = self.render_compose_command(["up", "-d"], env_name=env_name)
         res = subprocess.run(cmd, env=cenv, capture_output=True, text=True, timeout=120)
@@ -501,7 +848,15 @@ class ComposeDriver(RuntimeDriver):
         }
 
     def down(self, env_name: str = "default") -> dict[str, Any]:
-        cmd, cenv = self.render_compose_command(["down"], env_name=env_name)
+        # Explicit --timeout aligns the driver path with the 25s
+        # `stop_grace_period` in deploy/compose.yaml (which governs
+        # manual `compose stop/down` runs): both are >= the
+        # entrypoint's 16s default total shutdown grace plus margin.
+        # The subprocess timeout below stays a wider client-side bound
+        # (25s stop + container/network teardown).
+        cmd, cenv = self.render_compose_command(
+            ["down", "--timeout", str(CONTAINER_STOP_TIMEOUT_S)], env_name=env_name
+        )
         res = subprocess.run(cmd, env=cenv, capture_output=True, text=True, timeout=60)
         return {
             "ok": res.returncode == 0,
@@ -528,6 +883,16 @@ class ComposeDriver(RuntimeDriver):
             "compose_ps": ps_out,
             "daemon_reachable": health is not None,
             "daemon_health": health,
+        }
+
+    def remove(self, env_name: str = "default") -> dict[str, Any]:
+        """Compose keeps no per-env unit file; the container is already gone after `down`."""
+        return {
+            "ok": True,
+            "driver": self.driver_name,
+            "env": env_name,
+            "removed": False,
+            "detail": "compose project metadata is grep-scoped; no per-env unit file to remove",
         }
 
 
@@ -600,14 +965,32 @@ class LocalProcessDriver(RuntimeDriver):
     def up(self, env_name: str = "default") -> dict[str, Any]:
         self.cfg.ensure_dirs()
         env = self.cfg.ensure_env(env_name)
+        # No container here, so there is no bind mount to make a writable
+        # managed-policy dir available: say so loudly instead of letting
+        # chrome_restore_on_startup=true silently do nothing.
+        restore_warning = ""
+        if self.cfg.chrome_restore_on_startup:
+            restore_warning = (
+                "WARNING: chrome_restore_on_startup=true but LocalProcessDriver runs "
+                "without a container, so the Chrome managed-policy dir bind mount "
+                "(策略目录挂载) does not apply here and RestoreOnStartup 未生效; "
+                "deploy with a container driver (podman_quadlet or compose), which "
+                "mounts the host chrome-policies dir into the sandbox, or turn "
+                "chrome_restore_on_startup off"
+            )
+            print(f"[ghostdesk] {restore_warning}", file=sys.stderr)
         existing_health = _probe_daemon_health(env)
         if existing_health is not None:
-            return {
+            already_running: dict[str, Any] = {
                 "ok": True,
                 "driver": self.driver_name,
                 "already_running": True,
                 "daemon_health": existing_health,
             }
+            if restore_warning:
+                already_running["warnings"] = [restore_warning]
+                already_running["chrome_restore_on_startup_warning"] = restore_warning
+            return already_running
 
         pm = ProfileManager(self.cfg)
         meta = pm.ensure_profile(
@@ -666,7 +1049,15 @@ class LocalProcessDriver(RuntimeDriver):
             "GHOSTDESK_ACCEPT_LANGUAGE": meta["accept_language"],
             "GHOSTDESK_INPUTD_SOCK": str(wlr_sock),
             "GHOSTDESK_INPUTD_SOCKET": str(wlr_sock),
+            "GHOSTDESK_ALLOW_JS_EVAL": "1" if env.allow_js_eval else "0",
+            "GHOSTDESK_CHROME_RESTORE_ON_STARTUP": "1" if self.cfg.chrome_restore_on_startup else "0",
             **build_gpu_env(effective_gpu),
+            # R21: default to headless so sway starts on GPU-less /
+            # proprietary-Nvidia hosts (without WLR_BACKENDS sway exits
+            # outright there); an explicit caller value wins, matching
+            # the other drivers' headless default. Must stay AFTER
+            # build_gpu_env() above, which would overwrite it.
+            "WLR_BACKENDS": os.environ.get("WLR_BACKENDS", "headless"),
         }
         repo_src = self.cfg.project_root / "src"
         if repo_src.is_dir():
@@ -727,6 +1118,7 @@ class LocalProcessDriver(RuntimeDriver):
                 started.append(self._spawn("pipewire-pulse", ["pipewire-pulse"], proc_env, log_dir))
 
         # 4. Sway headless Wayland compositor
+        sway_running = False
         if shutil.which("sway"):
             for old_sock in [*xdg_dir.glob("wayland-*"), *xdg_dir.glob("sway-ipc.*.sock")]:
                 old_sock.unlink(missing_ok=True)
@@ -735,7 +1127,13 @@ class LocalProcessDriver(RuntimeDriver):
             started.append(
                 self._spawn(
                     "sway",
-                    ["sway", "-c", str(sway_conf)],
+                    # R21: --unsupported-gpu (before -c) keeps sway alive on
+                    # hosts with the proprietary Nvidia module loaded, where
+                    # sway otherwise exits outright ("Proprietary Nvidia
+                    # drivers are NOT supported") even headless. It is a
+                    # hidden option in sway 1.9 (absent from --help) but
+                    # accepted there, verified in the ghostdesk image.
+                    ["sway", "--unsupported-gpu", "-c", str(sway_conf)],
                     proc_env,
                     log_dir,
                 )
@@ -755,6 +1153,10 @@ class LocalProcessDriver(RuntimeDriver):
                     break
                 time.sleep(0.1)
             if wayland_sock:
+                # R21: sway exposed its Wayland socket within the wait
+                # window; otherwise sway_running stays False so callers
+                # can tell a dead compositor from a healthy up().
+                sway_running = True
                 proc_env["WAYLAND_DISPLAY"] = wayland_sock
             if sway_sock:
                 proc_env["SWAYSOCK"] = sway_sock
@@ -818,6 +1220,7 @@ class LocalProcessDriver(RuntimeDriver):
             "env": env.name,
             "xdg_runtime_dir": str(xdg_dir),
             "wayland_display": proc_env.get("WAYLAND_DISPLAY", ""),
+            "sway_running": sway_running,
             "swaysock": proc_env.get("SWAYSOCK", ""),
             "gpu_mode": effective_gpu,
             "started_at": time.time(),
@@ -837,16 +1240,25 @@ class LocalProcessDriver(RuntimeDriver):
                     break
                 time.sleep(0.2)
 
-        return {
+        local_up_result: dict[str, Any] = {
             "ok": True,
             "driver": self.driver_name,
             "gpu_mode": effective_gpu,
             "xdg_runtime_dir": str(xdg_dir),
             "wayland_display": proc_env.get("WAYLAND_DISPLAY", ""),
+            # R21: False when sway never exposed a Wayland socket in the
+            # 6s wait window (or sway is absent); wayland_display is ""
+            # in that case, and callers must not read ok=True alone as
+            # compositor health.
+            "sway_running": sway_running,
             "processes": started,
             "daemon_module_present": daemon_spec is not None,
             "daemon_health": health,
         }
+        if restore_warning:
+            local_up_result["warnings"] = [restore_warning]
+            local_up_result["chrome_restore_on_startup_warning"] = restore_warning
+        return local_up_result
 
     def down(self, env_name: str = "default") -> dict[str, Any]:
         pfile = self.pids_file(env_name)
@@ -872,9 +1284,34 @@ class LocalProcessDriver(RuntimeDriver):
                         p_obj = LocalProcessDriver._live_popens.get(dpid)
                         if p_obj is not None:
                             try:
-                                p_obj.wait(timeout=4.0)
+                                # Same order of magnitude as the deployment
+                                # stop timeout (see
+                                # `_local_daemon_stop_wait_timeout_s`): the
+                                # old 4s budget expired long before the
+                                # daemon's worst browser.stop() flush path
+                                # finished, so down fell through to killpg
+                                # and could interrupt that flush. On timeout
+                                # the existing killpg flow below is unchanged.
+                                p_obj.wait(timeout=_local_daemon_stop_wait_timeout_s())
                             except Exception:
                                 pass
+                        else:
+                            # R20 cross-process: no live Popen in this
+                            # process (e.g. `ghostdesk down` CLI against a
+                            # daemon started by the gateway). Poll
+                            # /proc/<dpid> (zombie counts as exited, see
+                            # `_local_pid_exited`) for the same grace
+                            # budget before the killpg flow below, instead
+                            # of skipping the wait and SIGKILLing the
+                            # daemon's process group ~1.2s into its flush
+                            # (profile truncation). A pid that is already
+                            # gone exits the poll immediately and the
+                            # existing cleanup proceeds unchanged.
+                            _deadline = time.monotonic() + _local_daemon_stop_wait_timeout_s()
+                            while time.monotonic() < _deadline:
+                                if _local_pid_exited(dpid):
+                                    break
+                                time.sleep(0.05)
 
             # Ask Sway to exit cleanly via IPC so swaybg and Xwayland shut down without orphaning
             if swaysock and Path(swaysock).exists() and shutil.which("swaymsg"):
@@ -937,6 +1374,21 @@ class LocalProcessDriver(RuntimeDriver):
         env = self.cfg.ensure_env(env_name)
         ProfileManager(self.cfg).clean_singleton_locks(env.profile, terminate_active=True)
         return {"ok": True, "driver": self.driver_name, "stopped_pids": stopped}
+
+    def remove(self, env_name: str = "default") -> dict[str, Any]:
+        """Drop this environment's isolated runtime directory (logs/sockets/pids)."""
+        rdir = self.cfg.state_dir / "run" / env_name
+        removed = False
+        if rdir.exists():
+            shutil.rmtree(rdir, ignore_errors=True)
+            removed = not rdir.exists()
+        return {
+            "ok": True,
+            "driver": self.driver_name,
+            "env": env_name,
+            "runtime_dir": str(rdir),
+            "removed": removed,
+        }
 
     def status(self, env_name: str = "default") -> dict[str, Any]:
         env = self.cfg.ensure_env(env_name)
@@ -1091,6 +1543,7 @@ def run_system_doctor(
             "ghostdesk.container",
             "chrome-seccomp.json",
             "compose.yaml",
+            "compose.restore.yaml",
             "compose.intel.yaml",
             "compose.nvidia.yaml",
             "compose.wsl2.yaml",

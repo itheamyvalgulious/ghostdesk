@@ -6,548 +6,84 @@ import asyncio
 import base64
 import json
 from pathlib import Path
+import re
+import shutil
 import sys
+import time
 from typing import Any
 
 import httpx
 
 from ..models import UIElement, VerifyResult, sniff_file_mime as _sniff_file_mime
 from .config import GhostDeskConfig, SandboxEnvConfig
+from . import env_lock as _env_lock
 from . import oauth as _oauth
 from .profiles import ProfileManager
 from .reviewer import SafetyReviewer
+
+
+from .mcp_schemas import (
+    CADENCE_SCHEMA,
+    COORD_SPACE_SCHEMA,
+    TOOLS,
+    VERIFY_SCHEMA,
+    _int_arg,
+    _schema,
+)
+from .mcp_format import (
+    BROWSER_EVAL_MAX_RESULT_CHARS,
+    MAX_OBSERVE_CHARS,
+    _BROWSER_EVAL_INVISIBLE_RE,
+    _SENSITIVE_TOKEN_KEYS,
+    _TOKEN_SHAPE_RE,
+    _UI_FIND_PAGE_KEYS,
+    _UNTRUSTED_CLOSE_MARKER,
+    _UNTRUSTED_OPEN_MARKER,
+    _escape_screen_boundary_markers,
+    _normalize_browser_eval_result,
+    _normalize_ui_find_result,
+    _normalize_verify_payload,
+    _rewrap_browser_eval_text,
+    _sanitize_untrusted_string,
+    _sanitize_untrusted_value,
+    _scrub_token_text,
+    _sensitive_arg_values,
+    _text_block,
+    _ui_find_page_texts,
+    _wrap_untrusted_page_text,
+    format_compact_observation,
+)
+from .mcp_env_tools import (
+    ENV_SELECT_PROBE_INITIAL_DELAY_SEC,
+    ENV_SELECT_PROBE_MAX_DELAY_SEC,
+    ENV_SELECT_PROBE_TIMEOUT_SEC,
+    ENV_SELECT_PROBE_TOTAL_SEC,
+    _caller_client_id,
+    _client_allowed_profiles,
+    _clone_dest_forbidden_block,
+    _env_access_denied_block,
+    _env_lock_gate,
+    _env_locked_block,
+    _lock_payload,
+    _profile_forbidden_block,
+    _profile_occupancy,
+    _reload_cfg_before_mutation,
+    _removable_env_workspace,
+    _try_reload_cfg,
+    _verify_env_lock_atomically,
+    handle_env_create,
+    handle_env_delete,
+    handle_env_list,
+    handle_env_select,
+    handle_env_stop,
+    handle_env_unlock,
+    purge_env_runtime,
+    remove_env_workspace,
+)
+
+
 PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
-MAX_OBSERVE_CHARS = 8800  # ~2.2k tokens hard budget for compact @eN table
 MAX_STAGE_BYTES = 32 * 1024 * 1024
-
-
-def _schema(props: dict[str, Any], required: list[str] | None = None) -> dict[str, Any]:
-    return {
-        "type": "object",
-        "properties": props,
-        "required": required or [],
-    }
-
-
-COORD_SPACE_SCHEMA = {"type": "string", "enum": ["auto", "screen", "vlm"], "description": "Coordinate space for raw (x, y) coordinates (auto scales from latest screenshot dimensions)."}
-CADENCE_SCHEMA = {
-    "type": "string",
-    "enum": ["fast", "normal", "stealth"],
-    "description": "Humanized kinematics profile (`stealth` uses full Fitts/Bezier/ex-Gaussian cadence).",
-}
-
-TOOLS: list[dict[str, Any]] = [
-    # --- Perception ---
-    {
-        "name": "observe",
-        "description": (
-            "Perceive active browser/desktop state (`Perceive -> Ground (@eN)`). "
-            "Returns `snapshot_id`, active window/tab metadata, and compact `@e1..@eN` element table "
-            "budgeted to ~1k-3k tokens, plus optional PNG screenshot block."
-        ),
-        "inputSchema": _schema(
-            {
-                "mode": {
-                    "type": "string",
-                    "enum": ["auto", "browser", "desktop", "ocr", "visual"],
-                    "description": "Perception pipeline mode (default: auto).",
-                },
-                "include_screenshot": {
-                    "type": "boolean",
-                    "description": "Attach MCP image/png content block alongside @eN table (default: false).",
-                },
-                "som": {
-                    "type": "boolean",
-                    "description": "Overlay Set-of-Mark (@eN) bounding boxes on screenshot when included.",
-                },
-                "max_elements": {
-                    "type": "integer",
-                    "description": "Maximum interactive/salient @eN elements to emit (default: 120).",
-                },
-            }
-        ),
-    },
-    # --- Visual Inspection ---
-    {
-        "name": "screenshot",
-        "description": "Capture lossless PNG screenshot of full desktop or region (always returns an MCP image/png block; call with {} for full screen, optional Set-of-Mark overlay).",
-        "inputSchema": _schema(
-            {
-                "region": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "minItems": 4,
-                    "maxItems": 4,
-                    "description": "Optional [x, y, width, height] physical screen crop.",
-                },
-                "som": {"type": "boolean", "description": "Render @eN Set-of-Mark boxes on image."},
-                "max_width": {
-                    "type": "integer",
-                    "description": "Max output width in pixels for VLM token efficiency (default: 1920).",
-                },
-            }
-        ),
-    },
-    {
-        "name": "crop_zoom",
-        "description": "Capture 1:1 unscaled high-DPI local crop around `@eN` ref or `[x,y,w,h]` bbox for tiny icons/toolbars.",
-        "inputSchema": _schema(
-            {
-                "ref": {"type": "string", "description": "Element reference handle such as '@e12'."},
-                "bbox": {
-                    "type": "array",
-                    "items": {"type": "integer"},
-                    "minItems": 4,
-                    "maxItems": 4,
-                    "description": "Explicit [x, y, width, height] screen bbox when ref is omitted.",
-                },
-                "padding": {"type": "integer", "description": "Context padding in pixels (default: 24)."},
-            }
-        ),
-    },
-    # --- Humanized Interaction (all returning Post-Action VerifyResult) ---
-    {
-        "name": "click",
-        "description": "Humanized pointer move + Gaussian safe-zone click on `ref` (`@eN`), `text`, or `(x, y)`. Returns Post-Action VerifyResult.",
-        "inputSchema": _schema(
-            {
-                "ref": {"type": "string", "description": "Preferred element handle from latest observe (e.g. '@e5')."},
-                "text": {"type": "string", "description": "Fallback visible text/accessible name match."},
-                "x": {"type": "integer", "description": "Fallback physical screen X coordinate."},
-                "y": {"type": "integer", "description": "Fallback physical screen Y coordinate."},
-                "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                "clicks": {"type": "integer", "description": "1 for single click, 2 for double click."},
-                "coord_space": COORD_SPACE_SCHEMA,
-                "modifiers": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": "Optional held modifiers e.g. ['Ctrl', 'Shift'].",
-                },
-                "cadence": CADENCE_SCHEMA,
-                "input_backend": {
-                    "type": "string",
-                    "enum": ["compositor", "cdp"],
-                    "description": "Default 'compositor' (real Wayland wlr-inputd).",
-                },
-            }
-        ),
-    },
-    {
-        "name": "type",
-        "description": (
-            "Humanized 3-tier text entry (XKB keystrokes for short ASCII, Unicode/IME for short CJK, "
-            "backup-paste-restore clipboard for >40 chars). Optionally focuses `ref` first and submits."
-        ),
-        "inputSchema": _schema(
-            {
-                "text": {"type": "string", "description": "Text to enter."},
-                "ref": {"type": "string", "description": "Optional @eN target input to click/focus first."},
-                "x": {"type": "integer"},
-                "y": {"type": "integer"},
-                "clear_first": {"type": "boolean", "description": "Select-all & clear existing text before typing."},
-                "submit": {"type": "boolean", "description": "Press Enter after typing."},
-                "coord_space": COORD_SPACE_SCHEMA,
-                "cadence": CADENCE_SCHEMA,
-                "strategy": {"type": "string", "enum": ["auto", "key", "unicode", "clipboard"]},
-            },
-            ["text"],
-        ),
-    },
-    {
-        "name": "press",
-        "description": "Press keyboard key or chord (e.g. 'Enter', 'Escape', 'Tab', 'Ctrl+L', 'Ctrl+Shift+T') with humanized dwell timing.",
-        "inputSchema": _schema(
-            {
-                "keys": {"type": "string", "description": "Key name or chord such as 'Ctrl+V' or 'Enter'."},
-                "hold_ms": {"type": "integer", "description": "Optional explicit key hold duration in ms."},
-                "cadence": CADENCE_SCHEMA,
-            },
-            ["keys"],
-        ),
-    },
-    {
-        "name": "scroll",
-        "description": "Inertial multi-step mouse wheel scroll (optionally moving pointer over `ref` or `(x, y)` first).",
-        "inputSchema": _schema(
-            {
-                "dx": {"type": "integer", "description": "Horizontal scroll delta in pixels (default: 0)."},
-                "dy": {"type": "integer", "description": "Vertical scroll delta in pixels (+down / -up, default: 360)."},
-                "ref": {"type": "string"},
-                "x": {"type": "integer"},
-                "y": {"type": "integer"},
-                "coord_space": COORD_SPACE_SCHEMA,
-                "cadence": CADENCE_SCHEMA,
-            }
-        ),
-    },
-    {
-        "name": "drag",
-        "description": "Humanized press-drag-release gesture between `@eN` refs or screen coordinates.",
-        "inputSchema": _schema(
-            {
-                "from_ref": {"type": "string"},
-                "from_x": {"type": "integer"},
-                "from_y": {"type": "integer"},
-                "to_ref": {"type": "string"},
-                "to_x": {"type": "integer"},
-                "to_y": {"type": "integer"},
-                "button": {"type": "string", "enum": ["left", "right", "middle"]},
-                "hold_ms": {"type": "integer"},
-                "coord_space": COORD_SPACE_SCHEMA,
-                "cadence": CADENCE_SCHEMA,
-            }
-        ),
-    },
-    {
-        "name": "hover",
-        "description": "Move pointer along humanized Bezier trajectory to hover over `ref`, `text`, or `(x, y)`.",
-        "inputSchema": _schema(
-            {
-                "ref": {"type": "string"},
-                "text": {"type": "string"},
-                "x": {"type": "integer"},
-                "y": {"type": "integer"},
-                "coord_space": COORD_SPACE_SCHEMA,
-                "cadence": CADENCE_SCHEMA,
-            }
-        ),
-    },
-    {
-        "name": "batch_actions",
-        "description": "Execute a low-latency sequence of humanized UI or real-time game actions (`click`, `drag`, `press`, `type`, `scroll`, `hover`, `wait`) in one burst, optionally returning a fresh screenshot.",
-        "inputSchema": _schema(
-            {
-                "steps": {
-                    "type": "array",
-                    "description": "Ordered list of action objects, each with `action` ('click'|'drag'|'press'|'type'|'scroll'|'hover'|'wait') plus that action's parameters (or `ms` for 'wait').",
-                    "items": {"type": "object"},
-                },
-                "cadence": CADENCE_SCHEMA,
-                "stop_on_error": {"type": "boolean", "description": "Stop immediately if any step fails (default: true)."},
-                "include_screenshot": {"type": "boolean", "description": "Capture and attach a post-batch PNG screenshot."},
-                "max_width": {"type": "integer", "description": "Max width of attached screenshot (default: 1920)."},
-            },
-            ["steps"],
-        ),
-    },
-    # --- Browser ---
-    {
-        "name": "browser_open",
-        "description": "Launch/navigate real headed Google Chrome Stable (`stealth_cdp` pipe or `zero_cdp`) to `url`.",
-        "inputSchema": _schema(
-            {
-                "url": {"type": "string", "description": "Target HTTP/HTTPS URL (or about:blank)."},
-                "new_tab": {"type": "boolean", "description": "Open in a new browser tab."},
-                "mode": {
-                    "type": "string",
-                    "enum": ["stealth_cdp", "zero_cdp"],
-                    "description": "Browser perception backend ('stealth_cdp' default, 'zero_cdp' for zero debug flags).",
-                },
-                "wait_until": {"type": "string", "enum": ["settled", "domcontentloaded", "none"]},
-            },
-            ["url"],
-        ),
-    },
-    {
-        "name": "browser_tabs",
-        "description": "List open browser tabs with active tab indicator, titles, and URLs.",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "browser_switch_tab",
-        "description": "Activate or close a browser tab by `tab_id` or 0-based `index`.",
-        "inputSchema": _schema(
-            {
-                "tab_id": {"type": "string"},
-                "index": {"type": "integer"},
-                "close": {"type": "boolean", "description": "Close target tab instead of switching to it."},
-            }
-        ),
-    },
-    {
-        "name": "browser_nav",
-        "description": "Navigate current browser tab (`back`, `forward`, `reload`, or `goto`).",
-        "inputSchema": _schema(
-            {
-                "action": {"type": "string", "enum": ["back", "forward", "reload", "goto"]},
-                "url": {"type": "string", "description": "Required when action='goto'."},
-            },
-            ["action"],
-        ),
-    },
-    {
-        "name": "browser_wait",
-        "description": "Wait for page frame/network settle or specific text/selector appearance.",
-        "inputSchema": _schema(
-            {
-                "selector": {"type": "string"},
-                "text": {"type": "string"},
-                "state": {"type": "string", "enum": ["settled", "visible", "hidden"]},
-                "timeout_ms": {"type": "integer", "description": "Timeout in milliseconds (default: 10000)."},
-            }
-        ),
-    },
-    {
-        "name": "browser_downloads",
-        "description": "List completed and in-progress files in `/workspace/downloads`.",
-        "inputSchema": _schema(
-            {
-                "wait_for_new": {"type": "boolean"},
-                "timeout_ms": {"type": "integer"},
-            }
-        ),
-    },
-    # --- Desktop & Files ---
-    {
-        "name": "window_list",
-        "description": "List all Sway Wayland & XWayland desktop windows (`id`, `app_id`, `title`, `focused`, `rect`).",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "window_focus",
-        "description": "Manage Sway windows (`focus`, `fullscreen`, `floating`, `tiled`, `close`) or switch physical `resolution`.",
-        "inputSchema": _schema(
-            {
-                "window_id": {"type": "integer"},
-                "title": {"type": "string"},
-                "app_id": {"type": "string"},
-                "action": {
-                    "type": "string",
-                    "enum": ["focus", "fullscreen", "floating", "tiled", "close", "resolution"],
-                },
-                "resolution": {
-                    "type": "string",
-                    "description": "Preset resolution e.g. '1920x1080', '1440x900', '1280x720' when action='resolution'.",
-                },
-            }
-        ),
-    },
-    {
-        "name": "app_launch",
-        "description": "Launch a GUI desktop application inside Sway (auto-injecting AT-SPI2 / XWayland accessibility env for Qt/Electron).",
-        "inputSchema": _schema(
-            {
-                "command": {"type": "string"},
-                "argv": {"type": "array", "items": {"type": "string"}},
-                "app_type": {"type": "string", "enum": ["auto", "wayland", "xwayland", "qt", "wine"]},
-                "cwd": {"type": "string"},
-                "env": {"type": "object", "additionalProperties": {"type": "string"}},
-            }
-        ),
-    },
-    {
-        "name": "terminal_exec",
-        "description": "Execute a sandboxed shell command inside `/workspace` (guarded by SafetyReviewer).",
-        "inputSchema": _schema(
-            {
-                "command": {"type": "string"},
-                "argv": {"type": "array", "items": {"type": "string"}},
-                "cwd": {"type": "string", "description": "Working directory inside sandbox (default: /workspace)."},
-                "timeout_ms": {"type": "integer", "description": "Timeout in ms (default: 60000)."},
-                "background": {"type": "boolean"},
-                "job_id": {"type": "string"},
-            }
-        ),
-    },
-    {
-        "name": "clipboard_get",
-        "description": "Read current Wayland desktop clipboard text (`wl-paste`).",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "clipboard_set",
-        "description": "Write UTF-8 text directly to Wayland desktop clipboard (`wl-copy`).",
-        "inputSchema": _schema(
-            {"text": {"type": "string", "description": "Clipboard text to set."}},
-            ["text"],
-        ),
-    },
-    {
-        "name": "file_stage",
-        "description": "List, upload, download, or delete staged files in `/workspace/uploads` and `/workspace/downloads`.",
-        "inputSchema": _schema(
-            {
-                "action": {"type": "string", "enum": ["list", "upload", "download", "delete"]},
-                "box": {"type": "string", "enum": ["uploads", "downloads", "workspace"]},
-                "filename": {"type": "string"},
-                "path": {"type": "string"},
-                "content_b64": {"type": "string", "description": "Base64 file payload when action='upload'."},
-            },
-            ["action"],
-        ),
-    },
-    # --- HITL & Session ---
-    {
-        "name": "request_human",
-        "description": (
-            "Trigger Human-in-the-Loop (`needs_human`) alert banner on Web Desktop Console (`/ui`) "
-            "for CAPTCHA/Turnstile, 2FA/Passkey, first-time login, or high-stakes confirmation."
-        ),
-        "inputSchema": _schema(
-            {
-                "reason": {"type": "string", "description": "Clear message shown to human operator on /ui banner."},
-                "blocking": {"type": "boolean", "description": "Wait until human clicks [Hand back to AI]."},
-                "timeout_ms": {"type": "integer", "description": "Max wait time when blocking=true (default: 300000)."},
-            },
-            ["reason"],
-        ),
-    },
-    {
-        "name": "env_list",
-        "description": "List sandbox environments (containers), their ports/GPU/profile, daemon reachability, and which MCP clients are bound. Never returns secrets.",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "env_create",
-        "description": "Create a new isolated sandbox environment (separate container, Chrome profile, workspace, auto-assigned daemon/VNC ports) and optionally start it now.",
-        "inputSchema": _schema(
-            {
-                "name": {"type": "string", "description": "Environment name: 1-32 chars of [a-z0-9][a-z0-9_-]*."},
-                "profile": {"type": "string", "description": "Browser profile name (defaults to environment name)."},
-                "gpu_mode": {"type": "string", "enum": ["intel", "nvidia", "wsl2", "cpu"]},
-                "resolution": {"type": "string", "description": "Screen resolution such as 1920x1080."},
-                "start": {"type": "boolean", "description": "Start the sandbox container immediately (default: true)."},
-            },
-            ["name"],
-        ),
-    },
-    {
-        "name": "env_select",
-        "description": "Switch the active environment by issuing a new short-lived Bearer token scoped to it; call /mcp again with that token. Optionally starts the target environment if it is down.",
-        "inputSchema": _schema(
-            {
-                "env": {"type": "string", "description": "Target environment name (from env_list)."},
-                "ttl": {"type": "integer", "description": "Token lifetime in seconds (default 3600)."},
-                "start_if_down": {"type": "boolean", "description": "Start the environment when its daemon is unreachable (default: false)."},
-            },
-            ["env"],
-        ),
-    },
-    {
-        "name": "profile_list",
-        "description": "List persistent browser/desktop profiles, fingerprint metadata, lock status, and snapshot counts.",
-        "inputSchema": _schema({}),
-    },
-    {
-        "name": "session_snapshot",
-        "description": "Create, list, rollback, clone, or delete clean atomic browser/desktop profile snapshots.",
-        "inputSchema": _schema(
-            {
-                "action": {"type": "string", "enum": ["list", "create", "rollback", "clone", "delete"]},
-                "profile_name": {"type": "string", "description": "Target profile (defaults to environment profile)."},
-                "snapshot_name": {"type": "string", "description": "Snapshot identifier (required for create/rollback/delete)."},
-                "target_profile_name": {"type": "string", "description": "New destination profile name when action='clone'."},
-            },
-            ["action"],
-        ),
-    },
-]
-
-
-def _text_block(payload: dict[str, Any] | str, is_error: bool = False) -> dict[str, Any]:
-    text = payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
-    return {"content": [{"type": "text", "text": text}], "isError": is_error}
-
-
-def _normalize_verify_payload(raw: dict[str, Any]) -> dict[str, Any]:
-    """Guarantee every interaction tool returns a complete Post-Action `VerifyResult`."""
-    v_in = raw.get("verify") if isinstance(raw.get("verify"), dict) else raw
-    vr = VerifyResult(
-        settled=bool(v_in.get("settled", True)),
-        changed=bool(v_in.get("changed", False)),
-        frame_diff_ratio=float(v_in.get("frame_diff_ratio", 0.0) or 0.0),
-        settle_ms=int(v_in.get("settle_ms", 0) or 0),
-        url_before=str(v_in.get("url_before", "") or ""),
-        url_after=str(v_in.get("url_after", "") or ""),
-        title_before=str(v_in.get("title_before", "") or ""),
-        title_after=str(v_in.get("title_after", "") or ""),
-        active_window_before=str(v_in.get("active_window_before", "") or ""),
-        active_window_after=str(v_in.get("active_window_after", "") or ""),
-        focused_before=str(v_in.get("focused_before", "") or ""),
-        focused_after=str(v_in.get("focused_after", "") or ""),
-        added_summary=list(v_in.get("added_summary") or []),
-        removed_summary=list(v_in.get("removed_summary") or []),
-        warnings=list(v_in.get("warnings") or []),
-        needs_human=bool(v_in.get("needs_human", raw.get("needs_human", False))),
-        needs_human_reason=str(v_in.get("needs_human_reason", raw.get("needs_human_reason", "")) or ""),
-    )
-    out = {k: v for k, v in raw.items() if k != "verify"}
-    out["verify"] = vr.to_dict()
-    return out
-
-
-def format_compact_observation(raw: dict[str, Any], max_elements: int = 120) -> str:
-    """Format an ObservationSnapshot dict into a strict ~1k-3k token text summary."""
-    snap_id = raw.get("snapshot_id", "snap_0")
-    mode_used = raw.get("mode_used", "auto")
-    ctrl_mode = raw.get("control_mode", "standalone")
-    screen = raw.get("screen_size") or [1920, 1080]
-    awin = raw.get("active_window") or {}
-    bstate = raw.get("browser_state") or {}
-    needs_human = bool(raw.get("needs_human", False))
-    nh_reason = str(raw.get("needs_human_reason", "") or "")
-
-    header_lines = [
-        f"snapshot_id: {snap_id} | mode: {mode_used} | control: {ctrl_mode} | screen: {screen[0]}x{screen[1]}",
-    ]
-    if awin:
-        header_lines.append(
-            f"active_window: app_id={awin.get('app_id', '')!r} title={str(awin.get('title', ''))[:100]!r}"
-        )
-    if bstate:
-        header_lines.append(
-            f"browser: url={str(bstate.get('url', ''))[:180]!r} title={str(bstate.get('title', ''))[:100]!r} "
-            f"tab={bstate.get('active_tab_id', '')}"
-        )
-    if needs_human:
-        header_lines.append(f"NEEDS_HUMAN: true ({nh_reason})")
-
-    raw_elements = raw.get("elements") or []
-    compact_lines: list[str] = []
-    if raw.get("compact_table") and not raw_elements:
-        for ln in str(raw["compact_table"]).splitlines()[:max_elements]:
-            compact_lines.append(ln)
-    else:
-        for item in raw_elements[: max(1, min(max_elements, 250))]:
-            if isinstance(item, UIElement):
-                compact_lines.append(item.compact_line())
-            elif isinstance(item, dict):
-                elem = UIElement(
-                    ref=str(item.get("ref", "@e0")),
-                    source=str(item.get("source", "cdp_ax")),
-                    role=str(item.get("role", "generic")),
-                    name=str(item.get("name", "")),
-                    value=item.get("value"),
-                    states=list(item.get("states") or []),
-                    bbox_screen=list(item.get("bbox_screen") or [0, 0, 0, 0]),
-                    bbox_viewport=item.get("bbox_viewport"),
-                    center=list(item.get("center") or [0, 0]),
-                    confidence=float(item.get("confidence", 1.0)),
-                )
-                compact_lines.append(elem.compact_line())
-
-    header = "\n".join(header_lines)
-    body_lines: list[str] = []
-    used_chars = len(header) + 120
-    truncated = 0
-    for idx, ln in enumerate(compact_lines):
-        if used_chars + len(ln) + 1 > MAX_OBSERVE_CHARS:
-            truncated = len(compact_lines) - idx
-            break
-        body_lines.append(ln)
-        used_chars += len(ln) + 1
-
-    if truncated > 0:
-        body_lines.append(f"... ({truncated} additional elements omitted to fit 3k token budget)")
-
-    elements_section = "\n".join(body_lines) if body_lines else "(no interactive elements detected)"
-    return (
-        f"{header}\n"
-        f"elements ({len(body_lines)} shown / {len(raw_elements) or len(compact_lines)} total):\n"
-        "[BEGIN_UNTRUSTED_SCREEN_CONTENT]\n"
-        f"{elements_section}\n"
-        "[END_UNTRUSTED_SCREEN_CONTENT]"
-    )
 
 
 async def _daemon_request(
@@ -560,18 +96,67 @@ async def _daemon_request(
 ) -> dict[str, Any]:
     headers = {"X-GhostDesk-Token": env.daemon_token}
     url = f"{env.daemon_base_url}/{path.lstrip('/')}"
-    if client is not None:
-        resp = await client.request(method, url, json=json_body, headers=headers, timeout=timeout)
-    else:
-        async with httpx.AsyncClient(timeout=timeout) as temp_client:
-            resp = await temp_client.request(method, url, json=json_body, headers=headers)
+    # Single transport try (no per-call preflight probe by design): a down daemon
+    # surfaces as a connect/timeout transport error here, mapped to env_offline.
+    try:
+        if client is not None:
+            resp = await client.request(method, url, json=json_body, headers=headers, timeout=timeout)
+        else:
+            async with httpx.AsyncClient(timeout=timeout) as temp_client:
+                resp = await temp_client.request(method, url, json=json_body, headers=headers)
+    except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        return {
+            "error": "env_offline",
+            "env": env.name,
+            "endpoint": path,
+            "detail": _scrub_token_text(str(exc), env.daemon_token)[:300],
+            "hint": f"Call env_select(env={env.name}, agent_name=..., purpose=..., start_if_down=true) or run `ghostdesk up --env {env.name}` on the host, then retry.",
+            "_http_error": 503,
+        }
+    except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
+        return {
+            "error": "action_timeout",
+            "env": env.name,
+            "endpoint": path,
+            "detail": _scrub_token_text(str(exc), env.daemon_token)[:300],
+            "hint": (
+                "The daemon is still online and the long-running action may still be executing. "
+                "Call observe (or screenshot) to check the current state first; do NOT restart the environment. "
+                "Retry only after confirming nothing changed."
+            ),
+            "_http_error": 504,
+        }
+    except httpx.TimeoutException as exc:
+        return {
+            "error": "action_timeout",
+            "env": env.name,
+            "endpoint": path,
+            "detail": _scrub_token_text(str(exc), env.daemon_token)[:300],
+            "hint": (
+                "The daemon is still online and the long-running action may still be executing. "
+                "Call observe (or screenshot) to check the current state first; do NOT restart the environment."
+            ),
+            "_http_error": 504,
+        }
+    except httpx.HTTPError as exc:
+        return {
+            "error": "daemon_request_failed",
+            "env": env.name,
+            "endpoint": path,
+            "detail": _scrub_token_text(str(exc), env.daemon_token)[:300],
+            "_http_error": 502,
+        }
 
     if resp.status_code >= 400:
-        detail = resp.text[:600]
+        # Gateway error passthrough guard (R17): daemon error text is
+        # forwarded to the MCP caller, so scrub the daemon credential and
+        # any token-shaped fragment out of it first.
+        detail = _scrub_token_text(resp.text[:600], env.daemon_token)
         try:
             detail_json = resp.json()
             if isinstance(detail_json, dict):
-                return {"error": detail_json.get("detail") or detail_json.get("error") or detail, "_http_error": resp.status_code}
+                err_val = detail_json.get("detail") or detail_json.get("error") or detail
+                return {"error": _scrub_token_text(err_val, env.daemon_token), "_http_error": resp.status_code}
         except Exception:
             pass
         return {"error": f"Daemon HTTP {resp.status_code}: {detail}", "_http_error": resp.status_code}
@@ -680,7 +265,129 @@ def _host_stage_file(env: SandboxEnvConfig, cfg: GhostDeskConfig, args: dict[str
     raise ValueError(f"Unsupported file_stage action: {action!r}")
 
 
-async def dispatch_mcp_tool(
+# Interactive tools whose daemon-side post-action verify can latch the
+# desktop into needs_human; their results get the central lock sync below.
+_SYNC_DESKTOP_LOCK_TOOLS = frozenset(
+    {
+        "batch_actions",
+        "ui_action",
+        "browser_eval",
+        "browser_open",
+        "browser_nav",
+        "browser_switch_tab",
+        "app_launch",
+        "terminal_exec",
+        "window_focus",
+        "click",
+        "type",
+        "press",
+        "scroll",
+        "scroll_to",
+        "drag",
+        "hover",
+    }
+)
+
+
+def _sync_desktop_lock_from_result(
+    reviewer: Any, tool_name: str, result: dict[str, Any]
+) -> None:
+    """Central post-dispatch sync of daemon `needs_human` into the reviewer.
+
+    When an interactive tool's daemon result signals that post-verify latched
+    the desktop (`needs_human` top-level, `verify.needs_human`, a
+    `needs_human` status/control_mode, or a batch step carrying one), mirror
+    it into the host reviewer immediately via
+    `sync_desktop_lock_from_payload`, so the *next* reviewer block reports
+    `desktop_locked_by_previous_event` correctly instead of false. Runs in
+    this one place for every dispatch result; payloads without any
+    needs_human signal are left untouched and reviewer failures never mask
+    the tool result.
+
+    Symmetrically, a payload explicitly signalling the daemon is *not*
+    locked (an unlocked `control_mode`, an explicit `needs_human=False`,
+    `meta.lock` reporting not-locked, or a post-action `verify` with
+    `needs_human=False` and no locked signal anywhere) clears a stale
+    host-side origin via the same reviewer sync — payloads carrying no
+    such explicit signal never clear by default.
+    """
+    if reviewer is None or tool_name not in _SYNC_DESKTOP_LOCK_TOOLS:
+        return
+    try:
+        blocks = result.get("content") or []
+        text = blocks[0].get("text") if blocks and isinstance(blocks[0], dict) else None
+        if not isinstance(text, str):
+            return
+        payload = json.loads(text)
+    except Exception:
+        return
+    if not isinstance(payload, dict):
+        return
+    try:
+        if payload.get("needs_human") or str(payload.get("control_mode") or "") in (
+            "needs_human",
+            "human_takeover",
+        ):
+            reviewer.sync_desktop_lock_from_payload(payload)
+            return
+        verify = payload.get("verify") if isinstance(payload.get("verify"), dict) else {}
+        reason = str(verify.get("needs_human_reason") or payload.get("needs_human_reason") or "")
+        needs = bool(verify.get("needs_human")) or str(payload.get("status") or "") == "needs_human"
+        if not needs:
+            for step in payload.get("results") or []:
+                if not isinstance(step, dict):
+                    continue
+                step_verify = step.get("verify") if isinstance(step.get("verify"), dict) else {}
+                if (
+                    step.get("needs_human")
+                    or step_verify.get("needs_human")
+                    or str(step.get("status") or "") == "needs_human"
+                ):
+                    needs = True
+                    reason = reason or str(
+                        step_verify.get("needs_human_reason") or step.get("needs_human_reason") or ""
+                    )
+                    break
+        if needs:
+            reviewer.sync_desktop_lock_from_payload(
+                {**payload, "needs_human": True, "needs_human_reason": reason}
+            )
+            return
+        # Explicit-unlock sync (see docstring): only payloads that clearly
+        # carry an unlocked signal clear the host origin; any locked signal
+        # (meta.lock true, locked control_mode/status, a needing step) has
+        # already returned above via the `needs` paths.
+        meta_obj = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        lock_diag = meta_obj.get("lock") if isinstance(meta_obj.get("lock"), dict) else {}
+        if lock_diag.get("desktop_locked_by_previous_event") is True:
+            reviewer.sync_desktop_lock_from_payload(payload)
+            return
+        control_mode = str(payload.get("control_mode") or "").strip().lower()
+        top_level_unlock = (
+            control_mode in ("ai_auto", "standalone", "ai")
+            or lock_diag.get("desktop_locked_by_previous_event") is False
+            or ("needs_human" in payload and payload.get("needs_human") is False)
+        )
+        verify_unlock = (
+            isinstance(payload.get("verify"), dict)
+            and payload["verify"].get("needs_human") is False
+        ) or any(
+            isinstance(step, dict)
+            and isinstance(step.get("verify"), dict)
+            and step["verify"].get("needs_human") is False
+            for step in (payload.get("results") or [])
+        )
+        if top_level_unlock or verify_unlock:
+            # Normalize a verify-only signal into the reviewer's top-level
+            # explicit-unlock shape; top-level signals pass through as-is.
+            reviewer.sync_desktop_lock_from_payload(
+                payload if top_level_unlock else {**payload, "needs_human": False}
+            )
+    except Exception:
+        pass
+
+
+async def _dispatch_mcp_tool_inner(
     cfg: GhostDeskConfig,
     env_name: str,
     tool_name: str,
@@ -693,170 +400,166 @@ async def dispatch_mcp_tool(
     args = dict(arguments or {})
     env = cfg.get_env(env_name)
     if env is None or not env.enabled:
-        return _text_block({"error": f"Environment {env_name!r} is unavailable or disabled"}, is_error=True)
+        if tool_name in (
+            "env_list",
+            "env_select",
+            "env_unlock",
+            "env_stop",
+            "env_create",
+            "env_delete",
+        ):
+            # Bound env may have been added/deleted on disk after this
+            # long-lived process loaded cfg: reload once and recheck before
+            # declaring it unavailable (env-management entries only).
+            if tool_name in ("env_select", "env_create", "env_delete"):
+                # These mutating handlers fail closed on reload error
+                # (mirroring their handlers): a bound env that is missing
+                # *because* the reload failed reports config_reload_failed,
+                # never a stale guess. This also lets env_create/env_delete
+                # bound to an externally-created env proceed after reload.
+                reload_err = _reload_cfg_before_mutation(cfg)
+                if reload_err is not None:
+                    return _text_block({**reload_err, "env": env_name}, is_error=True)
+            else:
+                _try_reload_cfg(cfg)
+            env = cfg.get_env(env_name)
+        if env is None or not env.enabled:
+            # R19 bound-env-deadlock escape: `env_list`, `env_select` and
+            # `env_unlock` ALWAYS pass this gate, even when the bound env
+            # is gone/disabled -- otherwise an agent whose bound env was
+            # deleted can never list/select its way to a surviving env.
+            # Each handler re-validates its own target (env_list lists
+            # what remains, env_select checks target exists+enabled+
+            # allowed, env_unlock re-verifies claim/lock ownership), so
+            # falling through grants nothing by itself. The bound env's
+            # state gates only every other tool.
+            if tool_name not in ("env_list", "env_select", "env_unlock"):
+                if tool_name == "env_select" and env is not None and not env.enabled:
+                    return _text_block(
+                        {
+                            "error": "env_disabled",
+                            "detail": f"Environment {env_name!r} is unavailable or disabled",
+                            "env": env_name,
+                            "hint": "Use env_list to see available environments or env_create to add one.",
+                        },
+                        is_error=True,
+                    )
+                return _text_block({"error": f"Environment {env_name!r} is unavailable or disabled"}, is_error=True)
 
     # --- Environment management tools (host-level, work across environments) ---
-    if tool_name == "env_list":
-        from .container import resolve_driver  # local import to avoid import cycle
-        from .container import _probe_daemon_health  # noqa: PLC0415
+    cid = _caller_client_id(client_id)
 
-        envs_out: list[dict[str, Any]] = []
-        clients = _oauth.list_clients(cfg)
-        for name, item in sorted(cfg.envs.items()):
-            health = _probe_daemon_health(item, timeout=1.0)
-            envs_out.append(
-                {
-                    "name": name,
-                    "profile": item.profile,
-                    "enabled": item.enabled,
-                    "gpu_mode": item.gpu_mode,
-                    "resolution": item.resolution,
-                    "daemon_endpoint": f"{item.daemon_host}:{item.daemon_port}",
-                    "vnc_port": item.vnc_port,
-                    "daemon_online": health is not None,
-                    "chrome_running": bool(health.get("chrome_running")) if health else None,
-                    "control_mode": health.get("control_mode") if health else None,
-                    "clients_bound": sum(1 for c in clients if c["env"] == name),
-                    "is_current": name == env_name,
-                }
-            )
-        return _text_block(
-            {
-                "environments": envs_out,
-                "count": len(envs_out),
-                "current_env": env_name,
-                "runtime_driver": resolve_driver(cfg).driver_name,
-            }
-        )
+    if tool_name == "env_list":
+        return await handle_env_list(cfg, env_name=env_name, client_id=client_id)
 
     if tool_name == "env_create":
-        from .container import resolve_driver  # local import to avoid import cycle
-
-        name = str(args.get("name") or "").strip().lower()
-        if not name:
-            return _text_block({"error": "name is required"}, is_error=True)
-        try:
-            target, created = cfg.create_env(
-                name,
-                profile=(str(args.get("profile")).strip() or None) if args.get("profile") else None,
-                gpu_mode=(str(args.get("gpu_mode")).strip() or None) if args.get("gpu_mode") else None,
-                resolution=(str(args.get("resolution")).strip() or None) if args.get("resolution") else None,
-            )
-        except Exception as exc:
-            return _text_block({"error": str(exc)}, is_error=True)
-
-        start = bool(args.get("start", True))
-        result: dict[str, Any] = {
-            "ok": True,
-            "created": created,
-            "env": target.name,
-            "profile": target.profile,
-            "gpu_mode": target.gpu_mode,
-            "resolution": target.resolution,
-            "daemon_endpoint": f"{target.daemon_host}:{target.daemon_port}",
-            "vnc_port": target.vnc_port,
-            "workspace": str(target.workspace_dir),
-        }
-        if start:
-            driver = resolve_driver(cfg)
-            up_res = await asyncio.to_thread(driver.up, target.name)
-            result["started"] = bool(up_res.get("ok"))
-            result["start_result"] = {
-                "ok": up_res.get("ok"),
-                "service": up_res.get("service"),
-                "error": up_res.get("error", ""),
-                "daemon_health": up_res.get("daemon_health"),
-            }
-            if not result["started"]:
-                result["hint"] = (
-                    f"Environment config persisted; retry with env_select(start_if_down=true) "
-                    f"or inspect driver logs for env {target.name!r}."
-                )
-        result["next_step"] = (
-            f"Call env_select with env={target.name!r} to get a token scoped to it."
-        )
-        return _text_block(result, is_error=start and not result.get("started", True))
+        return await handle_env_create(cfg, args, client_id=client_id)
 
     if tool_name == "env_select":
-        from .container import _probe_daemon_health, resolve_driver  # noqa: PLC0415
+        return await handle_env_select(
+            cfg,
+            args,
+            env_name=env_name,
+            client_id=client_id,
+            probe_timeout_sec=ENV_SELECT_PROBE_TIMEOUT_SEC,
+            probe_total_sec=ENV_SELECT_PROBE_TOTAL_SEC,
+            probe_initial_delay_sec=ENV_SELECT_PROBE_INITIAL_DELAY_SEC,
+            probe_max_delay_sec=ENV_SELECT_PROBE_MAX_DELAY_SEC,
+        )
 
-        target_name = str(args.get("env") or "").strip().lower()
-        if not target_name:
-            return _text_block({"error": "env is required"}, is_error=True)
-        target = cfg.get_env(target_name)
-        if target is None or not target.enabled:
-            return _text_block(
-                {
-                    "error": f"Unknown or disabled environment {target_name!r}",
-                    "hint": "Use env_list to see available environments or env_create to add one.",
-                },
-                is_error=True,
-            )
+    if tool_name == "env_unlock":
+        return await handle_env_unlock(cfg, args, client_id=client_id)
 
-        health = _probe_daemon_health(target, timeout=1.5)
-        started_now = False
-        if health is None and bool(args.get("start_if_down", False)):
-            up_res = await asyncio.to_thread(resolve_driver(cfg).up, target_name)
-            started_now = bool(up_res.get("ok"))
-            health = _probe_daemon_health(target, timeout=2.5)
-        if health is None:
-            return _text_block(
-                {
-                    "error": f"Environment {target_name!r} daemon unreachable at {target.daemon_host}:{target.daemon_port}",
-                    "hint": "Retry with start_if_down=true or start it on the host via `ghostdesk up --env`.",
-                },
-                is_error=True,
-            )
+    if tool_name == "env_stop":
+        return await handle_env_stop(cfg, args, client_id=client_id)
 
-        cid = client_id or "local-stdio"
-        if client_id is None:
-            _oauth.ensure_local_client(cfg, client_id=cid, env_name=env_name)
-        ttl = int(args.get("ttl") or _oauth.TOKEN_TTL)
-        ttl = max(60, min(ttl, 86400))
-        issued = _oauth.issue_env_token(cfg, cid, target_name, ttl=ttl)
-        if issued is None:
-            return _text_block({"error": f"MCP client {cid!r} is unknown or disabled"}, is_error=True)
-        token, expires_in = issued
+    if tool_name == "env_delete":
+        return await handle_env_delete(
+            cfg,
+            args,
+            client_id=client_id,
+            purge_runtime=purge_env_runtime,
+            remove_workspace=remove_env_workspace,
+        )
+
+    # --- Unified exclusive-lock gate (all non-env-management tools) ---
+    # Lock gate stays FIRST (R4 order): a caller without the env lock gets
+    # env_not_locked/env_locked, never the js_eval refusal below.
+    lock_block = _env_lock_gate(cfg, env_name, cid)
+    if lock_block is not None:
+        return lock_block
+
+    def _js_eval_disabled_block() -> dict[str, Any]:
         return _text_block(
             {
-                "ok": True,
-                "env": target_name,
-                "previous_env": env_name,
-                "started_now": started_now,
-                "access_token": token,
-                "token_type": "Bearer",
-                "expires_in": expires_in,
-                "usage": "Send subsequent /mcp requests with this Bearer token to operate on the selected environment.",
-            }
+                "ok": False,
+                "status": "error",
+                "error": "js_eval_disabled",
+                "error_code": "js_eval_disabled",
+                "env": env.name,
+                "allow_js_eval": False,
+                "hint": (
+                    "browser_eval is disabled for this environment. Enable it with "
+                    "env_create(allow_js_eval=true) or config.toml [envs.<name>] allow_js_eval=true "
+                    "and restart the env, or use the zero-JS track: "
+                    "observe(mode='markdown') + ui_find + batch_actions."
+                ),
+            },
+            is_error=True,
         )
+
+    # `browser_eval` env gate runs BEFORE `reviewer.review()` (R14): in a
+    # disabled env, review() would hit the prompt-injection guard when
+    # injections are active and latch the desktop into needs_human,
+    # masking the real refusal. Disabled means disabled, directly.
+    if tool_name == "browser_eval" and not bool(env.allow_js_eval):
+        return _js_eval_disabled_block()
 
     active_reviewer = reviewer or SafetyReviewer(cfg)
     decision = await active_reviewer.review(tool_name, args)
 
     if decision.verdict == "block":
+        # Block is single-shot: it never flips the desktop into needs_human. If the
+        # desktop was already latched by an earlier CAPTCHA/2FA/payment event, expose
+        # that origin so the agent stops mis-attributing the rejection.
+        lock_state = active_reviewer.desktop_lock_state()
         return _text_block(
             {
                 "status": "blocked",
                 "error": decision.reason,
                 "rule_id": decision.rule_id,
                 "risk_level": decision.risk_level,
+                "steering_prompt": decision.steering_prompt,
+                "desktop_lock_triggered": False,
+                **lock_state,
             },
             is_error=True,
         )
 
     if decision.verdict == "needs_human":
+        lock_origin = f"reviewer:{decision.rule_id}"
+        # R19: preserve the original locked_since when already locked
+        # (reviewer state is authoritative; only a fresh lock stamps now).
+        _prev_since = active_reviewer.desktop_lock_state().get("locked_since")
+        locked_since = float(_prev_since) if _prev_since else time.time()
         # Notify sandbox daemon (best-effort) so /ui immediately displays pulsing HITL takeover banner
         try:
             await _daemon_request(
                 env,
                 "POST",
                 "/control",
-                {"mode": "needs_human", "reason": decision.reason},
+                {
+                    "mode": "needs_human",
+                    "reason": decision.reason,
+                    "origin": lock_origin,
+                    "locked_since": locked_since,
+                },
                 timeout=2.5,
                 client=daemon_client,
             )
         except Exception:
             pass
+        active_reviewer.note_desktop_lock(lock_origin)
         verify = VerifyResult(
             settled=True,
             changed=False,
@@ -872,21 +575,121 @@ async def dispatch_mcp_tool(
                 "reason": decision.reason,
                 "rule_id": decision.rule_id,
                 "steering_prompt": decision.steering_prompt,
+                "desktop_lock_triggered": True,
+                "lock_origin": lock_origin,
+                "locked_since": locked_since,
+                "unlock_hint": (
+                    "A human must take over on /ui (takeover) and click [Hand back to AI] before "
+                    "agent actions resume; do not restart the environment."
+                ),
                 "verify": verify.to_dict(),
             },
             is_error=False,
         )
 
+    # --- Phase 3 low-risk track: gated browser_eval (host switch layer) ---
+    if tool_name == "browser_eval":
+        # Host layer of the dual switch (sandbox daemon re-checks its env var).
+        # The env gate now runs before `review()` above (after the lock
+        # gate); this re-check is defensive only. The SafetyReviewer static
+        # JS screen already ran inside review(); either refusal returns
+        # before any daemon/CDP traffic.
+        if not bool(env.allow_js_eval):
+            return _js_eval_disabled_block()
+        expression = str(args.get("expression") or "")
+        if not expression.strip():
+            return _text_block({"ok": False, "error": "expression is required", "error_code": "empty_expression"}, is_error=True)
+        world_norm = str(args.get("world") or "isolated").strip().lower()
+        if world_norm not in ("isolated", "main"):
+            return _text_block(
+                {"ok": False, "error": f"world must be 'isolated' or 'main', got {world_norm!r}", "error_code": "invalid_world"},
+                is_error=True,
+            )
+        try:
+            timeout_s = float(args.get("timeout_s")) if args.get("timeout_s") is not None else 10.0
+        except (TypeError, ValueError):
+            timeout_s = 10.0
+        if timeout_s <= 0:
+            timeout_s = 10.0
+        timeout_s = min(timeout_s, 30.0)
+        payload = {"expression": expression, "world": world_norm, "timeout_s": timeout_s}
+        # HTTP timeout widens with the eval timeout (55s daemon overhead +
+        # timeout_s; 65s at the 10s default, 85s at the 30s cap) so a
+        # slow-but-legit script is not misreported as a 504 action_timeout.
+        raw = await _daemon_request(
+            env,
+            "POST",
+            "/browser_eval",
+            payload,
+            timeout=55.0 + timeout_s,
+            client=daemon_client,
+        )
+        if "_http_error" in raw:
+            return _text_block(raw, is_error=True)
+        # Second-pass clean before the JSON text rendering in `_text_block`:
+        # non-string (dict/list) eval values ride in `value` unsanitized from
+        # the daemon, so recursively sanitize + 12KB-cap every leaf here
+        # instead of passing the raw payload through bare.
+        cleaned_raw = _normalize_browser_eval_result(raw)
+        return _text_block(cleaned_raw, is_error=not bool(raw.get("ok", True)))
+
+    # --- Phase 3 native semantic action: ui_action ---
+    if tool_name == "ui_action":
+        payload = {
+            "action": str(args.get("action") or "invoke"),
+            "ref": args.get("ref"),
+            "text": args.get("text"),
+            "index": _int_arg(args, "index", 0),
+            "role": args.get("role"),
+            "near_text": args.get("near_text"),
+            "window_id": args.get("window_id"),
+            "snapshot_id": args.get("snapshot_id"),
+            "action_name": args.get("action_name"),
+            "value": args.get("value"),
+            "verify": str(args.get("verify") or "light"),
+        }
+        raw = await _daemon_request(env, "POST", "/ui_action", payload, client=daemon_client)
+        if "_http_error" in raw:
+            return _text_block(raw, is_error=True)
+        if isinstance(raw.get("verify"), dict):
+            raw = _normalize_verify_payload(raw)
+        return _text_block(raw, is_error=not bool(raw.get("ok", True)))
+
     # --- Host-side profile & snapshot tools ---
     if tool_name == "profile_list":
         pm = ProfileManager(cfg)
-        return _text_block({"profiles": pm.list_profiles(), "active_profile": env.profile})
+        profiles = pm.list_profiles()
+        # Restricted clients (non-stdio, allowed_envs without "*") only see
+        # profiles used by their own allowed envs: enumerating every
+        # profile name would hand out orphan/other-env profile names whose
+        # login state they must not claim (see the env_create profile
+        # gate). Stdio ("local-stdio" -> allowed is None) and "*" clients
+        # are unchanged. A synthetic (not yet materialized) default env
+        # counts via default_profile when default_env is allowed.
+        # Shared allowed-profile set (`_client_allowed_profiles`, R16):
+        # None means unrestricted (stdio/"*"), unchanged.
+        allowed_profiles = _client_allowed_profiles(cfg, client_id)
+        if allowed_profiles is not None:
+            profiles = [p for p in profiles if str(p.get("name")) in allowed_profiles]
+        return _text_block({"profiles": profiles, "active_profile": env.profile})
 
     if tool_name == "session_snapshot":
-        pm = ProfileManager(cfg)
         action = str(args.get("action") or "list").strip()
         prof = str(args.get("profile_name") or env.profile).strip()
         snap = str(args.get("snapshot_name") or "").strip()
+        # R16 isolation gate, BEFORE any snapshot/profile/daemon side
+        # effect (including ProfileManager construction and the
+        # rollback-time Chrome stop below): the unified lock gate above
+        # only proves the caller locked its *bound* env, so a restricted
+        # client locked to its own env could otherwise
+        # list/create/rollback/clone/delete snapshots of the default or
+        # another env's profile by naming it here.
+        # `_profile_forbidden_block` applies the same allowed-profile /
+        # occupancy口径 as profile_list + env_create (stdio/"*" exempt).
+        forbidden = _profile_forbidden_block(cfg, client_id, prof)
+        if forbidden is not None:
+            return forbidden
+        pm = ProfileManager(cfg)
         try:
             if action == "list":
                 return _text_block({"profile": prof, "snapshots": pm.list_snapshots(prof)})
@@ -907,6 +710,12 @@ async def dispatch_mcp_tool(
                 dst = str(args.get("target_profile_name") or "").strip()
                 if not dst:
                     return _text_block({"error": "target_profile_name is required for clone"}, is_error=True)
+                # Destination gate (R16): a fresh destination name is the
+                # point of clone, but an existing foreign/orphan profile
+                # must not be hijacked as the clone target.
+                dst_forbidden = _clone_dest_forbidden_block(cfg, client_id, dst)
+                if dst_forbidden is not None:
+                    return dst_forbidden
                 return _text_block(pm.clone_profile(prof, dst))
             if action == "delete":
                 if not snap:
@@ -915,7 +724,12 @@ async def dispatch_mcp_tool(
                 return _text_block({"ok": deleted, "profile": prof, "snapshot": snap, "deleted": deleted})
             return _text_block({"error": f"Unknown session_snapshot action: {action!r}"}, is_error=True)
         except Exception as exc:
-            return _text_block({"error": str(exc)}, is_error=True)
+            # R18: scrub credential plaintext from the surfaced exception
+            # text (known in-scope values + token-shaped fragments).
+            return _text_block(
+                {"error": _scrub_token_text(str(exc), *_sensitive_arg_values(args), env.daemon_token)},
+                is_error=True,
+            )
 
     if tool_name == "file_stage":
         ws_dir = env.workspace_dir or cfg.workspace_dir
@@ -923,7 +737,12 @@ async def dispatch_mcp_tool(
             try:
                 return _text_block(_host_stage_file(env, cfg, args))
             except Exception as exc:
-                return _text_block({"error": str(exc)}, is_error=True)
+                # R18: scrub credential plaintext from the surfaced
+                # exception text (known in-scope values + token shapes).
+                return _text_block(
+                    {"error": _scrub_token_text(str(exc), *_sensitive_arg_values(args), env.daemon_token)},
+                    is_error=True,
+                )
         res = await _daemon_request(env, "POST", "/files/stage", args, client=daemon_client)
         return _text_block(res, is_error="_http_error" in res)
 
@@ -931,15 +750,25 @@ async def dispatch_mcp_tool(
     if tool_name == "request_human":
         reason = str(args.get("reason") or "Human assistance requested by AI agent.").strip()
         blocking = bool(args.get("blocking", False))
-        timeout_ms = int(args.get("timeout_ms") or 300000)
+        timeout_ms = _int_arg(args, "timeout_ms", 300000)
         res = await _daemon_request(
             env,
             "POST",
             "/control",
-            {"mode": "needs_human", "reason": reason},
+            {"mode": "needs_human", "reason": reason, "origin": "host:request_human"},
             timeout=5.0,
             client=daemon_client,
         )
+        # Sync host reviewer lock origin from the daemon reply (also for
+        # blocking=False): a successful /control means the desktop latched.
+        if "_http_error" not in res:
+            synced_origin = active_reviewer.sync_desktop_lock_from_payload(res)
+            if synced_origin is None and str(res.get("control_mode") or "") in (
+                "",
+                "needs_human",
+                "human_takeover",
+            ):
+                active_reviewer.note_desktop_lock("host:request_human")
         if not blocking or "_http_error" in res:
             return _text_block(
                 {
@@ -955,6 +784,8 @@ async def dispatch_mcp_tool(
         while asyncio.get_running_loop().time() < deadline:
             await asyncio.sleep(1.0)
             st = await _daemon_request(env, "GET", "/state", timeout=3.0, client=daemon_client)
+            if isinstance(st, dict) and "_http_error" not in st:
+                active_reviewer.sync_desktop_lock_from_payload(st)
             mode = st.get("control_mode")
             if mode in ("ai_auto", "standalone"):
                 active_reviewer.clear_injection_alert()
@@ -979,7 +810,20 @@ async def dispatch_mcp_tool(
             "mode": args.get("mode", "auto"),
             "include_screenshot": bool(args.get("include_screenshot", False)),
             "som": bool(args.get("som", False)),
-            "max_elements": int(args.get("max_elements") or 120),
+            "max_elements": _int_arg(args, "max_elements", 120),
+            "view": str(args.get("view") or "auto"),
+            "text_scope": str(args.get("text_scope") or "document"),
+            "text_offset": _int_arg(args, "text_offset", 0),
+            "text_max_chars": _int_arg(args, "text_max_chars", 6000),
+            "scope": args.get("scope"),
+            "window_id": args.get("window_id"),
+            "region": args.get("region"),
+            "diff": bool(args.get("diff", False)),
+            "base_snapshot_id": args.get("base_snapshot_id"),
+            "query": args.get("query"),
+            "include_controls": bool(args.get("include_controls", True)),
+            "offset": args.get("offset"),
+            "max_chars": args.get("max_chars"),
         }
         raw = await _daemon_request(env, "POST", "/observe", payload, client=daemon_client)
         if "_http_error" in raw:
@@ -1005,11 +849,59 @@ async def dispatch_mcp_tool(
             )
         return {"content": content_blocks, "isError": False}
 
+    if tool_name == "ui_find":
+        payload = {
+            "text": args.get("text"),
+            "pattern": args.get("pattern"),
+            "role": args.get("role"),
+            "selector": args.get("selector"),
+            "checked": args.get("checked", "any"),
+            "near_text": args.get("near_text"),
+            "in_viewport": bool(args.get("in_viewport", False)),
+            "window_id": args.get("window_id"),
+            "offset": _int_arg(args, "offset", 0),
+            "limit": _int_arg(args, "limit", 20),
+        }
+        raw = await _daemon_request(env, "POST", "/ui_find", payload, client=daemon_client)
+        # Error paths stay unwrapped (no [UNTRUSTED_PAGE_CONTENT] boundary):
+        # these payloads carry the caller's own pattern echo and daemon
+        # diagnostics, not page-derived text, so wrapping would misattribute
+        # provenance and break the machine-readable error contract. Only
+        # ok=True payloads (below) contain page text and get the boundary.
+        if "_http_error" in raw:
+            return _text_block(raw, is_error=True)
+        if not raw.get("ok", True):
+            return _text_block(raw, is_error=True)
+        # Untrusted-page isolation (same口径 as observe/browser_eval): feed the
+        # raw page fragments to the injection scanner before cleaning, clean
+        # the page-derived subtrees host-side (never trust daemon-side
+        # sanitization alone), and return the whole payload wrapped in the
+        # canonical [UNTRUSTED_PAGE_CONTENT] boundary. Best-effort: a
+        # missing/failing reviewer must never break ui_find.
+        try:
+            _page_texts = _ui_find_page_texts(raw)
+        except Exception:
+            _page_texts = []
+        try:
+            _elements_for_scan: list[dict[str, Any]] = []
+            for _src in (raw.get("matches"), raw.get("elements")):
+                if isinstance(_src, list):
+                    _elements_for_scan.extend(e for e in _src if isinstance(e, dict))
+            active_reviewer.record_observation(
+                {"elements": _elements_for_scan, "compact_table": "\n".join(_page_texts)}
+            )
+        except Exception:
+            pass
+        cleaned = _normalize_ui_find_result(raw)
+        return _text_block(
+            _wrap_untrusted_page_text(json.dumps(cleaned, ensure_ascii=False))
+        )
+
     if tool_name == "screenshot":
         payload = {
             "region": args.get("region"),
             "som": bool(args.get("som", False)),
-            "max_width": int(args.get("max_width") or 1920),
+            "max_width": _int_arg(args, "max_width", 1920),
         }
         raw = await _daemon_request(env, "POST", "/screenshot", payload, client=daemon_client)
         if "_http_error" in raw:
@@ -1029,6 +921,12 @@ async def dispatch_mcp_tool(
             "ref": args.get("ref"),
             "bbox": args.get("bbox"),
             "padding": int(args.get("padding") if args.get("padding") is not None else 24),
+            "grid": bool(args.get("grid", False)),
+            # R20 schema透传: daemon /crop_zoom resolves ref via
+            # `_lookup_ref(snapshot_id=...)` and honours `fresh`
+            # (default true = capture before cropping) when present.
+            "snapshot_id": args.get("snapshot_id"),
+            "fresh": bool(args.get("fresh", True)),
         }
         raw = await _daemon_request(env, "POST", "/crop_zoom", payload, client=daemon_client)
         if "_http_error" in raw:
@@ -1047,11 +945,23 @@ async def dispatch_mcp_tool(
         "type": "/act/type",
         "press": "/act/press",
         "scroll": "/act/scroll",
+        "scroll_to": "/act/scroll_to",
         "drag": "/act/drag",
         "hover": "/act/hover",
     }
     if tool_name in interaction_routes:
-        raw = await _daemon_request(env, "POST", interaction_routes[tool_name], args, client=daemon_client)
+        req_timeout = 65.0
+        if tool_name == "type" and str(args.get("strategy") or "").strip().lower() == "key":
+            # Per-keystroke humanized cadence: scale with the typed payload instead of 504-ing a long field.
+            req_timeout = max(65.0, len(str(args.get("text") or "")) * 0.35 + 15.0)
+        raw = await _daemon_request(
+            env,
+            "POST",
+            interaction_routes[tool_name],
+            args,
+            timeout=req_timeout,
+            client=daemon_client,
+        )
         if "_http_error" in raw:
             return _text_block(raw, is_error=True)
         return _text_block(_normalize_verify_payload(raw))
@@ -1065,25 +975,121 @@ async def dispatch_mcp_tool(
             if not isinstance(st_item, dict):
                 continue
             sub_op = str(st_item.get("action") or st_item.get("op") or "").strip().lower()
-            if sub_op in ("click", "type", "press", "scroll", "drag", "hover"):
-                sub_verdict = await active_reviewer.review(sub_op, st_item)
+            # Embedded semantic steps: a step may name ui_action via
+            # tool/name, or use ui_action's own invoke/set_value as its
+            # action kind; either way review it as ui_action (stakes on
+            # text/value/ref) before any daemon traffic.
+            _step_kind_hints = {
+                str(st_item.get(k) or "").strip().lower() for k in ("action", "op", "tool", "name")
+            }
+            review_op: str | None = None
+            if "ui_action" in _step_kind_hints or sub_op in ("invoke", "set_value"):
+                review_op = "ui_action"
+            elif sub_op in ("click", "type", "press", "scroll", "scroll_to", "drag", "hover"):
+                review_op = sub_op
+            if review_op is not None:
+                # Nested ui_action steps execute daemon-side with the
+                # nested sub-dict merged OVER the step dict
+                # (sandbox daemon batch: `_params = {**raw_step, **_nested}`,
+                # nested non-dict treated as {}). Review the exact
+                # effective parameters the daemon will run, so nested
+                # text/value/action participate in HIGH/MEDIUM stakes
+                #判定 instead of hiding behind the outer step.
+                if review_op == "ui_action":
+                    _nested = st_item.get("ui_action")
+                    review_args = {
+                        **st_item,
+                        **(_nested if isinstance(_nested, dict) else {}),
+                    }
+                else:
+                    review_args = st_item
+                sub_verdict = await active_reviewer.review(review_op, review_args)
                 if sub_verdict.verdict == "block":
+                    # Identical contract to the top-level block response
+                    # (plus the batch step index): steering_prompt, rule_id,
+                    # desktop_lock_triggered and the full lock-state spread.
                     return _text_block(
-                        {"status": "blocked", "step": idx, "reason": sub_verdict.reason, "risk_level": sub_verdict.risk_level},
+                        {
+                            "status": "blocked",
+                            "error": sub_verdict.reason,
+                            "step": idx,
+                            "reason": sub_verdict.reason,
+                            "rule_id": sub_verdict.rule_id,
+                            "risk_level": sub_verdict.risk_level,
+                            "steering_prompt": sub_verdict.steering_prompt,
+                            "desktop_lock_triggered": False,
+                            **active_reviewer.desktop_lock_state(),
+                        },
                         is_error=True,
                     )
                 if sub_verdict.verdict == "needs_human":
-                    await _daemon_request(
-                        env,
-                        "POST",
-                        "/control",
-                        {"mode": "needs_human", "reason": sub_verdict.reason},
-                        client=daemon_client,
-                    )
+                    lock_origin = f"reviewer:{sub_verdict.rule_id}"
+                    _prev_since = active_reviewer.desktop_lock_state().get("locked_since")
+                    lock_since = float(_prev_since) if _prev_since else time.time()
+                    # Best-effort daemon notification, same口径 as the single
+                    # step needs_human path: short timeout, failures swallowed
+                    # (the host reviewer lock below is latched regardless).
+                    try:
+                        await _daemon_request(
+                            env,
+                            "POST",
+                            "/control",
+                            {
+                                "mode": "needs_human",
+                                "reason": sub_verdict.reason,
+                                "origin": lock_origin,
+                                "locked_since": lock_since,
+                            },
+                            timeout=2.5,
+                            client=daemon_client,
+                        )
+                    except Exception:
+                        pass
+                    active_reviewer.note_desktop_lock(lock_origin)
                     return _text_block(
-                        {"status": "needs_human", "control_mode": "needs_human", "step": idx, "reason": sub_verdict.reason}
+                        {
+                            "status": "needs_human",
+                            "needs_human": True,
+                            "control_mode": "needs_human",
+                            "step": idx,
+                            "reason": sub_verdict.reason,
+                            "rule_id": sub_verdict.rule_id,
+                            "steering_prompt": sub_verdict.steering_prompt,
+                            "desktop_lock_triggered": True,
+                            "lock_origin": lock_origin,
+                            "locked_since": lock_since,
+                            "unlock_hint": (
+                                "A human must take over on /ui and click [Hand back to AI] before "
+                                "agent actions resume; do not restart the environment."
+                            ),
+                        }
                     )
-        raw = await _daemon_request(env, "POST", "/act/batch", args, timeout=90.0, client=daemon_client)
+        # R19 host timeout alignment: the daemon deadline for an explicit
+        # positive `timeout_s` is that value clamped to its 600s max, so
+        # the HTTP timeout must cover it (+30 grace) instead of the bare
+        # step-count formula (which timed out long batches at the host
+        # while the daemon was still running). No/invalid/non-positive
+        # `timeout_s` keeps the existing formula unchanged.
+        _batch_formula_timeout = max(90.0, len(steps) * 4.0 + 20.0)
+        _batch_http_timeout = _batch_formula_timeout
+        _explicit_timeout_s: float | None = None
+        try:
+            if args.get("timeout_s") is not None:
+                _explicit_timeout_s = float(args.get("timeout_s"))  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            _explicit_timeout_s = None
+        if _explicit_timeout_s is not None and _explicit_timeout_s > 0:
+            _batch_http_timeout = max(
+                _batch_formula_timeout, min(_explicit_timeout_s, 600.0) + 30.0
+            )
+        raw = await _daemon_request(
+            env,
+            "POST",
+            "/act/batch",
+            args,
+            timeout=_batch_http_timeout,
+            client=daemon_client,
+        )
         if "_http_error" in raw:
             return _text_block(raw, is_error=True)
         b64 = raw.pop("image_b64", None)
@@ -1131,7 +1137,7 @@ async def dispatch_mcp_tool(
     if tool_name == "terminal_exec":
         if not args.get("command") and not args.get("argv"):
             return _text_block({"error": "Either 'command' or 'argv' is required"}, is_error=True)
-        timeout_ms = int(args.get("timeout_ms") or 60000)
+        timeout_ms = _int_arg(args, "timeout_ms", 60000)
         raw = await _daemon_request(
             env,
             "POST",
@@ -1157,6 +1163,36 @@ async def dispatch_mcp_tool(
         return _text_block(raw, is_error="_http_error" in raw)
 
     return _text_block({"error": f"Unknown tool: {tool_name}"}, is_error=True)
+
+
+async def dispatch_mcp_tool(
+    cfg: GhostDeskConfig,
+    env_name: str,
+    tool_name: str,
+    arguments: dict[str, Any] | None = None,
+    reviewer: SafetyReviewer | None = None,
+    daemon_client: httpx.AsyncClient | None = None,
+    client_id: str | None = None,
+) -> dict[str, Any]:
+    """Dispatch one MCP tool call, then centrally sync the desktop lock.
+
+    Post-processing lives here (once) instead of per tool: when the daemon
+    result of an interactive tool signals a post-verify `needs_human`, the
+    reviewer lock state is updated immediately so the next block response
+    does not misreport `desktop_locked_by_previous_event=false`.
+    """
+    effective_reviewer = reviewer or SafetyReviewer(cfg)
+    result = await _dispatch_mcp_tool_inner(
+        cfg,
+        env_name=env_name,
+        tool_name=tool_name,
+        arguments=arguments,
+        reviewer=effective_reviewer,
+        daemon_client=daemon_client,
+        client_id=client_id,
+    )
+    _sync_desktop_lock_from_result(effective_reviewer, tool_name, result)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1213,7 +1249,15 @@ async def handle_jsonrpc_message(
                 client_id=client_id,
             )
         except Exception as exc:
-            result = _text_block({"error": str(exc)[:1000]}, is_error=True)
+            # Gateway/stdio error passthrough guard (R17): an escaping
+            # exception's text must never carry credential plaintext (the
+            # call arguments themselves may contain a lock_token, and an
+            # exception rendering them would echo it) into the response
+            # that callers log and persist to transcripts.
+            result = _text_block(
+                {"error": _scrub_token_text(str(exc), *_sensitive_arg_values(t_args))[:1000]},
+                is_error=True,
+            )
         return {"jsonrpc": "2.0", "id": req_id, "result": result}
 
     return {
@@ -1223,12 +1267,91 @@ async def handle_jsonrpc_message(
     }
 
 
+def _stdio_result_payload(resp: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extract the JSON text payload from a tools/call JSON-RPC response."""
+    if not isinstance(resp, dict):
+        return None
+    result = resp.get("result")
+    if not isinstance(result, dict) or result.get("isError"):
+        return None
+    blocks = result.get("content") or []
+    if not blocks or not isinstance(blocks[0], dict):
+        return None
+    text = blocks[0].get("text")
+    if not isinstance(text, str):
+        return None
+    try:
+        payload = json.loads(text)
+    except Exception:
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _stdio_next_env_name(
+    current_env: str,
+    cfg: GhostDeskConfig,
+    msg: dict[str, Any],
+    resp: dict[str, Any] | None,
+) -> str:
+    """Compute the stdio server's routing env after one request.
+
+    A successful `env_select` (payload carries the selected `env`) switches
+    subsequent requests to that env -- the bound-env gate in dispatch still
+    applies per request. A successful `env_create` switches only when its
+    actual result carries start/lock semantics (`started` true, or a
+    pre-acquired `lock_token`); a create-only result leaves routing put. A
+    successful `env_delete` of the current env falls back to the configured
+    `default_env`. Env-management tools themselves are unaffected: dispatch
+    admits them regardless of the bound env (see the top gate there).
+    """
+    if not isinstance(msg, dict) or str(msg.get("method") or "") != "tools/call":
+        return current_env
+    payload = _stdio_result_payload(resp)
+    if payload is None or payload.get("error"):
+        return current_env
+    params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+    tool_name = str(params.get("name") or "")
+    target_env = str(payload.get("env") or "").strip()
+    if tool_name == "env_select" and payload.get("ok") and target_env:
+        return target_env
+    if tool_name == "env_create" and payload.get("ok") and target_env:
+        if payload.get("started") or payload.get("lock_token"):
+            return target_env
+        return current_env
+    if tool_name == "env_delete" and payload.get("ok") and payload.get("deleted"):
+        deleted_env = target_env or str((params.get("arguments") or {}).get("env") or "").strip().lower()
+        if deleted_env and deleted_env == current_env:
+            return str(cfg.default_env or "default")
+        return current_env
+    return current_env
+
+
 async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "default") -> None:
     """Run newline-delimited JSON-RPC 2.0 MCP server over `sys.stdin` / `sys.stdout`."""
     cfg.ensure_dirs()
-    cfg.ensure_env(env_name)
-    reviewer = SafetyReviewer(cfg)
+    # Routing/startup path (R17): never forge a missing env with the
+    # default ports via `ensure_env`. The bound env must already exist
+    # (create it with env_create / the host CLI first); only the
+    # auto-materialized default env is always present.
+    if cfg.get_env(env_name) is None:
+        raise ValueError(
+            f"Unknown environment {env_name!r}: create it first (env_create / host CLI), "
+            "refusing to forge it with default ports at stdio startup"
+        )
+    # Per-env reviewer isolation: each env gets its own SafetyReviewer
+    # instance (desktop-lock/injection state never leaks across a stdio
+    # env switch); instances are created lazily on first access per env.
+    reviewers: dict[str, SafetyReviewer] = {}
+
+    def _reviewer_for(env: str) -> SafetyReviewer:
+        rev = reviewers.get(env)
+        if rev is None:
+            rev = SafetyReviewer(cfg)
+            reviewers[env] = rev
+        return rev
+
     loop = asyncio.get_running_loop()
+    current_env = str(env_name or cfg.default_env or "default")
 
     async with httpx.AsyncClient(timeout=65.0) as daemon_client:
         while True:
@@ -1252,11 +1375,26 @@ async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "default") -> N
 
             resp = await handle_jsonrpc_message(
                 cfg,
-                env_name=env_name,
+                env_name=current_env,
                 msg=msg,
-                reviewer=reviewer,
+                reviewer=_reviewer_for(current_env),
                 daemon_client=daemon_client,
             )
+            # A successful env_delete evicts the deleted env's reviewer so a
+            # same-name recreate starts with clean lock/injection state
+            # (mirrors the gateway eviction).
+            if isinstance(msg, dict) and str(msg.get("method") or "") == "tools/call":
+                _params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+                if str(_params.get("name") or "") == "env_delete":
+                    _del_payload = _stdio_result_payload(resp)
+                    if _del_payload and _del_payload.get("ok") and _del_payload.get("deleted"):
+                        _deleted_env = str(_del_payload.get("env") or "").strip()
+                        if _deleted_env:
+                            reviewers.pop(_deleted_env, None)
+            # Dynamic routing: a successful env_select/env_create(start|lock)
+            # rebinds subsequent requests; deleting the current env falls
+            # back to the configured default env.
+            current_env = _stdio_next_env_name(current_env, cfg, msg, resp)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()

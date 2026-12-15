@@ -603,14 +603,65 @@ class ProfileManager:
 
         try:
             with tarfile.open(archive_path, mode="r:gz") as tf:
+                # Pre-validate EVERY member before any extraction. A purely
+                # lexical within-root check is NOT sufficient: it collapses
+                # `a/../evil` textually while the kernel resolves it
+                # through a planted symlink (`a -> .`, then `a/../evil`
+                # physically climbs to the staging parent). So the check
+                # is component-physical: ANY `..` path component in a
+                # member name, and any symlink/hardlink target containing
+                # a `..` component or an absolute path, rejects the whole
+                # archive -- no member or link in a validated archive can
+                # climb out of the staging root during extraction, because
+                # no extracted component ever moves upward. (This is the
+                # extent of the guarantee claimed here; extraction mode
+                # below is still only reached after every member passed.)
+                # Legitimate snapshots are unaffected: `create_snapshot`
+                # stores members under normalised relative arcnames with
+                # no `..` components. The normalised within-root checks
+                # are kept as defence in depth on top of the component
+                # rejection.
                 staging_resolved = staging_dir.resolve()
+                staging_prefix = str(staging_resolved) + os.sep
+
+                def _within_root(normalized: str) -> bool:
+                    return normalized == str(staging_resolved) or normalized.startswith(
+                        staging_prefix
+                    )
+
+                def _has_dotdot_component(raw: str) -> bool:
+                    return ".." in str(raw).replace("\\", "/").split("/")
+
                 for member in tf.getmembers():
-                    member_target = (staging_dir / member.name).resolve()
-                    # Guard against archive path traversal while allowing relative symlinks inside profile
-                    if not os.path.abspath(staging_dir / member.name).startswith(
-                        str(staging_resolved) + os.sep
-                    ) and os.path.abspath(staging_dir / member.name) != str(staging_resolved):
+                    if Path(member.name).is_absolute() or _has_dotdot_component(member.name):
                         raise ValueError(f"Unsafe path in snapshot archive: {member.name!r}")
+                    member_normalized = os.path.normpath(
+                        os.path.join(str(staging_resolved), member.name)
+                    )
+                    if not _within_root(member_normalized):
+                        raise ValueError(f"Unsafe path in snapshot archive: {member.name!r}")
+                    if member.issym() or member.islnk():
+                        linkname = str(member.linkname or "")
+                        if (
+                            not linkname
+                            or Path(linkname).is_absolute()
+                            or _has_dotdot_component(linkname)
+                        ):
+                            raise ValueError(
+                                f"Unsafe link target in snapshot archive: {member.name!r} -> {member.linkname!r}"
+                            )
+                        if member.issym():
+                            # Symlink targets are relative to the directory
+                            # containing the link itself.
+                            link_base = os.path.dirname(member_normalized)
+                        else:
+                            # Hardlink targets are relative to the archive root.
+                            link_base = str(staging_resolved)
+                        link_normalized = os.path.normpath(os.path.join(link_base, linkname))
+                        if not _within_root(link_normalized):
+                            raise ValueError(
+                                f"Unsafe link target in snapshot archive: {member.name!r} -> {member.linkname!r}"
+                            )
                 try:
                     tf.extractall(path=staging_dir, filter="fully_trusted")
                 except TypeError:
@@ -819,13 +870,43 @@ class NetworkGuard:
 
     @classmethod
     def from_config(cls, cfg: GhostDeskConfig) -> NetworkGuard:
+        # Protect the control-plane ports of EVERY configured env, not just
+        # the default env's globals: each env carries its own daemon/VNC
+        # port fields, and leaving a secondary env's daemon port reachable
+        # would let the browser/agent drive that env's daemon directly,
+        # bypassing the gateway reviewer. Missing/invalid port fields are
+        # skipped; ordering is preserved and duplicates collapsed.
+        ports: list[int] = []
+
+        def _add(raw: Any) -> None:
+            try:
+                port = int(raw)
+            except (TypeError, ValueError):
+                return
+            if 0 < port <= 65535 and port not in ports:
+                ports.append(port)
+
+        _add(getattr(cfg, "gateway_port", None))
+        _add(getattr(cfg, "daemon_port", None))
+        _add(getattr(cfg, "vnc_port", None))
+        for env in (getattr(cfg, "envs", None) or {}).values():
+            _add(getattr(env, "daemon_port", None))
+            _add(getattr(env, "vnc_port", None))
         return cls(
             block_private_networks=cfg.block_private_networks,
             allow_localhost_fixtures=cfg.allow_localhost_fixtures,
             allowed_localhost_ports=cfg.allowed_localhost_ports,
-            protected_internal_ports=(cfg.gateway_port, cfg.daemon_port, cfg.vnc_port),
+            protected_internal_ports=tuple(ports),
         )
 
+    # NOTE: 127.0.0.1:<daemon_port> (and the gateway/VNC ports in
+    # protected_internal_ports) must NEVER be allow-listed for agent/browser
+    # traffic. Letting the agent or the sandboxed browser reach the daemon
+    # directly would bypass the gateway SafetyReviewer and the needs_human
+    # lock that gate every tool call. Local files are a different case:
+    # validate_url() already allows file:///workspace (and /workspace itself)
+    # while blocking file:// URLs outside /workspace, so no loopback
+    # allow-listing is needed for workspace content.
     def _check_loopback_port(self, port: int | None) -> tuple[bool, str]:
         if port in self.protected_internal_ports:
             return False, f"Loopback port {port} is a protected GhostDesk control-plane/daemon port"

@@ -24,6 +24,7 @@ from .mcp_tools import (
     TOOLS,
     _daemon_request,
     _host_stage_file,
+    _stdio_result_payload,
     dispatch_mcp_tool,
     handle_jsonrpc_message,
 )
@@ -42,6 +43,22 @@ def _origin(request: Request) -> str:
     return f"{scheme}://{host or request.url.netloc}"
 
 
+def _resolved_within(base: Path, candidate: Path) -> Path | None:
+    """Resolve `candidate` and return it only when it stays inside `base`.
+
+    Both paths are fully resolved (symlinks followed) before the containment
+    check, so a symlink planted inside the sandbox workspace that points at a
+    host file (e.g. `/etc/passwd` or the OAuth DB) resolves outside `base`
+    and yields `None` instead of the outside path.
+    """
+    try:
+        base_resolved = Path(base).resolve()
+        resolved = Path(candidate).resolve()
+    except (OSError, RuntimeError):
+        return None
+    return resolved if resolved.is_relative_to(base_resolved) else None
+
+
 def _is_https(request: Request) -> bool:
     proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
     return (proto or request.url.scheme.lower()) == "https"
@@ -50,6 +67,21 @@ def _is_https(request: Request) -> bool:
 def _extract_bearer(request: Request) -> str:
     auth = request.headers.get("Authorization", "")
     return auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+
+
+def _scrub_error_text(text: Any, *values: Any) -> str:
+    """Strip known credential plaintext from an error string (R17).
+
+    Gateway error passthrough guard: exception text returned to the
+    browser/caller in the `/api/ui/*` and websocket branches is scrubbed
+    of the bound env's daemon token (the only credential in scope on
+    those paths) so it can never echo into a response body or log.
+    """
+    scrubbed = str(text)
+    for value in values:
+        if value:
+            scrubbed = scrubbed.replace(str(value), "***")
+    return scrubbed
 
 
 def _mcp_unauthorized(request: Request, error: str = "invalid_token") -> JSONResponse:
@@ -105,7 +137,7 @@ def _ui_login_html(error_msg: str = "") -> str:
   <div class="card">
     <h1>GhostDesk 桌面控制台需鉴权访问</h1>
     {err_block}
-    <p>请在宿主机终端执行 <code>ghostdesk ui</code> 获取一次性安全入口链接，或在下方粘贴一次性访问令牌：</p>
+    <p>请在宿主机终端执行 <code>ghostdesk ui</code> 获取一次性安全入口链接，或在下方粘贴一次性访问令牌：<br>Bootstrap 链接 600 秒内有效，仅用于引导，登录后 session cookie 有效 12 小时。</p>
     <form method="get" action="/ui">
       <input type="password" name="token" placeholder="粘贴一次性 Bootstrap Token..." required autofocus>
       <button type="submit">进入桌面</button>
@@ -127,42 +159,105 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
     def _get_cfg() -> GhostDeskConfig:
         return gateway.state.cfg
 
+    async def _reload_cfg_or_false() -> bool:
+        """Reload disk config off the event loop (R19 unified UI helper).
+
+        Returns False on reload failure so UI auth paths fail closed
+        (401 / ws 4401) exactly like `mcp_post` -- in particular a
+        bootstrap token is never consumed when the reload itself failed.
+        """
+        try:
+            await asyncio.to_thread(_get_cfg().reload)
+        except Exception:
+            return False
+        return True
+
     def _get_reviewer(env_name: str) -> SafetyReviewer:
         revs: dict[str, SafetyReviewer] = gateway.state.reviewers
         if env_name not in revs:
             revs[env_name] = SafetyReviewer(_get_cfg())
         return revs[env_name]
 
-    def _require_ui_env(request: Request) -> SandboxEnvConfig | None:
+    def _evict_reviewer_on_env_delete(msg: dict[str, Any], resp_obj: dict[str, Any] | None) -> None:
+        """Pop `gateway.state.reviewers[env]` after a successful env_delete.
+
+        Keyed by the deleted env from the success payload (falling back to
+        the call argument), so a same-name recreate gets a fresh reviewer
+        with no inherited desktop-lock/injection state.
+        """
+        if not isinstance(msg, dict) or str(msg.get("method") or "") != "tools/call":
+            return
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if str(params.get("name") or "") != "env_delete":
+            return
+        payload = _stdio_result_payload(resp_obj)
+        if not payload or not payload.get("ok") or not payload.get("deleted"):
+            return
+        args = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
+        deleted_env = str(payload.get("env") or args.get("env") or "").strip()
+        if deleted_env:
+            gateway.state.reviewers.pop(deleted_env, None)
+
+    async def _require_ui_env(request: Request) -> SandboxEnvConfig | None:
+        # R19: reload disk config first (off-loop, fail-closed): an env
+        # created/deleted by a host CLI after this gateway loaded cfg
+        # must be honoured on the /ui paths too, not just on /mcp.
+        # Reload failure -> None -> callers answer 401, same口径 as
+        # `mcp_post`'s fail-closed reload.
+        if not await _reload_cfg_or_false():
+            return None
+        # Auth path (R17): resolve the verified session's env with
+        # `get_env`, never `ensure_env`. A session bound to an env that
+        # no longer exists in config is rejected (callers answer 401)
+        # instead of silently forging an env reusing default ports.
         c = _get_cfg()
         cookie_tok = request.cookies.get(UI_SESSION_COOKIE, "").strip()
         if cookie_tok:
             sess = oauth.verify_ui_session(c, cookie_tok)
             if sess:
-                return c.ensure_env(sess["env"])
+                env = c.get_env(sess["env"])
+                if env is not None:
+                    return env
         # Allow explicit bearer/header UI session fallback for API tests if provided
         hdr_tok = request.headers.get("X-GhostDesk-UI-Session", "").strip()
         if hdr_tok:
             sess = oauth.verify_ui_session(c, hdr_tok)
             if sess:
-                return c.ensure_env(sess["env"])
+                env = c.get_env(sess["env"])
+                if env is not None:
+                    return env
         return None
 
-    def _authenticate_ws(websocket: WebSocket) -> SandboxEnvConfig | None:
+    async def _authenticate_ws(websocket: WebSocket) -> SandboxEnvConfig | None:
+        # R19: reload first (off-loop, fail-closed -> None -> 4401),
+        # same口径 as `_require_ui_env` / `mcp_post`.
+        if not await _reload_cfg_or_false():
+            return None
+        # Auth path (R17): same `get_env` rejection as `_require_ui_env`;
+        # unknown env -> None -> caller closes with 4401, no forged env.
         c = _get_cfg()
         cookie_tok = (websocket.cookies.get(UI_SESSION_COOKIE) or "").strip()
         if cookie_tok:
             sess = oauth.verify_ui_session(c, cookie_tok)
             if sess:
-                return c.ensure_env(sess["env"])
+                env = c.get_env(sess["env"])
+                if env is not None:
+                    return env
         q_tok = (websocket.query_params.get("token") or "").strip()
         if q_tok:
             sess = oauth.verify_ui_session(c, q_tok)
             if sess:
-                return c.ensure_env(sess["env"])
-            boot_env = oauth.consume_ui_bootstrap_token(c, q_tok)
-            if boot_env:
-                return c.ensure_env(boot_env)
+                env = c.get_env(sess["env"])
+                if env is not None:
+                    return env
+            # R19: peek (no consume) -> confirm env exists -> consume.
+            # The reload above already ran before any token handling, so
+            # a reload failure never burns the bootstrap token here either.
+            boot_env = oauth.peek_ui_bootstrap_token(c, q_tok)
+            if boot_env and c.get_env(boot_env) is not None:
+                consumed_env = oauth.consume_ui_bootstrap_token(c, q_tok)
+                if consumed_env:
+                    return c.get_env(consumed_env)
         return None
 
     # ------------------------------------------------------------------
@@ -393,18 +488,67 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             return _mcp_unauthorized(request, "invalid_token")
 
         env_name = str(tok_info["env"])
+        # R19 bound-env-deadlock escape: `env_list` / `env_select` /
+        # `env_unlock` must stay reachable when the bound env was deleted
+        # or disabled (otherwise an agent can never switch away). Peek at
+        # the body best-effort to learn the tool name BEFORE the bound-env
+        # existence/enabled gate; the Bearer itself is already verified
+        # above, and each exempt handler re-validates its target env.
+        body = await request.body()
+        _parse_failed = object()
+        try:
+            msg_peek: Any = json.loads(body)
+        except Exception:
+            msg_peek = _parse_failed
+        _exempt_tools = ("env_list", "env_select", "env_unlock")
+
+        def _peek_tool_names(payload: Any) -> list[str]:
+            items = payload if isinstance(payload, list) else [payload]
+            names: list[str] = []
+            for item in items:
+                if isinstance(item, dict) and str(item.get("method") or "") == "tools/call":
+                    params = item.get("params") if isinstance(item.get("params"), dict) else {}
+                    names.append(str(params.get("name") or ""))
+            return names
+
+        # R20: a JSON-RPC batch is exempt only when EVERY tools/call in it
+        # is exempt (`all`, not `any`): a mixed batch such as
+        # [env_list, click] must not smuggle a non-exempt call past the
+        # bound-env gate when the bound env is dead / reload failed.
+        # Batches with no tools/call at all (tools/list, notifications)
+        # are never exempt (`bool(names)` guards the vacuous `all([])`).
+        _peeked_names = _peek_tool_names(msg_peek)
+        bound_env_exempt = bool(_peeked_names) and all(
+            n in _exempt_tools for n in _peeked_names
+        )
+        # Refresh disk config before the bound-env check (config.reload
+        # baseline merge semantics): an env created on disk after this
+        # long-lived gateway loaded cfg must not 401 here. Reload failure is
+        # fail-closed with the existing unavailable-env semantics below --
+        # the same 401 `invalid_token` response, never a stale-env allow.
+        try:
+            # `reload()` takes the config flock and parses TOML: run it off
+            # the event loop so a slow/contended reload cannot stall every
+            # other request (R16, same口径 as the daemon health probes).
+            # Failure stays fail-closed 401, unchanged -- except for the
+            # R19 exempt tools, whose handlers reload fail-closed
+            # themselves (`env_select`) or best-effort (`env_list` /
+            # `env_unlock`), so dispatch can still answer structurally.
+            await asyncio.to_thread(c.reload)
+        except Exception:
+            if not bound_env_exempt:
+                return _mcp_unauthorized(request, "invalid_token")
         env = c.get_env(env_name)
         if env is None or not env.enabled:
-            return _mcp_unauthorized(request, "invalid_token")
+            if not bound_env_exempt:
+                return _mcp_unauthorized(request, "invalid_token")
 
-        body = await request.body()
-        try:
-            msg = json.loads(body)
-        except Exception:
+        if msg_peek is _parse_failed:
             return JSONResponse(
                 {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
                 status_code=400,
             )
+        msg = msg_peek
 
         reviewer = _get_reviewer(env_name)
 
@@ -415,6 +559,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                     r = await handle_jsonrpc_message(
                         c, env_name, item, reviewer, client_id=str(tok_info["client_id"])
                     )
+                    _evict_reviewer_on_env_delete(item, r)
                     if r is not None:
                         responses.append(r)
             if not responses:
@@ -434,6 +579,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
         resp_obj = await handle_jsonrpc_message(
             c, env_name, msg, reviewer, client_id=str(tok_info["client_id"])
         )
+        _evict_reviewer_on_env_delete(msg, resp_obj)
         if resp_obj is None:
             return Response(status_code=202)
         return JSONResponse(resp_obj)
@@ -449,8 +595,40 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
         index_path = STATIC_DIR / "index.html"
 
         if q_tok:
-            env_name = oauth.consume_ui_bootstrap_token(c, q_tok)
+            # R19: reload BEFORE any token handling (fail-closed 401
+            # without consuming), then peek (no consume) -> confirm the
+            # bound env exists in the reloaded config -> only then
+            # consume. Order matters for the cold-gateway case: an env
+            # created by a host CLI after this process loaded cfg must
+            # be visible here, and an unknown-env rejection must not
+            # burn the one-time token (it stays redeemable on retry
+            # once the env exists, within its TTL).
+            if not await _reload_cfg_or_false():
+                return HTMLResponse(
+                    _ui_login_html("配置重载失败，请稍后重试；一次性令牌未被消费。"),
+                    status_code=401,
+                )
+            env_name = oauth.peek_ui_bootstrap_token(c, q_tok)
+            if env_name is not None and c.get_env(env_name) is None:
+                # Auth path (R17/R19): bound env missing after reload ->
+                # 401 without consuming (retryable) and without minting
+                # a session for a forged/default-port env.
+                return HTMLResponse(
+                    _ui_login_html("该一次性令牌绑定的环境尚不存在，请确认环境已创建后用同一链接重试。"),
+                    status_code=401,
+                )
             if env_name is not None:
+                consumed_env = oauth.consume_ui_bootstrap_token(c, q_tok)
+                if consumed_env is None:
+                    # Lost a concurrent consume race: fall through to the
+                    # cookie check below (401 invalid/used if no cookie).
+                    if await _require_ui_env(request) is None:
+                        return HTMLResponse(
+                            _ui_login_html("一次性令牌无效或已被使用，请重新运行 ghostdesk ui 生成新链接。"),
+                            status_code=401,
+                        )
+                    return HTMLResponse(index_path.read_text(encoding="utf-8"), status_code=200)
+                env_name = consumed_env
                 sess_tok, ttl = oauth.create_ui_session(c, env_name=env_name)
                 html_text = index_path.read_text(encoding="utf-8")
                 resp = HTMLResponse(html_text, status_code=200)
@@ -466,13 +644,13 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 return resp
 
             # Token invalid/already consumed: fall through only if valid cookie already exists
-            if _require_ui_env(request) is None:
+            if await _require_ui_env(request) is None:
                 return HTMLResponse(
                     _ui_login_html("一次性令牌无效或已被使用，请重新运行 ghostdesk ui 生成新链接。"),
                     status_code=401,
                 )
 
-        if _require_ui_env(request) is None:
+        if await _require_ui_env(request) is None:
             return HTMLResponse(_ui_login_html(), status_code=401)
 
         return HTMLResponse(index_path.read_text(encoding="utf-8"), status_code=200)
@@ -509,7 +687,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
     @gateway.websocket("/ws/vnc")
     async def ws_vnc_bridge(websocket: WebSocket) -> None:
         """Zero-websockify raw binary RFB <-> WebSocket bridge with on-demand `wayvnc` acquire/release."""
-        env = _authenticate_ws(websocket)
+        env = await _authenticate_ws(websocket)
         if env is None:
             await websocket.close(code=4401)
             return
@@ -611,7 +789,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
     @gateway.websocket("/ws/events")
     async def ws_events_relay(websocket: WebSocket) -> None:
         """Authenticated real-time event stream relay from sandbox daemon `/ws/events` to Web Console."""
-        env = _authenticate_ws(websocket)
+        env = await _authenticate_ws(websocket)
         if env is None:
             await websocket.close(code=4401)
             return
@@ -668,7 +846,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                         {
                             "type": "daemon_status",
                             "daemon_online": False,
-                            "detail": str(exc)[:200],
+                            "detail": _scrub_error_text(str(exc), env.daemon_token)[:200],
                         }
                     )
                     try:
@@ -688,11 +866,18 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
     # ------------------------------------------------------------------
 
     def _ui_unauthorized() -> JSONResponse:
-        return JSONResponse({"error": "unauthorized_ui_session"}, status_code=401)
+        return JSONResponse(
+            {
+                "error": "unauthorized_ui_session",
+                "hint": "Run `ghostdesk ui` on host to get one-time URL, or paste bootstrap token; "
+                "bootstrap URL token expires in 600s but session cookie lasts 12h.",
+            },
+            status_code=401,
+        )
 
     @gateway.get("/api/ui/state")
     async def api_ui_state(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         try:
@@ -715,13 +900,13 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                     "control_mode": "standalone",
                     "screen_size": [int(x) for x in env.resolution.split("x")],
                     "resolution": env.resolution,
-                    "error": str(exc),
+                    "error": _scrub_error_text(str(exc), env.daemon_token),
                 }
             )
 
     @gateway.post("/api/ui/control")
     async def api_ui_control(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         body = await request.json()
@@ -738,9 +923,6 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
         if mode is None:
             return JSONResponse({"error": f"Invalid control mode: {raw_mode!r}"}, status_code=400)
 
-        if mode in ("ai_auto", "standalone"):
-            _get_reviewer(env.name).clear_injection_alert()
-
         try:
             res = await _daemon_request(
                 env,
@@ -749,13 +931,17 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 {"mode": mode, "reason": str(body.get("reason") or "")},
                 timeout=5.0,
             )
+            # Only clear host-side lock/injection state after the daemon
+            # actually accepted the mode switch; on failure keep it latched.
+            if mode in ("ai_auto", "standalone") and "_http_error" not in res:
+                _get_reviewer(env.name).clear_injection_alert()
             return JSONResponse({"ok": "_http_error" not in res, "control_mode": mode, **res})
         except Exception as exc:
-            return JSONResponse({"ok": False, "control_mode": mode, "error": str(exc)}, status_code=502)
+            return JSONResponse({"ok": False, "control_mode": mode, "error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.post("/api/ui/chinese_input")
     async def api_ui_chinese_input(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         body = await request.json()
@@ -772,24 +958,69 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
         }
         try:
             res = await _daemon_request(env, "POST", "/act/type", payload, timeout=20.0)
-            return JSONResponse(res, status_code=502 if "_http_error" in res else 200)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error_code": "daemon_unreachable",
+                    "error": _scrub_error_text(str(exc), env.daemon_token),
+                },
+                status_code=502,
+            )
+        # R18: a daemon-side refusal (lock period: `ok=False` +
+        # `needs_human`, e.g. error_code `desktop_locked`) must NOT be
+        # relayed as HTTP 200 -- the frontend clears its input box and
+        # toasts success on any 2xx, silently discarding the user's
+        # text exactly in the takeover scenario this panel serves.
+        # Surface a structured non-2xx failure instead; only an actual
+        # injection earns 200.
+        if (
+            "_http_error" in res
+            or res.get("ok") is False
+            or res.get("needs_human") is True
+            or res.get("status") == "needs_human"
+        ):
+            needs_human = (
+                bool(res.get("needs_human"))
+                or res.get("status") == "needs_human"
+                or res.get("error_code") in ("needs_human", "desktop_locked")
+            )
+            error_code = str(
+                res.get("error_code") or ("needs_human" if needs_human else "daemon_error")
+            )
+            reason = _scrub_error_text(
+                str(res.get("error") or res.get("reason") or ""), env.daemon_token
+            )
+            guidance = "接管期间请用 noVNC 键盘直接输入"
+            body: dict[str, Any] = {
+                **res,
+                "ok": False,
+                "error_code": error_code,
+                "needs_human": needs_human,
+                "error": (
+                    f"中文输入未注入{': ' + reason if reason else ''}；{guidance}。"
+                ),
+                "hint": guidance,
+            }
+            return JSONResponse(
+                body, status_code=502 if "_http_error" in res else 409
+            )
+        return JSONResponse(res, status_code=200)
 
     @gateway.get("/api/ui/clipboard")
     async def api_ui_clipboard_get(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         try:
             res = await _daemon_request(env, "GET", "/desktop/clipboard", timeout=5.0)
             return JSONResponse(res, status_code=502 if "_http_error" in res else 200)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.post("/api/ui/clipboard")
     async def api_ui_clipboard_set(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         body = await request.json()
@@ -803,11 +1034,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             )
             return JSONResponse(res, status_code=502 if "_http_error" in res else 200)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.post("/api/ui/resolution")
     async def api_ui_resolution(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         body = await request.json()
@@ -817,7 +1048,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 {"error": f"Unsupported resolution preset {res_str!r}; expected {VALID_RESOLUTION_PRESETS}"},
                 status_code=400,
             )
-        env.resolution = res_str
+        env_name = env.name
         try:
             res = await _daemon_request(
                 env,
@@ -826,13 +1057,71 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 {"action": "resolution", "resolution": res_str},
                 timeout=10.0,
             )
-            return JSONResponse({"ok": "_http_error" not in res, "resolution": res_str, **res})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error_code": "daemon_unreachable",
+                    "resolution": env.resolution,
+                    "error": _scrub_error_text(str(exc), env.daemon_token),
+                },
+                status_code=502,
+            )
+        # R18: daemon/gateway failure must never read as success --
+        # answer a structured non-2xx `ok:false` (and persist nothing)
+        # instead of the old always-200 `ok` echo.
+        if "_http_error" in res or res.get("ok") is False:
+            error_code = str(
+                res.get("error_code")
+                or res.get("error")
+                or "daemon_error"
+            )
+            return JSONResponse(
+                {
+                    **res,
+                    "ok": False,
+                    "error_code": _scrub_error_text(error_code, env.daemon_token),
+                    "resolution": env.resolution,
+                },
+                status_code=502,
+            )
+        # Daemon accepted the switch: persist it explicitly. The write
+        # runs reload-merge -> set -> save inside `cfg.locked()`, so
+        # (a) landing on disk is the intended, documented behaviour
+        # (the preset survives a gateway restart) rather than a later
+        # unrelated save() accidentally flushing a bare in-memory
+        # mutation, (b) a concurrent external edit to the same env /
+        # field is reload-merged under the lock instead of being
+        # silently overwritten or tearing against the reload that
+        # swaps env objects (concurrent writers serialise on lock
+        # order; same-field double writes are last-in-lock-wins).
+        try:
+            cfg = _get_cfg()
+            with cfg.locked():
+                cfg.reload()
+                target = cfg.get_env(env_name)
+                if target is None:
+                    return JSONResponse(
+                        {"ok": False, "error_code": "unknown_env", "resolution": res_str},
+                        status_code=409,
+                    )
+                target.resolution = res_str
+                cfg.save()
+        except Exception as exc:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "error_code": "config_save_failed",
+                    "resolution": res_str,
+                    "error": _scrub_error_text(str(exc), env.daemon_token),
+                },
+                status_code=500,
+            )
+        return JSONResponse({**res, "ok": True, "resolution": res_str})
 
     @gateway.post("/api/ui/chrome")
     async def api_ui_chrome(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         body = await request.json() if (await request.body()) else {}
@@ -863,11 +1152,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             )
             return JSONResponse({"action": "start", **res})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.post("/api/ui/terminal")
     async def api_ui_terminal(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         try:
@@ -880,11 +1169,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             )
             return JSONResponse(res, status_code=502 if "_http_error" in res else 200)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.post("/api/ui/observe_overlay")
     async def api_ui_observe_overlay(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         body = await request.json() if (await request.body()) else {}
@@ -897,7 +1186,9 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                     "mode": str(body.get("mode") or "auto"),
                     "include_screenshot": False,
                     "som": False,
-                    "max_elements": int(body.get("max_elements") or 120),
+                    "max_elements": int(body["max_elements"])
+                    if body.get("max_elements") is not None
+                    else 120,
                 },
                 timeout=15.0,
             )
@@ -912,11 +1203,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 }
             )
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.get("/api/ui/screenshot")
     async def api_ui_screenshot(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         som = request.query_params.get("som", "0") in ("1", "true", "yes")
@@ -941,11 +1232,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 headers={"Content-Disposition": 'attachment; filename="ghostdesk-screenshot.png"'},
             )
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     @gateway.get("/api/ui/files")
     async def api_ui_files_get(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         c = _get_cfg()
@@ -964,7 +1255,14 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 return JSONResponse({"error": rev.reason}, status_code=403)
             ws_dir = env.workspace_dir or c.workspace_dir
             if ws_dir is not None and (ws_dir / box / safe_name).is_file():
-                target = (ws_dir / box / safe_name).resolve()
+                # `box` is allow-listed above and `safe_name` has no directory
+                # components, but a symlink inside the workspace can still
+                # point at a host file: only serve the file when the fully
+                # resolved path stays inside the resolved workspace dir.
+                # The 403 body is deliberately generic (no target path leak).
+                target = _resolved_within(ws_dir, ws_dir / box / safe_name)
+                if target is None:
+                    return JSONResponse({"error": "forbidden"}, status_code=403)
                 return FileResponse(
                     target,
                     filename=safe_name,
@@ -986,7 +1284,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                     headers={"Content-Disposition": f'attachment; filename="{safe_name}"'},
                 )
             except Exception as exc:
-                return JSONResponse({"error": str(exc)}, status_code=502)
+                return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
         # List both /workspace/uploads and /workspace/downloads
         try:
@@ -994,11 +1292,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             dl_list = _host_stage_file(env, c, {"action": "list", "box": "downloads"})["files"]
             return JSONResponse({"uploads": up_list, "downloads": dl_list})
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=500)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=500)
 
     @gateway.post("/api/ui/files")
     async def api_ui_files_upload(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         c = _get_cfg()
@@ -1031,11 +1329,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             )
             return JSONResponse(res)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=400)
 
     @gateway.delete("/api/ui/files")
     async def api_ui_files_delete(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         c = _get_cfg()
@@ -1047,11 +1345,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
             res = _host_stage_file(env, c, {"action": "delete", "box": box, "filename": filename})
             return JSONResponse(res)
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=400)
 
     @gateway.get("/api/ui/traces")
     async def api_ui_traces(request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         try:
@@ -1069,7 +1367,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
 
     @gateway.get("/api/ui/recordings/{name}")
     async def api_ui_recording(name: str, request: Request) -> Response:
-        env = _require_ui_env(request)
+        env = await _require_ui_env(request)
         if env is None:
             return _ui_unauthorized()
         safe_name = Path(name).name
@@ -1080,6 +1378,11 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
         if ws_dir is not None:
             local_mp4 = (ws_dir / "traces" / safe_name).resolve()
             if local_mp4.is_file():
+                # Same symlink-escape guard as the files endpoint: refuse
+                # (generic 403, no daemon fallback) when the resolved
+                # recording leaves the workspace.
+                if _resolved_within(ws_dir, local_mp4) is None:
+                    return JSONResponse({"error": "forbidden"}, status_code=403)
                 return FileResponse(local_mp4, media_type="video/mp4", filename=safe_name)
 
         try:
@@ -1092,12 +1395,25 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
                 return JSONResponse({"error": "recording not found"}, status_code=404)
             return Response(content=resp.content, media_type="video/mp4")
         except Exception as exc:
-            return JSONResponse({"error": str(exc)}, status_code=502)
+            return JSONResponse({"error": _scrub_error_text(str(exc), env.daemon_token)}, status_code=502)
 
     return gateway
 
 
-app = create_gateway_app()
+def __getattr__(name: str) -> Any:
+    """Lazily create the module-level `app` on first access (PEP 562).
+
+    Importing this module must stay side-effect free (no `load_config` /
+    `ensure_dirs`), so `ghostdesk --help` and other importers never touch
+    host state; server entrypoints either call `create_gateway_app(cfg)`
+    directly (the CLI does) or resolve `gateway:app` through uvicorn,
+    which triggers this hook exactly once and caches the instance.
+    """
+    if name == "app":
+        app_obj = create_gateway_app()
+        globals()["app"] = app_obj
+        return app_obj
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 create_app = create_gateway_app

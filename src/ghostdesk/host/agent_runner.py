@@ -23,6 +23,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import time
 from typing import Any, Callable
 
@@ -70,6 +71,149 @@ def mcp_tool_to_openai_tool(mcp_tool: dict[str, Any]) -> dict[str, Any]:
             "parameters": raw_schema,
         },
     }
+
+
+_SENSITIVE_TRANSCRIPT_KEYS = frozenset(
+    {
+        "lock_token",
+        "access_token",
+        "claim_token",
+        "refresh_token",
+        "client_secret",
+        "daemon_token",
+        "id_token",
+        "token",
+        "bearer_token",
+        "api_key",
+    }
+)
+
+# R19 diagnostic whitelist: env_locked/lock diagnostics an operator
+# needs in transcripts (`locked_by` view incl. `purpose`/`expires_at`,
+# plus `error_code`/`hint`) are never credential keys and must survive
+# redaction intact; only token-class key values are redacted. Guarded
+# explicitly in both the dict branch and the string sweep below so a
+# diagnostic key can never be swallowed by the generic `token` shapes.
+_DIAGNOSTIC_TRANSCRIPT_KEYS = frozenset(
+    {"locked_by", "purpose", "expires_at", "error_code", "hint"}
+)
+
+# Aligned with `mcp_tools._TOKEN_SHAPE_RE` (plus this module's extra
+# transcript keys): one pattern covering the three string shapes a
+# credential can take in recorded text -- double-quoted JSON keys
+# (``"lock_token":"v"``), single-quoted Python-repr keys
+# (``'lock_token': 'v'``), and bare ``key=value`` / ``key="v"`` pairs.
+_SENSITIVE_STRING_RE = re.compile(
+    r"(?i)\b(lock_token|access_token|claim_token|refresh_token|client_secret"
+    r"|daemon_token|id_token|bearer_token|api_key|token)"
+    r"\b[\"']?\s*[:=]\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"',}\]]+)"
+)
+
+
+def _collect_sensitive_values(value: Any) -> set[str]:
+    """Collect known credential plaintext values present in a structure.
+
+    Mirrors `mcp_tools._sensitive_arg_values` scope: values stored
+    under sensitive dict keys anywhere in the (possibly nested /
+    JSON-string-embedded) structure. Used so a bare occurrence of a
+    known token value in an unrelated string field (no `key=` prefix
+    for the shape sweep to match) is still scrubbed. Very short
+    values (<4 chars) are skipped so a placeholder-ish value cannot
+    mangle ordinary prose one character at a time; keyed shapes are
+    swept by `_SENSITIVE_STRING_RE` regardless of value length.
+    """
+    out: set[str] = set()
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if (
+                isinstance(k, str)
+                and k.lower() in _SENSITIVE_TRANSCRIPT_KEYS
+                and isinstance(v, str)
+                and len(v) >= 4
+                and v != "***"
+            ):
+                out.add(v)
+            out |= _collect_sensitive_values(v)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            out |= _collect_sensitive_values(item)
+    elif isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                out |= _collect_sensitive_values(parsed)
+    return out
+
+
+def redact_sensitive_data(value: Any, _known_values: Any = None) -> Any:
+    """Recursively redact credential values for transcript persistence (R16/R18).
+
+    Dict keys naming a credential (`lock_token`, `access_token`,
+    `claim_token`, `refresh_token`, `daemon_token`, ...) get ``***``
+    regardless of nesting depth; string values that are themselves
+    JSON documents are parsed, redacted and re-serialized so a tool
+    response recorded as text (e.g. an `env_select` success payload
+    carrying `lock_token`/`access_token`) cannot leak plaintext
+    tokens into a transcript file either, and plain strings get a
+    three-shape key-pattern sweep aligned with `mcp_tools` (double-
+    quoted ``"lock_token":"..."``, single-quoted repr
+    ``'lock_token': '...'``, bare ``lock_token=...`` /
+    ``lock_token="..."``), plus an exact-value sweep for bare
+    occurrences of credential values known in scope from sensitive
+    dict keys elsewhere in the same structure. All other fields pass
+    through untouched. Returns a redacted deep copy; the input is
+    never mutated.
+
+    R19 diagnostic whitelist: `locked_by`/`purpose`/`expires_at`/
+    `error_code`/`hint` values are diagnostics, not credentials --
+    they are preserved (the bare known-value sweep is skipped inside
+    them) so an `env_locked` transcript retains its lock-owner/purpose/
+    expiry diagnosis, while token-class keys nested anywhere still
+    redact by key and `key=value` shapes still sweep.
+    """
+    if _known_values is None:
+        _known_values = frozenset(_collect_sensitive_values(value))
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and k.lower() in _DIAGNOSTIC_TRANSCRIPT_KEYS:
+                # R19: diagnostic keys (`locked_by`/`purpose`/`expires_at`/
+                # `error_code`/`hint`) are preserved verbatim -- skip the
+                # bare known-value sweep inside them so env_locked
+                # diagnostics survive; token-class keys nested inside
+                # still redact by key, and `key=value` shapes still sweep.
+                out[k] = redact_sensitive_data(v, frozenset())
+            elif isinstance(k, str) and k.lower() in _SENSITIVE_TRANSCRIPT_KEYS:
+                out[k] = "***"
+            else:
+                out[k] = redact_sensitive_data(v, _known_values)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [redact_sensitive_data(v, _known_values) for v in value]
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                parsed = json.loads(stripped)
+            except Exception:
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                return json.dumps(
+                    redact_sensitive_data(parsed, _known_values),
+                    ensure_ascii=False,
+                )
+        scrubbed = value
+        for known in sorted(_known_values, key=len, reverse=True):
+            if known:
+                scrubbed = scrubbed.replace(known, "***")
+        return _SENSITIVE_STRING_RE.sub(
+            lambda m: f"{m.group(1)}=***", scrubbed
+        )
+    return value
 
 
 def prune_multimodal_messages(
@@ -151,6 +295,13 @@ class GhostDeskMCPClient:
         self.protocol_version: str = "2025-06-18"
         self._rpc_id: int = 0
         self._http: httpx.AsyncClient | None = None
+        # Env-scoped re-auth: when a target env was selected via env_select,
+        # an expired Bearer must be renewed by re-running env_select for
+        # that env (runner-supplied callback), never by silently falling
+        # back to the home-env token `authenticate()` returns.
+        self.target_env: str = ""
+        self._reauth_callback: Callable[[], Any] | None = None
+        self._reauth_in_progress: bool = False
 
     async def __aenter__(self) -> GhostDeskMCPClient:
         await self._ensure_http()
@@ -192,15 +343,27 @@ class GhostDeskMCPClient:
         data = resp.json()
         token = str(data.get("access_token") or "").strip()
         if not token:
-            raise RuntimeError(f"OAuth 2.1 token response missing access_token: {data!r}")
+            # R18: field-level error only -- never repr the whole data
+            # object, whose single-quoted repr shape would carry any
+            # other credential fields (e.g. a stray refresh token) in
+            # plaintext into caller logs/transcripts.
+            raise RuntimeError("OAuth 2.1 token response missing access_token field")
         ttl = int(data.get("expires_in") or 3600)
         self.access_token = token
         self.token_expires_at = time.time() + max(30, ttl - 30)
         return data
 
+    async def _refresh_token(self) -> str:
+        """Renew the Bearer, preserving target-env scoping when one was selected."""
+        if self._reauth_callback is not None and self.target_env and not self._reauth_in_progress:
+            await self._reauth_callback()
+        else:
+            await self.authenticate()
+        return self.access_token
+
     async def _ensure_token(self) -> str:
         if not self.access_token or time.time() >= self.token_expires_at:
-            await self.authenticate()
+            await self._refresh_token()
         return self.access_token
 
     async def _rpc(
@@ -226,8 +389,9 @@ class GhostDeskMCPClient:
         }
         resp = await http.post(f"{self.gateway_url}/mcp", json=payload, headers=headers)
         if resp.status_code == 401:
-            # Refresh expired/rotated Bearer token once
-            await self.authenticate()
+            # Refresh expired/rotated Bearer token once (env-scoped if a
+            # target env lock was engaged; never silently drift to home env)
+            await self._refresh_token()
             headers["Authorization"] = f"Bearer {self.access_token}"
             resp = await http.post(f"{self.gateway_url}/mcp", json=payload, headers=headers)
 
@@ -334,6 +498,10 @@ class GhostDeskAgentRunner:
         transcript_path: str | Path | None = None,
         image_output_dir: str | Path | None = None,
         on_image: ImageHook | None = None,
+        env_name: str = "default",
+        agent_name: str = "ghostdesk-agent-runner",
+        purpose: str = "",
+        lock_ttl: int = 86400,
     ) -> None:
         self.gateway_url = gateway_url.rstrip("/")
         self.llm_base_url = llm_base_url.rstrip("/")
@@ -349,6 +517,11 @@ class GhostDeskAgentRunner:
         self.transcript_path = Path(transcript_path) if transcript_path else None
         self.image_output_dir = Path(image_output_dir) if image_output_dir else None
         self.on_image = on_image
+        self.env_name = env_name
+        self.agent_name = agent_name
+        self.purpose = purpose
+        self.lock_ttl = int(lock_ttl)
+        self._active_lock_token: str = ""
 
         self.mcp = GhostDeskMCPClient(
             gateway_url=self.gateway_url,
@@ -357,6 +530,11 @@ class GhostDeskAgentRunner:
             timeout_sec=mcp_timeout_sec,
             user_agent=self.user_agent,
         )
+        self._last_purpose: str = ""
+        # Token expiry must re-run env_select for the target env (renewing
+        # the lock) instead of drifting back to the home-env Bearer token.
+        self.mcp.target_env = self.env_name
+        self.mcp._reauth_callback = self._reauth_target_env
 
     async def aclose(self) -> None:
         await self.mcp.aclose()
@@ -442,13 +620,189 @@ class GhostDeskAgentRunner:
             return
         self.transcript_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.transcript_path.with_suffix(self.transcript_path.suffix + ".tmp")
+        # R16: transcripts are persisted audit files shared for debugging;
+        # credential values (lock/access/claim/refresh tokens in tool
+        # arguments and in recorded tool-response text, including
+        # successful env_select responses) are redacted recursively
+        # before landing on disk. In-memory state is untouched.
         tmp.write_text(
-            json.dumps(result.to_dict(), ensure_ascii=False, indent=2) + "\n",
+            json.dumps(redact_sensitive_data(result.to_dict()), ensure_ascii=False, indent=2) + "\n",
             encoding="utf-8",
         )
         tmp.replace(self.transcript_path)
 
+    async def _reauth_target_env(self) -> None:
+        """Renew an expired env-scoped Bearer by re-running env_select(target).
+
+        `client_credentials` only yields the client's home-env token, which
+        passes the gateway auth gate but operates on the wrong env; so fetch
+        that first purely as a gate pass, then immediately env_select the
+        target env (renewing the lock with the known lock_token) to obtain
+        the correctly scoped Bearer. Any failure (e.g. lock taken over)
+        raises instead of silently continuing on the home-env token.
+        """
+        if getattr(self.mcp, "_reauth_in_progress", False):
+            raise RuntimeError("env token re-authentication already in progress")
+        self.mcp._reauth_in_progress = True
+        try:
+            authenticate = getattr(self.mcp, "authenticate", None)
+            if callable(authenticate):
+                await authenticate()
+            await self._engage_env_lock(
+                self._last_purpose or self.purpose or "agent-run: re-auth",
+                _lock_token=self._active_lock_token or None,
+            )
+        except RuntimeError as exc:
+            # R16: never propagate the raw env_select response/transport
+            # body in the exception text -- error bodies and malformed
+            # success payloads can carry lock/access token plaintext.
+            # Surface only the target env name and, when the underlying
+            # error named one, its HTTP status code.
+            status_match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
+            detail = (
+                f"env_select re-authentication failed for env {self.env_name!r}"
+                + (f" (HTTP {status_match.group(1)})" if status_match else "")
+            )
+            # Preserve only the fixed failure *category* wording from
+            # the sanitized `_engage_env_lock` messages -- never any
+            # response text the underlying error may have carried.
+            for _category in (
+                "refusing silent env drift",
+                "unparsable payload",
+                "did not return access/lock tokens",
+            ):
+                if _category in str(exc):
+                    detail += f"; {_category}"
+                    break
+            raise RuntimeError(detail) from None
+        finally:
+            self.mcp._reauth_in_progress = False
+
+    async def _engage_env_lock(
+        self, task_prompt: str, *, _lock_token: str | None = None
+    ) -> None:
+        """Take the exclusive env lock via MCP `env_select` before any agent action."""
+        purpose = (self.purpose or f"agent-run: {task_prompt}").strip()[:300]
+        self._last_purpose = purpose
+        select_args: dict[str, Any] = {
+            "env": self.env_name,
+            "agent_name": self.agent_name[:120],
+            "purpose": purpose,
+            "lock_ttl": int(self.lock_ttl),
+            "start_if_down": True,
+        }
+        if _lock_token:
+            select_args["lock_token"] = _lock_token
+        try:
+            res = await self.mcp.call_tool("env_select", select_args)
+        except RuntimeError as exc:
+            # Transport-layer RuntimeErrors from the MCP client embed the
+            # raw response body; re-raise with only status/env (R16).
+            status_match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
+            suffix = f" (HTTP {status_match.group(1)})" if status_match else ""
+            raise RuntimeError(
+                f"env_select failed to acquire env lock for env {self.env_name!r}{suffix}"
+            ) from None
+        text = "\n".join(
+            str(block.get("text") or "")
+            for block in (res.get("content") or [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        )
+        # R16: the raw env_select response text must never be spliced
+        # into exception messages -- error payloads may echo credentials
+        # and malformed "success" payloads literally contain the freshly
+        # issued access/lock tokens. Errors carry only the env name
+        # (and, at the `_reauth_target_env` layer, an HTTP status code).
+        if res.get("isError"):
+            status = res.get("status_code") or res.get("status") or res.get("_http_status")
+            suffix = f" (HTTP {status})" if isinstance(status, int) and status else ""
+            raise RuntimeError(
+                f"env_select failed to acquire env lock for env {self.env_name!r}{suffix}"
+            )
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            raise RuntimeError(
+                f"env_select returned unparsable payload for env {self.env_name!r}"
+            ) from None
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                f"env_select returned unparsable payload for env {self.env_name!r}"
+            )
+        payload_env = str(data.get("env") or "")
+        if payload_env and payload_env != self.env_name:
+            raise RuntimeError(
+                f"env_select returned a token scoped to env {payload_env!r}, expected "
+                f"target env {self.env_name!r}; refusing silent env drift"
+            )
+        token = str(data.get("access_token") or "")
+        lock_token = str(data.get("lock_token") or "")
+        # Record the lock as soon as it is known so a malformed success payload still unlocks.
+        self._active_lock_token = lock_token
+        if not token or not lock_token:
+            raise RuntimeError(
+                f"env_select did not return access/lock tokens for env {self.env_name!r}"
+            )
+        self.mcp.access_token = token
+        self.mcp.token_expires_at = time.time() + max(
+            30, int(data.get("expires_in") or 3600) - 30
+        )
+
+    async def _ensure_target_token_fresh(self) -> None:
+        """Re-engage the target env when the env-scoped Bearer has expired.
+
+        Runner-level belt-and-suspenders alongside the MCP client's own
+        `_refresh_token` callback (which a replaced/stub client may bypass):
+        never let a tool call silently fall back to a home-env token.
+        """
+        if not self._active_lock_token or not self.env_name:
+            return
+        token = str(getattr(self.mcp, "access_token", "") or "")
+        expires_at = float(getattr(self.mcp, "token_expires_at", 0) or 0)
+        if not token or time.time() >= expires_at:
+            await self._reauth_target_env()
+
+    async def _release_env_lock(self) -> None:
+        """Best-effort unlock: never mask the primary run result/error.
+
+        The active lock token is cleared ONLY after `env_unlock` succeeds:
+        if the Bearer has expired, the unlock call's 401 re-auth path
+        (`_reauth_target_env` -> `env_select` renewal) still needs the
+        current `_active_lock_token` to renew instead of deadlocking on
+        our own lock. On failure/exception the token is retained (with a
+        warning) so a later retry can release the lock.
+        """
+        token = self._active_lock_token
+        if not token:
+            return
+        try:
+            res = await self.mcp.call_tool(
+                "env_unlock", {"env": self.env_name, "lock_token": token}
+            )
+        except Exception as exc:  # noqa: BLE001 - best effort only
+            logger.warning(
+                "Failed to release env lock for %s: %s; retaining lock token for retry",
+                self.env_name,
+                exc,
+            )
+            return
+        if isinstance(res, dict) and res.get("isError"):
+            logger.warning(
+                "env_unlock for %s returned an error response; retaining lock token for retry",
+                self.env_name,
+            )
+            return
+        self._active_lock_token = ""
+
     async def run(self, task_prompt: str) -> AgentRunResult:
+        """Acquire the env lock, run the loop, and always attempt to release it."""
+        self._active_lock_token = ""
+        try:
+            return await self._run_impl(task_prompt)
+        finally:
+            await self._release_env_lock()
+
+    async def _run_impl(self, task_prompt: str) -> AgentRunResult:
         """Authenticate via OAuth 2.1, discover MCP tools, and execute the autonomous VLM loop."""
         t_start = time.time()
         if self.image_output_dir is not None:
@@ -457,6 +811,7 @@ class GhostDeskAgentRunner:
         oauth_resp = await self.mcp.authenticate()
         server_info = await self.mcp.initialize()
         mcp_tools = await self.mcp.list_tools()
+        await self._engage_env_lock(task_prompt)
         openai_tools = [mcp_tool_to_openai_tool(t) for t in mcp_tools]
 
         result = AgentRunResult(
@@ -587,6 +942,7 @@ class GhostDeskAgentRunner:
                         text_parts.append(json.dumps({"error": parse_err}, ensure_ascii=False))
                     else:
                         try:
+                            await self._ensure_target_token_fresh()
                             mcp_res = await self.mcp.call_tool(t_name, t_args)
                             is_error = bool(mcp_res.get("isError", False))
                             for block in mcp_res.get("content") or []:
@@ -702,6 +1058,19 @@ class GhostDeskAgentRunner:
 
 
 async def _cli_async(args: argparse.Namespace) -> int:
+    # Pure-whitespace values count as omitted (strip before judging), matching
+    # the main CLI (host/cli.py agent-run). Fallbacks keep this standalone
+    # entry point's existing defaults so omitted and whitespace-only behave
+    # identically: env -> "default", agent_name -> "ghostdesk-agent-runner"
+    # (parser/runner default; the main CLI uses its "cli-agent-run" label),
+    # purpose -> "" (the runner then derives "agent-run: <prompt>" at lock
+    # time in `_engage_env_lock`).
+    env_name = str(getattr(args, "env", "default") or "").strip() or "default"
+    agent_name = (
+        str(getattr(args, "agent_name", "ghostdesk-agent-runner") or "").strip()
+        or "ghostdesk-agent-runner"
+    )
+    purpose = str(getattr(args, "purpose", "") or "").strip()
     runner = GhostDeskAgentRunner(
         gateway_url=args.gateway_url,
         client_id=args.client_id,
@@ -713,6 +1082,10 @@ async def _cli_async(args: argparse.Namespace) -> int:
         max_images_in_context=args.max_images,
         transcript_path=args.transcript,
         image_output_dir=args.image_dir,
+        env_name=env_name,
+        agent_name=agent_name,
+        purpose=purpose,
+        lock_ttl=int(getattr(args, "lock_ttl", 86400) or 86400),
     )
     try:
         res = await runner.run(args.prompt)
@@ -734,6 +1107,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default="qwen", help="Multimodal VLM model ID (default: qwen)")
     parser.add_argument("--max-steps", type=int, default=28, help="Max autonomous tool-calling turns")
     parser.add_argument("--max-images", type=int, default=2, help="Max recent screenshots kept in VLM context")
+    parser.add_argument("--env", default="default", help="Target sandbox environment to lock and operate on (default: default)")
+    parser.add_argument("--agent-name", default="ghostdesk-agent-runner", help="Stable agent identity recorded on the env lock")
+    parser.add_argument("--purpose", default="", help="Human-readable lock purpose (defaults to the task prompt)")
+    parser.add_argument("--lock-ttl", type=int, default=86400, help="Env lock lifetime in seconds (default: 86400)")
     parser.add_argument("--transcript", default=None, help="Optional output path for JSON execution transcript")
     parser.add_argument("--image-dir", default=None, help="Optional directory to archive captured PNG screenshots")
     parser.add_argument("--prompt", required=True, help="User task prompt for the agent")
