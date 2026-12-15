@@ -3052,6 +3052,104 @@ def test_redact_bare_known_value_and_normal_fields_intact() -> None:
     # Input never mutated.
     assert structure["arguments"]["lock_token"] == "KNOWNBARESECRET10"
 
+def test_oauth_error_body_is_redacted_before_raising(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R27: an OAuth error body must not leak its token fields into the exception."""
+
+    class _Resp:
+        status_code = 400
+        text = json.dumps(
+            {
+                "error": "invalid_client",
+                "client_secret": "OAUTHSECRETLEAK1",
+                "access_token": "OAUTHACCESSLEAK2",
+            }
+        )
+
+    class _Http:
+        async def post(self, *args: Any, **kwargs: Any) -> _Resp:
+            return _Resp()
+
+    client = GhostDeskMCPClient(
+        gateway_url="http://127.0.0.1:9",
+        client_id="cid",
+        client_secret="OAUTHSECRETLEAK1",
+    )
+
+    async def _ensure_http() -> _Http:
+        return _Http()
+
+    monkeypatch.setattr(client, "_ensure_http", _ensure_http)
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(client.authenticate())
+    msg = str(exc_info.value)
+    assert "OAUTHSECRETLEAK1" not in msg
+    assert "OAUTHACCESSLEAK2" not in msg
+    assert "***" in msg
+    assert "HTTP 400" in msg
+
+def test_mcp_http_error_body_is_redacted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R27: a non-2xx MCP response body must not leak token shapes into the exception."""
+
+    class _Resp:
+        status_code = 500
+        text = 'gateway exploded: access_token="MCPACCESSLEAK3" retry'
+
+    class _Http:
+        async def post(self, *args: Any, **kwargs: Any) -> _Resp:
+            return _Resp()
+
+    client = GhostDeskMCPClient(
+        gateway_url="http://127.0.0.1:9", client_id="cid", client_secret="secret"
+    )
+
+    async def _ensure_http() -> _Http:
+        return _Http()
+
+    async def _ensure_token() -> str:
+        return "tok"
+
+    monkeypatch.setattr(client, "_ensure_http", _ensure_http)
+    monkeypatch.setattr(client, "_ensure_token", _ensure_token)
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(client._rpc("tools/call", {"name": "observe"}))
+    msg = str(exc_info.value)
+    assert "MCPACCESSLEAK3" not in msg
+    assert "***" in msg
+    assert "HTTP 500" in msg
+
+def test_llm_api_error_body_is_redacted() -> None:
+    """R27: a non-2xx LLM HTTP body must not echo the API key into the exception."""
+    runner = GhostDeskAgentRunner(
+        gateway_url="http://127.0.0.1:9",
+        client_id="cid",
+        client_secret="secret",
+        llm_base_url="http://127.0.0.1:9/v1",
+        llm_api_key="LLMKEYLEAK4",
+        model="m",
+    )
+
+    class _Resp:
+        status_code = 400
+        text = "bad request: api_key=LLMKEYLEAK4 rejected"
+
+    class _Http:
+        async def post(self, *args: Any, **kwargs: Any) -> _Resp:
+            return _Resp()
+
+    async def _call() -> Any:
+        return await runner._call_chat_completions(_Http(), [], [], max_retries=1)
+
+    with pytest.raises(RuntimeError) as exc_info:
+        asyncio.run(_call())
+    msg = str(exc_info.value)
+    assert "LLMKEYLEAK4" not in msg
+    assert "***" in msg
+    assert "HTTP 400" in msg
+
 def test_transcript_flush_all_shapes_zero_hits(tmp_path: Path) -> None:
     transcript_path = tmp_path / "transcript.json"
     runner = GhostDeskAgentRunner(

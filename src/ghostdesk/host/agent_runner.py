@@ -303,6 +303,12 @@ class GhostDeskMCPClient:
         self._reauth_callback: Callable[[], Any] | None = None
         self._reauth_in_progress: bool = False
 
+    def _secret_values(self) -> frozenset[str]:
+        """Known credential literals for the exact-value scrub in `redact_sensitive_data`."""
+        return frozenset(
+            v for v in (self.client_secret, self.access_token) if isinstance(v, str) and v
+        )
+
     async def __aenter__(self) -> GhostDeskMCPClient:
         await self._ensure_http()
         return self
@@ -337,8 +343,13 @@ class GhostDeskMCPClient:
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         )
         if resp.status_code != 200:
+            # Scrub the error body before it enters an exception: an OAuth
+            # error payload can echo `client_secret` / a rotated
+            # `access_token` / `refresh_token`, and callers log exceptions.
             raise RuntimeError(
-                f"OAuth 2.1 token exchange failed (HTTP {resp.status_code}): {resp.text[:400]}"
+                "OAuth 2.1 token exchange failed (HTTP "
+                f"{resp.status_code}): "
+                f"{redact_sensitive_data(resp.text[:400], self._secret_values())[:400]}"
             )
         data = resp.json()
         token = str(data.get("access_token") or "").strip()
@@ -399,7 +410,8 @@ class GhostDeskMCPClient:
             return {}
         if resp.status_code >= 400:
             raise RuntimeError(
-                f"MCP {method} HTTP {resp.status_code}: {resp.text[:500]}"
+                f"MCP {method} HTTP {resp.status_code}: "
+                f"{redact_sensitive_data(resp.text[:500], self._secret_values())[:500]}"
             )
         body = resp.json()
         if isinstance(body, dict) and "error" in body and body["error"]:
@@ -595,8 +607,18 @@ class GhostDeskAgentRunner:
                     )
                     await asyncio.sleep(delay)
                     continue
+                _known_secrets = frozenset(
+                    v
+                    for v in (
+                        self.llm_api_key,
+                        self.mcp.client_secret,
+                        self.mcp.access_token,
+                    )
+                    if isinstance(v, str) and v
+                )
                 raise RuntimeError(
-                    f"LLM API HTTP {resp.status_code}: {resp.text[:800]}"
+                    f"LLM API HTTP {resp.status_code}: "
+                    f"{redact_sensitive_data(resp.text[:800], _known_secrets)[:800]}"
                 )
             except (httpx.TimeoutException, httpx.TransportError) as exc:
                 last_err = exc
