@@ -92,12 +92,11 @@ Environment=GHOSTDESK_VNC_PORT=5900
 # it then carries the real token in plaintext.
 Environment=GHOSTDESK_DAEMON_TOKEN=REPLACE_ME
 # Opt-ins default off (0), matching deploy/compose.yaml defaults. The
-# driver-rendered Quadlet/Compose paths override both values from the
-# env config (allow_js_eval / chrome_restore_on_startup) — edit these
+# driver-rendered Quadlet/Compose paths override this value from the
+# env config (chrome_restore_on_startup) — edit this
 # only for a manual static install, and note RestoreOnStartup=1 also
 # needs the host-rendered chrome-policies bind mount (see
 # deploy/compose.yaml / deploy/compose.restore.yaml), not just this env.
-Environment=GHOSTDESK_ALLOW_JS_EVAL=0
 Environment=GHOSTDESK_CHROME_RESTORE_ON_STARTUP=0
 # Profile bind root is the profile dir itself (see Volume above).
 Environment=GHOSTDESK_PROFILE_DIR=/profiles

@@ -26,6 +26,22 @@ One bash-only side effect stays in the entrypoint wrapper: exporting
 ``GHOSTDESK_CHROME_RESTORE_POLICY_MANAGED=1`` for a root start (a
 subprocess cannot modify its parent's environment; every return path
 of the old bash helper exported it when uid 0).
+
+Chrome orphan process scans (R23): the entrypoint's two ``/proc``
+walks -- the pre-SIGTERM transitive-descendant snapshot and the
+post-daemon live orphan sweep -- also live here as the
+``chrome-descendants`` / ``chrome-orphans`` subcommands. They print
+one pid per line on stdout (nothing else) and always exit 0
+(best-effort: any failure collects nothing, mirroring the old bash
+loops ignoring per-entry errors). TERM/KILL polling and the
+``--type=`` main-process guard stay in bash; bash passes the
+context (its own pid ``$$``, the daemon pid, ``CHILD_PIDS`` and the
+already-collected pids) as argv and only consumes the pid list.
+``GHOSTDESK_PROC_ROOT`` (default ``/proc``) overrides the proc root
+and exists for isolated tests against a fake proc tree; the shipped
+entrypoint never sets it. ``GHOSTDESK_CHROME_BIN`` is honoured
+exactly as the old bash matcher did (its basename joins the
+built-in browser basename set).
 """
 
 from __future__ import annotations
@@ -34,6 +50,7 @@ import json
 import os
 import shutil
 import sys
+from collections import deque
 
 _DROPIN_NAME = "ghostdesk-restore-on-startup.json"
 _ALLOWED_PREFIXES = (
@@ -229,7 +246,218 @@ def _manage() -> None:
         )
 
 
-def main() -> int:
+# ---------------------------------------------------------------------------
+# Chrome orphan scans (former bash /proc walks in entrypoint.sh, R19/R23)
+# ---------------------------------------------------------------------------
+
+_BROWSER_BASENAMES = frozenset(
+    {
+        "chrome",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+        "chromium-browser",
+    }
+)
+_DEFAULT_PROC_ROOT = "/proc"
+
+
+def _gnu_basename(value: str) -> str:
+    """basename(1) semantics for the cases the old bash matcher hit.
+
+    Trailing slashes are stripped (``/usr/bin/chromium/`` -> ``chromium``,
+    as GNU basename does), an all-slashes value yields ``"/"``, and a
+    slash-free value is returned unchanged.
+    """
+    stripped = value.rstrip("/")
+    if not stripped:
+        return "/"
+    return stripped.rsplit("/", 1)[-1]
+
+
+def _browser_basenames() -> set[str]:
+    names = set(_BROWSER_BASENAMES)
+    chrome_bin = os.environ.get("GHOSTDESK_CHROME_BIN", "")
+    if chrome_bin:
+        names.add(_gnu_basename(chrome_bin))
+    return names
+
+
+def _proc_root() -> str:
+    return os.environ.get("GHOSTDESK_PROC_ROOT") or _DEFAULT_PROC_ROOT
+
+
+def _parse_pid_csv(value: str) -> set[str]:
+    return {part.strip() for part in value.split(",") if part.strip() and part.strip() != "-"}
+
+
+def _clean_pid(value: str) -> str:
+    value = value.strip()
+    return "" if value == "-" else value
+
+
+def _process_entries(proc_root: str) -> list[str]:
+    """Numeric /proc entry names, lexicographically sorted as bash's
+    ``/proc/[0-9]*`` glob ordered them."""
+    try:
+        names = os.listdir(proc_root)
+    except OSError:
+        return []
+    return sorted(n for n in names if n.isascii() and n.isdigit())
+
+
+def _read_stat(proc_root: str, pid: str) -> tuple[str, str, str, str] | None:
+    """(state, ppid, pgrp, session) from /proc/<pid>/stat, or None when
+    unreadable/empty (the old bash loops skipped such entries). Fields
+    after the last ``) `` mirror the bash ``${stat##*) }`` parse, so a
+    comm containing spaces/parens does not shift the fields."""
+    try:
+        with open(
+            os.path.join(proc_root, pid, "stat"), encoding="utf-8", errors="surrogateescape"
+        ) as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    idx = raw.rfind(") ")
+    rest = raw[idx + 2 :] if idx != -1 else raw
+    parts = rest.split()
+    fields = parts[:4] + [""] * (4 - len(parts))
+    return fields[0], fields[1], fields[2], fields[3]
+
+
+def _browser_basename_match(proc_root: str, pid: str, names: set[str]) -> bool:
+    """Old _ghostdesk_browser_basename_match: argv[0] basename or /proc
+    exe basename (with a trailing " (deleted)" stripped) in the set."""
+    try:
+        with open(os.path.join(proc_root, pid, "cmdline"), "rb") as fh:
+            cmdline = fh.read()
+    except OSError:
+        cmdline = b""
+    argv0 = cmdline.split(b"\0", 1)[0].decode("utf-8", errors="surrogateescape")
+    if argv0 and _gnu_basename(argv0) in names:
+        return True
+    try:
+        exe = os.readlink(os.path.join(proc_root, pid, "exe"))
+    except OSError:
+        return False
+    if exe.endswith(" (deleted)"):
+        exe = exe[: -len(" (deleted)")]
+    return bool(exe) and _gnu_basename(exe) in names
+
+
+def _chrome_descendants(main_pid: str, proc_root: str) -> list[str]:
+    """Transitive descendants of main_pid (BFS over the ppid map) whose
+    executable is a browser. The entrypoint itself is never included;
+    zombies are included, exactly as the old snapshot collected them
+    (Phase 2 reaps/filters them in bash)."""
+    if not main_pid:
+        return []
+    ppid_of: dict[str, str] = {}
+    for pid in _process_entries(proc_root):
+        parsed = _read_stat(proc_root, pid)
+        if parsed is None or not parsed[1]:
+            continue
+        ppid_of[pid] = parsed[1]
+    children: dict[str, list[str]] = {}
+    for pid, ppid in ppid_of.items():
+        children.setdefault(ppid, []).append(pid)
+    names = _browser_basenames()
+    result: list[str] = []
+    seen = {main_pid}
+    queue: deque[str] = deque([main_pid])
+    while queue:
+        parent = queue.popleft()
+        for child in children.get(parent, []):
+            if child in seen:
+                continue
+            seen.add(child)
+            queue.append(child)
+            if _browser_basename_match(proc_root, child, names):
+                result.append(child)
+    return result
+
+
+def _chrome_orphans(
+    self_pid: str,
+    main_pid: str,
+    child_pids: set[str],
+    exclude_pids: set[str],
+    proc_root: str,
+) -> list[str]:
+    """Live sweep for setsid-or-parentless browser orphans, gated to
+    the container-init context (self_pid == 1, or the entrypoint's
+    ppid == 1) exactly as the old bash version was: outside a PID
+    namespace a global scan could match unrelated host browsers, so
+    any non-init caller collects nothing. self_pid is the bash
+    entrypoint's $$, passed in argv -- this subprocess's own pid
+    would be the wrong identity for the gate."""
+    self_stat = _read_stat(proc_root, self_pid) if self_pid else None
+    self_ppid = self_stat[1] if self_stat is not None else ""
+    if self_pid != "1" and self_ppid != "1":
+        return []
+    names = _browser_basenames()
+    result: list[str] = []
+    for pid in _process_entries(proc_root):
+        if pid == self_pid:
+            continue
+        if main_pid and pid == main_pid:
+            continue
+        if pid in child_pids:
+            continue
+        parsed = _read_stat(proc_root, pid)
+        if parsed is None:
+            continue
+        state, ppid, pgrp, _session = parsed
+        if state == "Z":
+            continue
+        orphan = (
+            ppid == "1"
+            or ppid == self_pid
+            or (bool(main_pid) and ppid == main_pid)
+            or pgrp == pid
+        )
+        if not orphan:
+            continue
+        if pid in exclude_pids:
+            continue
+        if _browser_basename_match(proc_root, pid, names):
+            result.append(pid)
+    return result
+
+
+def _run_chrome_scan(args: list[str]) -> None:
+    proc_root = _proc_root()
+    if args[0] == "chrome-descendants":
+        main_pid = _clean_pid(args[1]) if len(args) > 1 else ""
+        pids = _chrome_descendants(main_pid, proc_root)
+    else:  # chrome-orphans
+        def _arg(index: int) -> str:
+            return args[index] if len(args) > index else "-"
+
+        pids = _chrome_orphans(
+            _clean_pid(_arg(1)),
+            _clean_pid(_arg(2)),
+            _parse_pid_csv(_arg(3)),
+            _parse_pid_csv(_arg(4)),
+            proc_root,
+        )
+    for pid in pids:
+        print(pid)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] in ("chrome-descendants", "chrome-orphans"):
+        try:
+            _run_chrome_scan(args)
+        except Exception as exc:  # best-effort: collect nothing, never block shutdown
+            _log(
+                f"[ghostdesk-entrypoint] WARNING: Chrome process scan helper failed ({exc}); "
+                "continuing without orphan collection"
+            )
+        return 0
     try:
         _manage()
     except Exception as exc:  # best-effort: warn only, never block startup

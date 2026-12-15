@@ -306,6 +306,26 @@ _pid_is_alive() {
 # Chromium itself checkpoints and takes its children down), then a
 # poll, then SIGKILL for any survivors (mains or lingering children).
 # Non-browser orphans are never touched.
+#
+# Implementation (R23): both /proc walks (the Phase-1 descendant
+# snapshot and the Phase-2 live sweep above) run in policy_helper.py
+# (chrome-descendants / chrome-orphans subcommands, run with the image
+# venv interpreter exactly like the RestoreOnStartup helper at the top
+# of this script). The old bash versions forked cat/readlink/basename
+# per /proc entry inside nested loops and burned ~9s of the shutdown
+# grace on a busy host before the daemon was even TERM'd. Bash now
+# only passes the context ($$, MAIN_PID, CHILD_PIDS, already-collected
+# pids) and consumes the helper's pid-list stdout; the --type= guard
+# (_ghostdesk_is_browser_main just below, one pid at a time) and all
+# TERM/KILL polling stay in bash. GHOSTDESK_POLICY_HELPER_PYTHON /
+# GHOSTDESK_POLICY_HELPER override the image paths (defaults:
+# /opt/ghostdesk-venv/bin/python, /opt/ghostdesk/policy_helper.py) --
+# they exist so isolated unit-test harnesses extracted from this
+# script can point at the repo copy; no shipped deployment sets them.
+# A missing/unusable helper degrades to collecting nothing (Phase 2
+# still TERMs/KILLs every CHILD_PIDS member as before), never blocking
+# shutdown. GHOSTDESK_PROC_ROOT is read only by the helper (default
+# /proc; isolated fake-proc tests only) and is never set here.
 _GHOSTDESK_CHROME_ORPHAN_PIDS=()
 _ghostdesk_is_browser_main() {
   # True when the process cmdline carries no --type= token, i.e. it is
@@ -320,130 +340,64 @@ _ghostdesk_is_browser_main() {
   esac
   return 0
 }
-_ghostdesk_browser_basename_match() {
-  local _pid="$1" _argv0="" _exe="" _base _names
-  _names=" chrome google-chrome google-chrome-stable chromium chromium-browser "
-  if [ -n "${GHOSTDESK_CHROME_BIN:-}" ]; then
-    _names="${_names}$(basename "${GHOSTDESK_CHROME_BIN}") "
+_ghostdesk_policy_helper_scan() {
+  # Run one policy_helper.py scan subcommand ($1) with the remaining
+  # args as its context; pid lines on stdout are the only output bash
+  # consumes. Best-effort in the cleanup path: a missing interpreter/
+  # helper (or a helper failure) prints nothing and returns 0, so
+  # shutdown proceeds with whatever was already collected.
+  local _mode="$1"
+  shift
+  local _py="${GHOSTDESK_POLICY_HELPER_PYTHON:-/opt/ghostdesk-venv/bin/python}"
+  local _helper="${GHOSTDESK_POLICY_HELPER:-/opt/ghostdesk/policy_helper.py}"
+  if [ -f "${_helper}" ] && [ -x "${_py}" ]; then
+    "${_py}" "${_helper}" "${_mode}" "$@" 2>/dev/null || true
   fi
-  if [ -r "/proc/${_pid}/cmdline" ]; then
-    IFS= read -r -d '' _argv0 < "/proc/${_pid}/cmdline" || true
-  fi
-  if [ -n "${_argv0}" ]; then
-    _base="$(basename "${_argv0}")"
-    case "${_names}" in
-      *" ${_base} "*) return 0 ;;
-    esac
-  fi
-  if [ -r "/proc/${_pid}/exe" ]; then
-    _exe="$(readlink "/proc/${_pid}/exe" 2>/dev/null || true)"
-    case "${_exe}" in
-      *" (deleted)") _exe="${_exe% (deleted)}" ;;
-    esac
-    if [ -n "${_exe}" ]; then
-      _base="$(basename "${_exe}")"
-      case "${_names}" in
-        *" ${_base} "*) return 0 ;;
-      esac
-    fi
-  fi
-  return 1
+  return 0
 }
 _ghostdesk_snapshot_chrome_descendants() {
+  # No MAIN_PID: keep any previously collected list untouched, exactly
+  # as the old bash snapshot did (it returned before clearing it).
   [ -n "${MAIN_PID:-}" ] || return 0
   _GHOSTDESK_CHROME_ORPHAN_PIDS=()
-  local -A _ppid_of=()
-  local _proc _pid _stat _rest _state _ppid _pgrp _session _extra
-  for _proc in /proc/[0-9]*; do
-    [ -r "${_proc}/stat" ] || continue
-    _pid="${_proc#/proc/}"
-    _stat="$(cat "${_proc}/stat" 2>/dev/null || true)"
-    [ -n "${_stat}" ] || continue
-    _rest="${_stat##*) }"
-    read -r _state _ppid _pgrp _session _extra <<< "${_rest}" || true
-    [ -n "${_ppid}" ] || continue
-    _ppid_of["${_pid}"]="${_ppid}"
-  done
-  local -A _seen=()
-  local -a _frontier=("${MAIN_PID}") _next=()
-  local _child _parent
-  _seen["${MAIN_PID}"]=1
-  while [ "${#_frontier[@]}" -gt 0 ]; do
-    _next=()
-    for _child in "${!_ppid_of[@]}"; do
-      [ -z "${_seen[${_child}]:-}" ] || continue
-      for _parent in "${_frontier[@]}"; do
-        if [ "${_ppid_of[${_child}]}" = "${_parent}" ]; then
-          _seen["${_child}"]=1
-          _next+=("${_child}")
-          if _ghostdesk_browser_basename_match "${_child}"; then
-            _GHOSTDESK_CHROME_ORPHAN_PIDS+=("${_child}")
-          fi
-          break
-        fi
-      done
-    done
-    _frontier=()
-    if [ "${#_next[@]}" -gt 0 ]; then
-      _frontier=("${_next[@]}")
-    fi
-  done
+  local _pid
+  while IFS= read -r _pid; do
+    [ -n "${_pid}" ] || continue
+    _GHOSTDESK_CHROME_ORPHAN_PIDS+=("${_pid}")
+  done < <(_ghostdesk_policy_helper_scan chrome-descendants "${MAIN_PID}")
   return 0
 }
 _ghostdesk_collect_live_chrome_orphans() {
-  local _self_rest _self_state _self_ppid="" _self_pgrp _self_session _self_extra
-  if [ -r "/proc/$$/stat" ]; then
-    _self_rest="$(cat "/proc/$$/stat" 2>/dev/null || true)"
-    _self_rest="${_self_rest##*) }"
-    read -r _self_state _self_ppid _self_pgrp _self_session _self_extra <<< "${_self_rest}" || true
-  fi
-  if [ "$$" -ne 1 ] && [ "${_self_ppid}" != "1" ]; then
-    return 0
-  fi
-  local _proc _pid _stat _rest _state _ppid _pgrp _session _extra _orphan _cp _in_child _already
-  for _proc in /proc/[0-9]*; do
-    [ -r "${_proc}/stat" ] || continue
-    _pid="${_proc#/proc/}"
-    [ "${_pid}" != "$$" ] || continue
-    if [ -n "${MAIN_PID:-}" ] && [ "${_pid}" = "${MAIN_PID}" ]; then
-      continue
-    fi
-    _in_child=0
-    for _cp in "${CHILD_PIDS[@]}"; do
-      if [ -n "${_cp}" ] && [ "${_cp}" = "${_pid}" ]; then
-        _in_child=1
-        break
-      fi
-    done
-    [ "${_in_child}" -eq 0 ] || continue
-    _stat="$(cat "${_proc}/stat" 2>/dev/null || true)"
-    [ -n "${_stat}" ] || continue
-    _rest="${_stat##*) }"
-    read -r _state _ppid _pgrp _session _extra <<< "${_rest}" || true
-    [ "${_state}" != "Z" ] || continue
-    _orphan=0
-    if [ "${_ppid}" = "1" ] || [ "${_ppid}" = "$$" ]; then
-      _orphan=1
-    fi
-    if [ -n "${MAIN_PID:-}" ] && [ "${_ppid}" = "${MAIN_PID}" ]; then
-      _orphan=1
-    fi
-    if [ "${_pgrp}" = "${_pid}" ]; then
-      _orphan=1
-    fi
-    [ "${_orphan}" -eq 1 ] || continue
-    _ghostdesk_browser_basename_match "${_pid}" || continue
-    _already=0
-    for _cp in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
-      if [ "${_cp}" = "${_pid}" ]; then
-        _already=1
-        break
-      fi
-    done
-    if [ "${_already}" -eq 0 ]; then
-      _GHOSTDESK_CHROME_ORPHAN_PIDS+=("${_pid}")
-    fi
+  # The init-context gate, self/MAIN/CHILD exclusions, zombie skip,
+  # orphan conditions (ppid 1 / $$ / MAIN_PID, or pgrp==pid setsid
+  # leader), browser-basename match and de-duplication against the
+  # already-collected list all live in the helper's chrome-orphans
+  # scan; $$ is passed explicitly because the helper subprocess's own
+  # pid/ppid would be the wrong identity for the gate. Bash joins the
+  # two pid lists (CHILD_PIDS, already-collected orphans) as CSV ("-"
+  # when empty) and appends the helper's output -- the lists are
+  # collected-size, not /proc-size, so this join is O(collected).
+  local _child_pids="-" _exclude_pids="-" _joined="" _cp _pid
+  _joined=""
+  for _cp in "${CHILD_PIDS[@]}"; do
+    [ -n "${_cp}" ] || continue
+    _joined="${_joined:+${_joined},}${_cp}"
   done
+  if [ -n "${_joined}" ]; then
+    _child_pids="${_joined}"
+  fi
+  _joined=""
+  for _cp in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
+    [ -n "${_cp}" ] || continue
+    _joined="${_joined:+${_joined},}${_cp}"
+  done
+  if [ -n "${_joined}" ]; then
+    _exclude_pids="${_joined}"
+  fi
+  while IFS= read -r _pid; do
+    [ -n "${_pid}" ] || continue
+    _GHOSTDESK_CHROME_ORPHAN_PIDS+=("${_pid}")
+  done < <(_ghostdesk_policy_helper_scan chrome-orphans "$$" "${MAIN_PID:-}" "${_child_pids}" "${_exclude_pids}")
   return 0
 }
 # Double-execution guard for cleanup (CAS-style flag): the SIGTERM/SIGINT

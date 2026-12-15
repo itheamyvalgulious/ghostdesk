@@ -75,7 +75,6 @@ services:
       # host drivers always set it from the env config; manual runs
       # must export GHOSTDESK_DAEMON_TOKEN themselves.
       GHOSTDESK_DAEMON_TOKEN: "${GHOSTDESK_DAEMON_TOKEN:?GHOSTDESK_DAEMON_TOKEN must be set}"
-      GHOSTDESK_ALLOW_JS_EVAL: "${GHOSTDESK_ALLOW_JS_EVAL:-0}"
       GHOSTDESK_CHROME_RESTORE_ON_STARTUP: "${GHOSTDESK_CHROME_RESTORE_ON_STARTUP:-0}"
       # The profile bind mount below targets /profiles and its root IS
       # the profile dir (mirrors the Quadlet driver's /profiles/<profile>

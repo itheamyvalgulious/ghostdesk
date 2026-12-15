@@ -17,7 +17,7 @@
 | `env_delete` 范围 | 停容器 + 删 config / workspace / quadlet / 锁 / 该 env 全部 OAuth/UI token，**保留 profile 与 snapshots**；禁止删 `default_env`；需 `confirm == env` |
 | OAuth 边界 | `allowed_envs` 只控制可见范围，**取消「未锁放行」**——所有非 env 管理工具必须先经 `env_select` 持锁 |
 | `scroll` 默认单位 | **直接切换**为 `unit="viewport"`（`amount=0.8` = 80% 屏），不再以反直觉的 `axis` 作为默认值 |
-| `browser_eval` 策略 | **高低风控双轨都做**：高风控轨道默认零 JS；低风控环境可显式开启隔离世界 `browser_eval`（仍永不调用 `Runtime.enable`） |
+| `browser_eval` 策略 | **无 JS 内容拦截、agent 完全控制**：`browser_eval` 直接可用（隔离世界，仍永不调用 `Runtime.enable`），仅受 env 排他锁与桌面 ActionLock 约束，不做任何表达式审查/开关门禁；零 JS 的 `observe`/`ui_find`/`batch_actions` 轨道仍保留 |
 | 登录持久化定位 | 修复 [entrypoint.sh](file:///home/ithea/projects/ghostdesk/image/entrypoint.sh#L89-L106) `0.5s` 粗暴 `SIGKILL`（改为 8s 轮询宽限）+ 靠 `env_lock` 杜绝抢占重启；`RestoreOnStartup` 作为可选配置项，不强行承诺服务端 Session Cookie 跨重启永久有效 |
 
 ---
@@ -37,7 +37,7 @@ flowchart TD
     Browser --> B1["observe(markdown): DOMSnapshot 主内容去噪 + 内联控件 @eN"]
     Browser --> B2["observe(browser): 语义分组 + diff + 侧边栏<=20% + |SCROLL|"]
     Browser --> B3["ui_find: 零 JS 全页 grep / CSS / role / checked"]
-    Browser --> B4["低风控逃生: browser_eval (IsolatedWorld, 可选开关)"]
+    Browser --> B4["browser_eval (IsolatedWorld, 无内容拦截)"]
 
     Native --> N1["observe(markdown/text): AT-SPI 全文 Text -> OCR 段落回退"]
     Native --> N2["observe(desktop): 默认 active_window / window_id + 常驻 worker + diff"]
@@ -80,8 +80,8 @@ CREATE TABLE IF NOT EXISTS env_locks (
 
 | 工具 | 关键行为 |
 |---|---|
-| `env_list` | 按调用方 `allowed_envs` 过滤（stdio 看全部）；每项新增 `lock`（未锁为 `null`）与 `allow_js_eval` 标志 |
-| `env_create` | 新增可选 `agent_name`+`purpose`（成对提供则在启动前先上锁并返回 `lock_token`）、可选 `allow_js_eval=false`；创建成功后自动将新 env 加入调用方 `allowed_envs` |
+| `env_list` | 按调用方 `allowed_envs` 过滤（stdio 看全部）；每项新增 `lock`（未锁为 `null`）；`allow_js_eval` 为 deprecated 恒 `true` 兼容字段 |
+| `env_create` | 新增可选 `agent_name`+`purpose`（成对提供则在启动前先上锁并返回 `lock_token`）、deprecated/no-op 的 `allow_js_eval`（仅兼容落盘、不门禁）；创建成功后自动将新 env 加入调用方 `allowed_envs` |
 | `env_select` | 必填 `env`、`agent_name`、`purpose`，可选 `lock_token`（续期）、`lock_ttl`（上限 86400）。顺序：校验 `allowed_envs` → 尝试上锁（被他人锁定时**不拉起容器**，直接回 `env_locked` + `locked_by`）→ 成功后 `start_if_down` → 签发 Bearer，返回 `lock_token` 与 `lock_expires_in` |
 | `env_unlock`（新） | 必填 `env`、`lock_token`；验哈希删行；未锁时返回 `ok: true, was_locked: false` |
 | `env_stop`（新） | 参数 `env`、`lock_token`（锁定时必填）、`release_lock=true`（**默认释放锁**）。调用 `asyncio.to_thread(driver.down)`，停容器成功后按 `release_lock` 删锁 |
@@ -170,10 +170,10 @@ CREATE TABLE IF NOT EXISTS env_locks (
 
 ### 3.4 双轨执行：高风控零-JS vs 低风控 `browser_eval` + 原生 `ui_action`
 
-1. **低风控轨道 — 新增 `browser_eval`（默认关闭，按 env 开启）**：
-   - 环境配置新增 `allow_js_eval: bool = False`（可在 `env_create` 或 `config.toml` 开启）；未开启时调用直接返回明确错误并引导使用零-JS 的 `observe(mode="markdown")` + `ui_find` + `batch_actions`。
+1. **低风控轨道 — `browser_eval`（无 JS 内容拦截、agent 完全控制）**：
+   - 无 `allow_js_eval` 开关门禁（该配置键仅 deprecated 兼容解析/落盘）：仅 env 排他锁与桌面 ActionLock 通过后即可执行任意表达式；零-JS 的 `observe(mode="markdown")` + `ui_find` + `batch_actions` 轨道仍可选用。
    - **严格保持零 `Runtime.enable`**：默认调用 `Page.createIsolatedWorld` 获取 `executionContextId`，再调 `Runtime.evaluate(contextId=..., returnByValue=True, awaitPromise=True)`（仅显式 `world="main"` 时走主世界）；默认超时 10s。
-   - `SafetyReviewer` 静态审查表达式：拦截 `document.cookie` / `localStorage` 外发与非同源/私网 `fetch`/`WebSocket`/`XMLHttpRequest`；返回值经 `sanitize_untrusted_text` + `[BEGIN_UNTRUSTED_PAGE_CONTENT]` 隔离并限长（默认 12KB）。
+   - 不做任何 JS 表达式静态审查/拦截/改写；返回值经 `sanitize_untrusted_text` + `[UNTRUSTED_PAGE_CONTENT]` 隔离并限长（默认 12KB）。
 2. **原生语义动作 — 新增 `ui_action`**：
    - 支持 `action="invoke"`（调用 AT-SPI `do_action` 触发默认动作，可选 `action_name`）和 `action="set_value"`（通过 AT-SPI `EditableText`/`Value` 写入控件值），用于高准确度操作原生复选框、菜单项、树节点、滑块和输入框。
 
@@ -206,7 +206,7 @@ CREATE TABLE IF NOT EXISTS env_locks (
 | **Phase 0：基线整理** | 核验并按主题提交工作区已有的 12 个未提交改动与 4 个新单测 | 现有 diff 文件 |
 | **Phase 1：环境治理 + 高危止血** | `env_lock` / `env_unlock` / `env_stop`(默认解锁) / `env_delete` / `allowed_envs` + `agent_runner` / `cli env`；修复 `Ctrl+A/V` 误加 Shift、`ReadTimeout` 拆 504、`CREDENTIAL_STORE` 改 `block` + 锁态诊断、`coord_space` 默认 `screen` + `norm1000`、`entrypoint.sh` 8s 关机、`sway.conf.tmpl` 浮动终端 | `host/env_lock.py`(新), `host/oauth.py`, `host/config.py`, `host/container.py`, `host/mcp_tools.py`, `host/reviewer.py`, `host/agent_runner.py`, `host/cli.py`, `sandbox/input_client.py`, `sandbox/daemon.py`, `image/entrypoint.sh`, `image/sway.conf.tmpl` |
 | **Phase 2：观测/检索重构 + 提速** | Browser `observe(mode="markdown")` 主内容去噪与内联表单、`observe(mode="browser")` 分组/侧边栏上限/真实 `scroll_y`/`\|SCROLL\|`/diff/radio label 修复；Native 常驻 AT-SPI worker、`window_id`/默认聚焦活跃窗、无名容器免深度、全文 `Text`、内容区覆盖率 OCR+SoM；统一 `ui_find`；`scroll` 切默认 `viewport` + `scroll_to`；轻量 Verify + `batch_actions(verify="end")` + `screenshot` 时效 + `crop_zoom(grid)` | `sandbox/browser/adapter.py`, `sandbox/desktop/atspi.py`, `sandbox/daemon.py`, `sandbox/verify.py`, `sandbox/vision/som.py`, `sandbox/input_client.py`, `host/mcp_tools.py`, `models.py` |
-| **Phase 3：双轨 `browser_eval` + 原生 `ui_action`** | 按环境开关 `allow_js_eval` 的无 `Runtime.enable` 隔离世界 `browser_eval` + `SafetyReviewer` 脚本审查；原生 AT-SPI `ui_action`（`invoke`/`set_value`）；文档与 README 同步 | `sandbox/browser/cdp.py`, `sandbox/browser/adapter.py`, `sandbox/desktop/atspi.py`, `sandbox/daemon.py`, `host/config.py`, `host/reviewer.py`, `host/mcp_tools.py`, `README.md` |
+| **Phase 3：双轨 `browser_eval` + 原生 `ui_action`** | 无 `Runtime.enable` 隔离世界 `browser_eval`（无 JS 内容拦截、agent 完全控制，仅锁门禁）；原生 AT-SPI `ui_action`（`invoke`/`set_value`）；文档与 README 同步 | `sandbox/browser/cdp.py`, `sandbox/browser/adapter.py`, `sandbox/desktop/atspi.py`, `sandbox/daemon.py`, `host/config.py`, `host/reviewer.py`, `host/mcp_tools.py`, `README.md` |
 
 ---
 
@@ -216,6 +216,6 @@ CREATE TABLE IF NOT EXISTS env_locks (
 |---|---|
 | **环境锁与停删**（`test_env_lock_unit.py`） | 双 agent 抢锁第二个回 `env_locked`（含 `locked_by`、无 token、且不调 `driver.up`）；同持有者带 token 续期成功、错 token 拒绝；TTL 过期后他人接管；未锁调非管理工具有 `env_not_locked`；`env_stop` 默认释放锁、`release_lock=false` 保留锁；`env_delete` 拒删 `default`/confirm 不符/他人锁，删后 config/锁/token/workspace 清理完毕且 profile/snapshots 完好、端口可复用；`allowed_envs` 隔离；DB 内无明文 token |
 | **快捷键与坐标/超时/门禁** | `press("Ctrl+A")` / `press("Ctrl+V")` 不发 `Shift_L`，`press("Ctrl+Shift+A")` 发 `Shift_L`；`click(x,y)` 默认 `screen` 不受 1280px 截图缩放影响，`norm1000` 正确换算；`ReadTimeout` 返 `504 action_timeout` 而非 `503 env_offline`；`ls Cookies` 返回 `blocked` 且后续 `hover`/`click` 不被锁死 |
-| **Browser 观测与双轨执行** | 含固定侧边栏（60 题目录）+ 主体 60 题单选的模拟页面：`observe(mode="markdown")` 滤掉侧边栏并保留题干与 `[x]/[ ] (@eN)`；`ui_find(text="False", near_text="Q17")` 精准消歧；`observe(diff=true)` 仅返回变化项；内嵌 `overflow:auto` 容器 `scroll_y` 非 0；`allow_js_eval=false` 拒绝 `browser_eval`，`=true` 时隔离世界执行且 `sent_cdp_methods` **严格不含 `Runtime.enable`**，`SafetyReviewer` 拦截 cookie 外发 |
+| **Browser 观测与双轨执行** | 含固定侧边栏（60 题目录）+ 主体 60 题单选的模拟页面：`observe(mode="markdown")` 滤掉侧边栏并保留题干与 `[x]/[ ] (@eN)`；`ui_find(text="False", near_text="Q17")` 精准消歧；`observe(diff=true)` 仅返回变化项；内嵌 `overflow:auto` 容器 `scroll_y` 非 0；`browser_eval` 无内容拦截直接隔离世界执行且 `sent_cdp_methods` **严格不含 `Runtime.enable`**（`allow_js_eval` 仅 deprecated 兼容字段，不门禁） |
 | **Native Desktop 观测与动作** | 常驻 AT-SPI worker 热查询延迟低且卡死时 1.5s 内 `SIGKILL` 自愈；默认只扫 `active_window` 不被后台应用挤爆；20 层无名 `panel/filler` 嵌套下深层按钮仍可见；`radio button` 归一化为 `radio`；>200 字文本控件可完整分页读取；外框 3 按钮 + 空内容区触发内容区 OCR+SoM 补盲；`ui_find` 与 `ui_action(invoke/set_value)` 闭环通过 |
 | **性能与回归** | `batch_actions(verify="end")` 20 步批处理仅调用 1 次 Verify；现有 smoke 与 M4 OAuth e2e 回归全绿 |
