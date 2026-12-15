@@ -263,16 +263,20 @@ SHUTDOWN_GRACE_S="${GHOSTDESK_SHUTDOWN_GRACE_S:-16}"
 # but-unreaped: reap it with `wait` and report it dead.
 _pid_is_alive() {
   local _pid="$1"
-  local _stat_content _after_state _state
+  local _stat_content _after_state _state _rc=0
+  _LAST_REAPED_RC=""
   [ -n "${_pid}" ] || return 1
   kill -0 "${_pid}" 2>/dev/null || return 1
   if [ -r "/proc/${_pid}/stat" ]; then
-    _stat_content="$(cat "/proc/${_pid}/stat" 2>/dev/null || true)"
-    _after_state="${_stat_content##*) }"
-    _state="${_after_state%% *}"
-    if [ "${_state}" = "Z" ]; then
-      wait "${_pid}" 2>/dev/null || true
-      return 1
+    IFS= read -r _stat_content < "/proc/${_pid}/stat" 2>/dev/null || _stat_content=""
+    if [ -n "${_stat_content}" ]; then
+      _after_state="${_stat_content##*) }"
+      _state="${_after_state%% *}"
+      if [ "${_state}" = "Z" ]; then
+        wait "${_pid}" 2>/dev/null || _rc=$?
+        _LAST_REAPED_RC="${_rc}"
+        return 1
+      fi
     fi
   fi
   return 0
@@ -407,6 +411,19 @@ _ghostdesk_collect_live_chrome_orphans() {
 # exits straight after cleanup (see _ghostdesk_signal_exit), so the tail
 # call is reached only on the non-signal path.
 _CLEANUP_DONE=0
+_LAST_REAPED_RC=""
+_ghostdesk_main_exited_cleanly() {
+  local _main_rc=0
+  if [ -n "${_LAST_REAPED_RC}" ]; then
+    [ "${_LAST_REAPED_RC}" -eq 0 ]
+    return $?
+  elif [ -n "${EXIT_CODE:-}" ]; then
+    [ "${EXIT_CODE}" = "0" ]
+    return $?
+  fi
+  wait "${MAIN_PID}" 2>/dev/null || _main_rc=$?
+  [ "${_main_rc}" -eq 0 ]
+}
 cleanup() {
   if [ "${_CLEANUP_DONE}" -eq 1 ]; then
     return 0
@@ -414,7 +431,7 @@ cleanup() {
   _CLEANUP_DONE=1
   trap - SIGTERM SIGINT
   echo "[ghostdesk-entrypoint] Shutting down desktop runtime service tree..." >&2
-  # Total grace budget in 0.2s ticks (default 16s), split across phases:
+  # Total grace budget in 0.05s ticks (default 16s), split across phases:
   # phase 1 may use at most grace_ticks - reserve_ticks (1s reserve, scaled
   # down only for budgets under 2s), and phase 2 inherits whatever ticks
   # phase 1 did not burn — so the total wait never exceeds
@@ -428,9 +445,9 @@ cleanup() {
   case "${grace_s}" in
     '' | *[!0-9]*) grace_s=16 ;;
   esac
-  grace_ticks=$(( grace_s * 5 ))
-  reserve_ticks=5
-  if [ "${grace_ticks}" -lt 10 ]; then
+  grace_ticks=$(( grace_s * 20 ))
+  reserve_ticks=20
+  if [ "${grace_ticks}" -lt 40 ]; then
     reserve_ticks=$(( grace_ticks / 2 ))
   fi
   phase1_ticks=$(( grace_ticks - reserve_ticks ))
@@ -451,59 +468,86 @@ cleanup() {
   # intact: a SIGKILLed daemon cannot reap its setsid Chrome, which then
   # reparents to init where no ppid walk can attribute it any more (the
   # Phase 2 live sweep below is the backstop for an already-dead daemon).
-  _ghostdesk_snapshot_chrome_descendants || true
-  if [ -n "${MAIN_PID:-}" ] && _pid_is_alive "${MAIN_PID}"; then
-    kill -TERM "${MAIN_PID}" 2>/dev/null || true
-  fi
-  tick=0
-  while [ "${tick}" -lt "${phase1_ticks}" ]; do
-    if [ -z "${MAIN_PID:-}" ] || ! _pid_is_alive "${MAIN_PID}"; then
-      break
+  _main_clean_exit=0
+  phase1_elapsed_ticks=0
+  if [ -n "${MAIN_PID:-}" ]; then
+    if _pid_is_alive "${MAIN_PID}"; then
+      _ghostdesk_snapshot_chrome_descendants || true
+      kill -TERM "${MAIN_PID}" 2>/dev/null || true
+      tick=0
+      while [ "${tick}" -lt "${phase1_ticks}" ]; do
+        if ! _pid_is_alive "${MAIN_PID}"; then
+          if _ghostdesk_main_exited_cleanly; then
+            _main_clean_exit=1
+          fi
+          break
+        fi
+        sleep 0.05
+        tick=$(( tick + 1 ))
+      done
+      phase1_elapsed_ticks="${tick}"
+      if _pid_is_alive "${MAIN_PID}"; then
+        kill -KILL "${MAIN_PID}" 2>/dev/null || true
+        _main_clean_exit=0
+      fi
+    else
+      if _ghostdesk_main_exited_cleanly; then
+        _main_clean_exit=1
+      fi
     fi
-    sleep 0.2
-    tick=$(( tick + 1 ))
-  done
-  phase1_elapsed_ticks="${tick}"
-  if [ -n "${MAIN_PID:-}" ] && _pid_is_alive "${MAIN_PID}"; then
-    kill -KILL "${MAIN_PID}" 2>/dev/null || true
   fi
-  # Phase 2 head — orphaned-browser sweep: anything collected by the
-  # pre-TERM descendant snapshot, plus a live /proc sweep for a daemon
-  # that was already dead when cleanup started. Still with sway up, so
-  # a surviving setsid Chrome keeps a compositor to flush against when
-  # its main process is TERM'd (children are not TERM'd directly; see
-  # _ghostdesk_is_browser_main). Bounded by the ticks Phase 1 left
-  # over, then SIGKILL for survivors.
-  _ghostdesk_collect_live_chrome_orphans || true
+  # Phase 2 head — orphaned-browser sweep: skip the full /proc chrome-orphans
+  # walk when MAIN_PID exited cleanly (0) and no snapshotted browser
+  # descendants remain alive (daemon.shutdown() already stopped Chrome).
+  # Always run it if MAIN_PID was SIGKILLed or exited non-zero.
+  if [ "${_main_clean_exit}" -eq 1 ] && [ "${#_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}" -gt 0 ]; then
+    _surviving_orphans=()
+    for _opid in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
+      if [ -n "${_opid}" ] && _pid_is_alive "${_opid}"; then
+        _surviving_orphans+=("${_opid}")
+      fi
+    done
+    if [ "${#_surviving_orphans[@]}" -gt 0 ]; then
+      _GHOSTDESK_CHROME_ORPHAN_PIDS=("${_surviving_orphans[@]}")
+    else
+      _GHOSTDESK_CHROME_ORPHAN_PIDS=()
+    fi
+  fi
+  if [ "${_main_clean_exit}" -eq 0 ] || [ "${#_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}" -gt 0 ]; then
+    _ghostdesk_collect_live_chrome_orphans || true
+  fi
   phase2_ticks=$(( grace_ticks - phase1_elapsed_ticks ))
   if [ "${phase2_ticks}" -lt 0 ]; then
     phase2_ticks=0
   fi
-  for _opid in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
-    if [ -n "${_opid}" ] && _pid_is_alive "${_opid}" && _ghostdesk_is_browser_main "${_opid}"; then
-      kill -TERM "${_opid}" 2>/dev/null || true
-    fi
-  done
-  tick=0
-  while [ "${tick}" -lt "${phase2_ticks}" ]; do
-    any_alive=0
+  orphan_elapsed_ticks=0
+  if [ "${#_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}" -gt 0 ]; then
     for _opid in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
-      if [ -n "${_opid}" ] && _pid_is_alive "${_opid}"; then
-        any_alive=1
+      if [ -n "${_opid}" ] && _pid_is_alive "${_opid}" && _ghostdesk_is_browser_main "${_opid}"; then
+        kill -TERM "${_opid}" 2>/dev/null || true
       fi
     done
-    if [ "${any_alive}" -eq 0 ]; then
-      break
-    fi
-    sleep 0.2
-    tick=$(( tick + 1 ))
-  done
-  orphan_elapsed_ticks="${tick}"
-  for _opid in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
-    if [ -n "${_opid}" ] && _pid_is_alive "${_opid}"; then
-      kill -KILL "${_opid}" 2>/dev/null || true
-    fi
-  done
+    tick=0
+    while [ "${tick}" -lt "${phase2_ticks}" ]; do
+      any_alive=0
+      for _opid in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
+        if [ -n "${_opid}" ] && _pid_is_alive "${_opid}"; then
+          any_alive=1
+        fi
+      done
+      if [ "${any_alive}" -eq 0 ]; then
+        break
+      fi
+      sleep 0.05
+      tick=$(( tick + 1 ))
+    done
+    orphan_elapsed_ticks="${tick}"
+    for _opid in "${_GHOSTDESK_CHROME_ORPHAN_PIDS[@]}"; do
+      if [ -n "${_opid}" ] && _pid_is_alive "${_opid}"; then
+        kill -KILL "${_opid}" 2>/dev/null || true
+      fi
+    done
+  fi
   # Phase 2 — session processes (sway, dbus-daemon, at-spi, pipewire stack,
   # wlr-inputd): only now, with the daemon (and therefore Chrome) already
   # gone, is it safe to tear down the compositor/bus. These hold no browser
@@ -541,7 +585,7 @@ cleanup() {
     if [ "${any_alive}" -eq 0 ]; then
       break
     fi
-    sleep 0.2
+    sleep 0.05
     tick=$(( tick + 1 ))
   done
   for (( idx=${#CHILD_PIDS[@]}-1 ; idx>=0 ; idx-- )); do
@@ -578,9 +622,9 @@ DBUS_SOCK="${XDG_RUNTIME_DIR}/bus"
 rm -f "${DBUS_SOCK}"
 dbus-daemon --session --address="unix:path=${DBUS_SOCK}" --nofork --nopidfile &
 CHILD_PIDS+=("$!")
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   [ -S "${DBUS_SOCK}" ] && break
-  sleep 0.1
+  sleep 0.05
 done
 if [ ! -S "${DBUS_SOCK}" ]; then
   echo "[ghostdesk-entrypoint] ERROR: D-Bus session socket failed to start at ${DBUS_SOCK}" >&2
@@ -612,17 +656,27 @@ fi
 # 5. Start PipeWire / WirePlumber / PipeWire-Pulse and create null audio sink (best-effort)
 if command -v pipewire >/dev/null 2>&1; then
   pipewire >/dev/null 2>&1 &
-  CHILD_PIDS+=("$!")
-  sleep 0.2
+  _pw_pid="$!"
+  CHILD_PIDS+=("${_pw_pid}")
+  for _ in $(seq 1 20); do
+    [ -S "${XDG_RUNTIME_DIR}/pipewire-0" ] && break
+    kill -0 "${_pw_pid}" 2>/dev/null || break
+    sleep 0.05
+  done
   if command -v wireplumber >/dev/null 2>&1; then
     wireplumber >/dev/null 2>&1 &
     CHILD_PIDS+=("$!")
   fi
   if command -v pipewire-pulse >/dev/null 2>&1; then
     pipewire-pulse >/dev/null 2>&1 &
-    CHILD_PIDS+=("$!")
-    sleep 0.3
+    _pwp_pid="$!"
+    CHILD_PIDS+=("${_pwp_pid}")
     if command -v pactl >/dev/null 2>&1; then
+      for _ in $(seq 1 20); do
+        [ -S "${XDG_RUNTIME_DIR}/pulse/native" ] && break
+        kill -0 "${_pwp_pid}" 2>/dev/null || break
+        sleep 0.05
+      done
       pactl load-module module-null-sink \
         sink_name=ghostdesk_null \
         sink_properties=device.description=GhostDesk_Null_Audio >/dev/null 2>&1 || true
@@ -696,7 +750,7 @@ CHILD_PIDS+=("${SWAY_PID}")
 
 WAYLAND_SOCK_PATH=""
 SWAY_SOCK_PATH=""
-for _ in $(seq 1 150); do
+for _ in $(seq 1 300); do
   for s in "${XDG_RUNTIME_DIR}"/wayland-*; do
     case "${s}" in
       *.lock) continue ;;
@@ -715,7 +769,8 @@ for _ in $(seq 1 150); do
   if [ -n "${WAYLAND_SOCK_PATH}" ] && [ -n "${SWAY_SOCK_PATH}" ]; then
     break
   fi
-  sleep 0.1
+  kill -0 "${SWAY_PID}" 2>/dev/null || break
+  sleep 0.05
 done
 
 if [ -z "${WAYLAND_SOCK_PATH}" ] || [ -z "${SWAY_SOCK_PATH}" ]; then
@@ -726,8 +781,30 @@ fi
 
 export WAYLAND_DISPLAY="$(basename "${WAYLAND_SOCK_PATH}")"
 export SWAYSOCK="${SWAY_SOCK_PATH}"
-if [ -S /tmp/.X11-unix/X0 ]; then
-  export DISPLAY="${DISPLAY:-:0}"
+if [ -z "${DISPLAY:-}" ]; then
+  _x_sock=""
+  for _ in $(seq 1 10); do
+    if [ -S /tmp/.X11-unix/X0 ]; then
+      _x_sock="/tmp/.X11-unix/X0"
+      break
+    fi
+    for _xs in /tmp/.X11-unix/X*; do
+      if [ -S "${_xs}" ]; then
+        _x_sock="${_xs}"
+        break
+      fi
+    done
+    [ -n "${_x_sock}" ] && break
+    kill -0 "${SWAY_PID}" 2>/dev/null || break
+    sleep 0.05
+  done
+  if [ -n "${_x_sock}" ]; then
+    _x_num="${_x_sock##*/X}"
+    case "${_x_num}" in
+      '' | *[!0-9]*) ;;
+      *) export DISPLAY=":${_x_num}" ;;
+    esac
+  fi
 fi
 
 # 7. Start wlr-inputd virtual pointer & keyboard daemon
@@ -737,9 +814,10 @@ wlr-inputd --socket "${GHOSTDESK_INPUTD_SOCK}" &
 INPUTD_PID="$!"
 CHILD_PIDS+=("${INPUTD_PID}")
 
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   [ -S "${GHOSTDESK_INPUTD_SOCK}" ] && break
-  sleep 0.1
+  kill -0 "${INPUTD_PID}" 2>/dev/null || break
+  sleep 0.05
 done
 if [ ! -S "${GHOSTDESK_INPUTD_SOCK}" ]; then
   echo "[ghostdesk-entrypoint] ERROR: wlr-inputd failed to bind ${GHOSTDESK_INPUTD_SOCK}" >&2
@@ -762,11 +840,7 @@ if [ "$#" -gt 0 ]; then
   "$@" &
   MAIN_PID="$!"
 else
-  if ghostdesk-daemon --help 2>&1 | grep -q -- '--port'; then
-    ghostdesk-daemon --host "${GHOSTDESK_DAEMON_HOST}" --port "${GHOSTDESK_DAEMON_PORT}" &
-  else
-    ghostdesk-daemon &
-  fi
+  ghostdesk-daemon --host "${GHOSTDESK_DAEMON_HOST}" --port "${GHOSTDESK_DAEMON_PORT}" &
   MAIN_PID="$!"
 fi
 CHILD_PIDS+=("${MAIN_PID}")

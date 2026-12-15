@@ -19,7 +19,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates libnss3-tools curl gnupg build-essential pkg-config \
       procps iproute2 jq unzip less tzdata locales \
       dbus dbus-x11 \
-      sway xwayland wayvnc grim wf-recorder wl-clipboard wtype novnc foot \
+      sway xwayland wayvnc grim wf-recorder ffmpeg wl-clipboard wtype novnc foot \
+      wine \
       at-spi2-core python3-pyatspi gir1.2-atspi-2.0 libatk-adaptor \
       pipewire wireplumber pipewire-pulse pulseaudio-utils \
       libwayland-dev wayland-protocols libxkbcommon-dev \
