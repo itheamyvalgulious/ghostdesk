@@ -20,12 +20,9 @@ from .config import (
 )
 from .container import resolve_driver, run_system_doctor
 from .gateway import create_gateway_app
-from .mcp_tools import (
-    _scrub_token_text,
-    purge_env_runtime,
-    remove_env_workspace,
-    run_stdio_server,
-)
+from .mcp_env_tools import purge_env_runtime, remove_env_workspace
+from .mcp_format import _scrub_token_text
+from .mcp_tools import run_stdio_server
 from .profiles import ProfileManager
 
 
@@ -163,6 +160,17 @@ def build_parser() -> argparse.ArgumentParser:
             "Retry token from a previous failed `env stop`/`env delete` response "
             "(its `claim_token` field): re-arms the retained same-client claim "
             "for local-stdio; without it an active claim refuses env_locked"
+        ),
+    )
+    p_env.add_argument(
+        "--keep-lock",
+        "--no-release-lock",
+        dest="keep_lock",
+        action="store_true",
+        help=(
+            "For `env stop --force`: stop the container but keep the real env lock "
+            "instead of releasing it (mirrors MCP env_stop release_lock=false; the "
+            "default, like MCP, is to release the lock once the container has stopped)"
         ),
     )
     p_env.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
@@ -335,676 +343,692 @@ def _cli_delete_residual_workspace(
     return out
 
 
+def _handle_up(cfg: Any, args: argparse.Namespace) -> int:
+    if args.driver:
+        cfg.runtime_driver = args.driver
+    if args.gpu:
+        cfg.gpu_mode = args.gpu
+        env = cfg.ensure_env(args.env)
+        env.gpu_mode = args.gpu
+    if args.port:
+        cfg.gateway_port = args.port
+    drv = resolve_driver(cfg, override=args.driver)
+    result = drv.up(env_name=args.env)
+    _print_json(result)
+    return 0 if result.get("ok") else 1
+
+
+def _handle_down(cfg: Any, args: argparse.Namespace) -> int:
+    drv = resolve_driver(cfg, override=args.driver)
+    result = drv.down(env_name=args.env)
+    _print_json(result)
+    return 0 if result.get("ok") else 1
+
+
+def _handle_status(cfg: Any, args: argparse.Namespace) -> int:
+    drv = resolve_driver(cfg, override=args.driver)
+    _print_json(drv.status(env_name=args.env))
+    return 0
+
+
+def _handle_gateway(cfg: Any, args: argparse.Namespace) -> int:
+    host = args.host or cfg.gateway_host
+    port = args.port or cfg.gateway_port
+    cfg.gateway_host = host
+    cfg.gateway_port = port
+    app = create_gateway_app(cfg)
+    print(f"GhostDesk gateway listening on http://{host}:{port}")
+    print(
+        f"  Web Console: http://{host}:{port}/ui "
+        "(run `ghostdesk ui` on the host for the one-time bootstrap URL; "
+        "bootstrap token expires in 600s, then a 12h HttpOnly session cookie)"
+    )
+    print(f"  MCP endpoint: http://{host}:{port}/mcp")
+    uvicorn.run(app, host=host, port=port, log_level="info")
+    return 0
+
+
+def _handle_ui(cfg: Any, args: argparse.Namespace) -> int:
+    host = args.host or cfg.gateway_host
+    port = args.port or cfg.gateway_port
+    try:
+        token = oauth.create_ui_bootstrap_token(cfg, env_name=args.env, ttl=args.ttl)
+    except ValueError as exc:
+        # R19: unknown --env is refused, never auto-created.
+        _print_json(
+            {
+                "ok": False,
+                "error": "unknown_env",
+                "env": args.env,
+                "detail": str(exc),
+                "hint": "Create the environment first (MCP env_create tool), then retry.",
+            }
+        )
+        return 1
+    url = f"http://{host}:{port}/ui?token={token}"
+    if args.json:
+        _print_json({"env": args.env, "url": url, "expires_in": args.ttl})
+    else:
+        sys.stdout.write(url + "\n")
+        sys.stdout.flush()
+    return 0
+
+
+def _handle_mcp_client(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    if args.action == "create":
+        allowed = _parse_env_list(args.allow_env) or None
+        try:
+            cid, secret = oauth.create_client(
+                cfg,
+                env_name=args.env,
+                label=args.label,
+                allowed_envs=allowed,
+            )
+        except ValueError as exc:
+            # R19: unknown --env is refused, never auto-created.
+            _print_json(
+                {
+                    "ok": False,
+                    "error": "unknown_env",
+                    "env": args.env,
+                    "detail": str(exc),
+                    "hint": "Create the environment first (MCP env_create tool), then retry.",
+                }
+            )
+            return 1
+        _print_json(
+            {
+                "env": args.env,
+                "label": args.label,
+                "client_id": cid,
+                "client_secret": secret,
+                # R23: mirror `oauth.create_client`'s final stored
+                # list (bound home env always first/included).
+                "allowed_envs": [args.env] + [a for a in (allowed or []) if a != args.env],
+                "mcp_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/mcp",
+                "token_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/oauth/token",
+                "note": "client_secret is shown ONLY once and stored solely as a salted SHA-256 hash.",
+            }
+        )
+        return 0
+    if args.action == "list":
+        env_filter = None if args.env == "all" else args.env
+        _print_json({"clients": oauth.list_clients(cfg, env_name=env_filter)})
+        return 0
+    if args.action == "revoke":
+        cid = (args.client_id or args.target_id).strip()
+        if not cid:
+            parser.error("mcp-client revoke requires --client-id <ID> or positional <ID>")
+        revoked = oauth.revoke_client(cfg, cid)
+        _print_json({"client_id": cid, "revoked": revoked})
+        return 0 if revoked else 1
+    return 1
+
+
+def _handle_env_list(cfg: Any, env_lock_mod: Any) -> int:
+    locks = {
+        item["env"]: {
+            key: item.get(key)
+            for key in ("agent_name", "purpose", "acquired_at", "expires_at")
+        }
+        for item in env_lock_mod.list_locks(cfg)
+    }
+    envs = [
+        {
+            "name": env.name,
+            "enabled": env.enabled,
+            "profile": env.profile,
+            "gpu_mode": env.gpu_mode,
+            "daemon_endpoint": f"{env.daemon_host}:{env.daemon_port}",
+            "vnc_port": env.vnc_port,
+            "lock": locks.get(env.name),
+        }
+        for env in sorted(cfg.envs.values(), key=lambda e: e.name)
+    ]
+    _print_json(
+        {
+            "environments": envs,
+            "count": len(envs),
+            "default_env": cfg.default_env,
+        }
+    )
+    return 0
+
+
+def _handle_env_stop(
+    cfg: Any,
+    args: argparse.Namespace,
+    name: str,
+    target: SandboxEnvConfig,
+    env_lock_mod: Any,
+) -> int:
+    # R19 semantics, aligned with MCP env_stop where the CLI's
+    # host-fallback identity allows:
+    # - A real env lock (non-claim) held and no --force ->
+    #   structured refusal; the container is NOT stopped.
+    # - No real lock -> claim placeholder (operation="stop"),
+    #   exactly like MCP: down runs under the claim; success
+    #   clears it, a returned failure retains it and returns its
+    #   claim_token for a `--claim-token` retry.
+    # - --force -> stop and force-release whatever row exists.
+    cli_client_id = "local-stdio"
+    drv = resolve_driver(cfg, override=args.driver)
+    row_before = env_lock_mod.get_lock(cfg, name)
+    was_locked_before = row_before is not None
+    was_real_lock = was_locked_before and not env_lock_mod.is_claim(row_before)
+    if was_real_lock and not args.force:
+        foreign = str(row_before["client_id"]) != cli_client_id  # type: ignore[index]
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "env_locked" if foreign else "lock_token_required",
+                "locked_by": env_lock_mod.public_lock(row_before),
+                "driver": drv.driver_name,
+                "down": None,
+                "force": False,
+                "lock_mode": "held",
+                "lock_released": False,
+                "was_locked": True,
+                "lock_retained": True,
+                "claim_token": None,
+                "hint": (
+                    "Environment is locked by a real env lock; the container was NOT "
+                    "stopped. Wait for the holder to env_unlock/env_stop with its "
+                    "lock_token, or run "
+                    f"`ghostdesk env stop {name} --force` as the host operator override."
+                ),
+            }
+        )
+        return 1
+    if args.keep_lock and not args.force:
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "keep_lock_requires_force",
+                "hint": (
+                    "--keep-lock only applies to `env stop --force` (stopping a "
+                    "container while retaining the holder's real env lock); an "
+                    "unlocked env has no lock to retain."
+                ),
+            }
+        )
+        return 1
+    if args.force:
+        res = drv.down(name)
+        lock_res: dict[str, Any] = {
+            "released": False,
+            "was_locked": was_locked_before,
+        }
+        if res.get("ok"):
+            if args.keep_lock:
+                # Default口径 (plan.md §1.3) is to release the lock once
+                # the container stopped; --keep-lock preserves it.
+                lock_res = {"released": False, "was_locked": was_locked_before}
+            else:
+                lock_res = env_lock_mod.release(cfg, name, force=True)
+        lock_released = bool(lock_res.get("released"))
+        out_force: dict[str, Any] = {
+            "ok": bool(res.get("ok")),
+            "env": name,
+            "driver": drv.driver_name,
+            "down": res,
+            "force": True,
+            "keep_lock": bool(args.keep_lock),
+            "lock_mode": "force",
+            "lock_released": lock_released,
+            "was_locked": bool(lock_res.get("was_locked", was_locked_before)),
+            "lock_retained": bool(was_real_lock and not lock_released),
+            "claim_token": None,
+        }
+        _print_json(out_force)
+        return 0 if out_force["ok"] else 1
+    begin_res = env_lock_mod.begin_delete(
+        cfg,
+        name,
+        cli_client_id,
+        operation="stop",
+        agent_name="env_stop",
+        purpose="stop-claim",
+        claim_token=(args.claim_token or None),
+    )
+    if not begin_res.get("ok"):
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": str(begin_res.get("error") or "env_locked"),
+                "locked_by": begin_res.get("locked_by"),
+                "detail": begin_res.get("detail"),
+                "driver": drv.driver_name,
+                "down": None,
+                "force": False,
+                "lock_mode": "claim",
+                "lock_released": False,
+                "was_locked": was_locked_before,
+                "lock_retained": was_locked_before,
+                "claim_token": None,
+                "hint": (
+                    str(begin_res.get("hint") or "")
+                    or "The stop claim was refused; no container stop was executed."
+                ),
+            }
+        )
+        return 1
+    claim_token = str(begin_res.get("claim_token") or "")
+    try:
+        res = drv.down(name)
+    except Exception as exc:
+        # MCP口径: a raising down clears our own claim (token dead)
+        # and answers a structured failure; retry needs no token.
+        cleared_exc = (
+            env_lock_mod.clear_delete_claim(cfg, name, cli_client_id, claim_token)
+            if claim_token
+            else {"released": False}
+        )
+        detail = _scrub_token_text(str(exc), claim_token, target.daemon_token, cfg.daemon_token)[:300]
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "env_stop_failed",
+                "detail": detail,
+                "driver": drv.driver_name,
+                "down": {"ok": False, "error": detail},
+                "force": False,
+                "lock_mode": "claim",
+                "lock_released": False,
+                "was_locked": was_locked_before,
+                "lock_retained": False,
+                "claim_released": bool(cleared_exc.get("released")),
+                "claim_token": None,
+                "hint": "driver.down raised; the stop-claim was cleared, retry `env stop`.",
+            }
+        )
+        return 1
+    claim_released = False
+    if res.get("ok") and claim_token:
+        cleared = env_lock_mod.clear_delete_claim(cfg, name, cli_client_id, claim_token)
+        claim_released = bool(cleared.get("released"))
+    stopped_ok = bool(res.get("ok"))
+    out = {
+        "ok": stopped_ok,
+        "env": name,
+        "driver": drv.driver_name,
+        "down": res,
+        "force": False,
+        "lock_mode": "claim",
+        "lock_released": claim_released,
+        "was_locked": was_locked_before,
+        "lock_retained": bool(was_locked_before and not claim_released),
+        "claim_released": claim_released,
+        # Retained-claim failure: return the live claim_token once
+        # (operator stdout) so the retry can present --claim-token.
+        "claim_token": claim_token if (claim_token and not stopped_ok and not claim_released) else None,
+    }
+    if not stopped_ok:
+        out["hint"] = (
+            "Container stop failed; the stop-claim was retained. Retry with "
+            f"`ghostdesk env stop {name} --claim-token=<claim_token from this response>`, "
+            f"or `ghostdesk env unlock {name} --force` first."
+        )
+    _print_json(out)
+    return 0 if out["ok"] else 1
+
+
+def _handle_env_delete(
+    cfg: Any,
+    args: argparse.Namespace,
+    name: str,
+    target: SandboxEnvConfig,
+    env_lock_mod: Any,
+) -> int:
+    if args.confirm != name:
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "confirm_mismatch",
+                "hint": "Pass --confirm <env> with exactly the same name.",
+            }
+        )
+        return 1
+    if name == cfg.default_env:
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "cannot_delete_default_env",
+                "hint": f"The default environment {cfg.default_env!r} cannot be deleted.",
+            }
+        )
+        return 1
+
+    async def _delete() -> dict[str, Any]:
+        # R16: claim the env BEFORE purging, exactly like MCP env_delete.
+        cli_client_id = "local-stdio"
+        pre_lock = env_lock_mod.get_lock(cfg, name)
+        was_locked = pre_lock is not None and not env_lock_mod.is_claim(pre_lock)
+        begin_res = env_lock_mod.begin_delete(
+            cfg, name, cli_client_id, claim_token=(args.claim_token or None)
+        )
+        if not begin_res.get("ok"):
+            return {
+                "ok": False,
+                "env": name,
+                "error": str(begin_res.get("error") or "env_locked"),
+                "locked_by": begin_res.get("locked_by"),
+                "detail": begin_res.get("detail"),
+                "hint": (
+                    str(begin_res.get("hint") or "")
+                    or (
+                        "Environment is locked by another client; the delete "
+                        "claim was refused and no purge was executed. Wait for "
+                        "the holder to unlock, or run "
+                        f"`ghostdesk env unlock {name} --force` first."
+                    )
+                ),
+            }
+        lock_mode = str(begin_res.get("mode") or "claim")
+        claim_token = str(begin_res.get("claim_token") or "")
+        retain_claim = False
+        out: dict[str, Any] = {
+            "env": name,
+            "lock_mode": lock_mode,
+            "was_locked": bool(was_locked),
+        }
+        try:
+            drv = resolve_driver(cfg, override=args.driver) if args.driver else None
+            try:
+                purge = await purge_env_runtime(cfg, target, driver=drv)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                out["ok"] = False
+                out["error"] = "env_stop_failed"
+                out["detail"] = _scrub_token_text(
+                    str(exc), claim_token, target.daemon_token, cfg.daemon_token
+                )[:300]
+                return out
+            out.update(purge)
+            if not purge.get("down_ok"):
+                out["ok"] = False
+                out["error"] = "env_stop_failed"
+                return out
+            if not purge.get("remove_ok", True):
+                out["ok"] = False
+                out["error"] = "env_remove_failed"
+                return out
+            if lock_mode == "held":
+                lock_res = env_lock_mod.release(cfg, name, force=True)
+                out["lock_released"] = bool(lock_res.get("released"))
+            try:
+                out["config_deleted"] = cfg.delete_env(name)
+            except Exception as exc:
+                out["ok"] = False
+                out["error"] = _scrub_token_text(
+                    str(exc), claim_token, target.daemon_token, cfg.daemon_token
+                )
+                return out
+            try:
+                out.update(remove_env_workspace(cfg, target))
+            except Exception as exc:
+                out["ok"] = False
+                out["error"] = "env_workspace_remove_failed"
+                out["detail"] = _scrub_token_text(
+                    str(exc), claim_token, target.daemon_token, cfg.daemon_token
+                )[:300]
+                if lock_mode == "claim":
+                    retain_claim = True
+                    out["claim_token"] = claim_token or None
+                    out["claim_retained"] = True
+                    out["hint"] = (
+                        "Config already deleted; workspace cleanup failed and the "
+                        "delete claim was retained. Fix the workspace issue, then retry "
+                        f"`ghostdesk env delete {name} --confirm {name} --claim-token=<claim_token>`; "
+                        f"or `ghostdesk env unlock {name} --force` then retry the delete."
+                    )
+                return out
+            profile_dir = (cfg.profiles_dir / target.profile) if cfg.profiles_dir else None
+            out["profile_preserved"] = str(profile_dir) if profile_dir else None
+            out["snapshots_preserved"] = (
+                str(cfg.profiles_dir / ".snapshots" / target.profile)
+                if cfg.profiles_dir
+                else None
+            )
+            out["ok"] = True
+            out["deleted"] = True
+            return out
+        finally:
+            if lock_mode == "claim" and claim_token and retain_claim:
+                out["claim_released"] = False
+                out["lock_released"] = False
+            elif lock_mode == "claim" and claim_token:
+                cleared = env_lock_mod.clear_delete_claim(
+                    cfg, name, cli_client_id, claim_token
+                )
+                out["claim_released"] = bool(cleared.get("released"))
+                out["lock_released"] = bool(cleared.get("released"))
+
+    res = asyncio.run(_delete())
+    _print_json(res)
+    return 0 if res.get("ok") else 1
+
+
+def _handle_env(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    from . import env_lock
+
+    action = args.action
+    name = (args.name or "").strip().lower()
+    if action == "list":
+        return _handle_env_list(cfg, env_lock)
+
+    if not name:
+        parser.error(f"env {action} requires an environment name")
+
+    # R20 path-traversal guard (stop/delete): validate the name before
+    # any lookup or `state_dir/envs/<name>` path splice.
+    if action in ("stop", "delete") and not ENV_NAME_RE.fullmatch(name):
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "invalid_env_name",
+                "hint": "Environment names must match [a-z0-9][a-z0-9_-]{0,31}; refusing to act on an invalid name.",
+            }
+        )
+        return 1
+
+    if action == "unlock":
+        if not args.force:
+            _print_json(
+                {
+                    "ok": False,
+                    "env": name,
+                    "error": "force_required",
+                    "hint": (
+                        "Lock tokens are only held by the MCP client that acquired them; "
+                        "run `ghostdesk env unlock <env> --force` for a host-side override."
+                    ),
+                }
+            )
+            return 1
+        res = env_lock.release(cfg, name, force=True)
+        _print_json(res)
+        return 0 if res.get("ok") else 1
+
+    target = cfg.get_env(name)
+    if target is None:
+        if action == "delete":
+            residual = _cli_delete_residual_workspace(
+                cfg,
+                name,
+                confirm=args.confirm,
+                claim_token=(args.claim_token or None),
+            )
+            if residual is not None:
+                _print_json(residual)
+                return 0 if residual.get("ok") else 1
+        _print_json({"ok": False, "env": name, "error": "unknown_env"})
+        return 1
+
+    if action == "stop":
+        return _handle_env_stop(cfg, args, name, target, env_lock)
+    if action == "delete":
+        return _handle_env_delete(cfg, args, name, target, env_lock)
+    return 1
+
+
+def _handle_mcp_stdio(cfg: Any, args: argparse.Namespace) -> int:
+    asyncio.run(run_stdio_server(cfg, env_name=args.env))
+    return 0
+
+
+def _handle_profile(cfg: Any, args: argparse.Namespace) -> int:
+    pm = ProfileManager(cfg)
+    if args.action == "list":
+        _print_json({"profiles": pm.list_profiles()})
+        return 0
+    if args.action == "create":
+        meta = pm.ensure_profile(
+            args.name,
+            proxy=args.proxy,
+            tz=args.tz or cfg.tz,
+            lang=args.lang or cfg.lang,
+            resolution=args.resolution or cfg.resolution,
+        )
+        _print_json(meta)
+        return 0
+    if args.action == "clean-locks":
+        res = pm.clean_singleton_locks(args.name, terminate_active=args.terminate)
+        _print_json(res)
+        return 0 if res.get("cleared") else 1
+    return 1
+
+
+def _handle_snapshot(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    pm = ProfileManager(cfg)
+    if args.action == "list":
+        _print_json({"profile": args.profile, "snapshots": pm.list_snapshots(args.profile)})
+        return 0
+    if args.action == "create":
+        if not args.snapshot:
+            parser.error("snapshot create requires <profile> <snapshot>")
+        _print_json(pm.create_snapshot(args.profile, args.snapshot))
+        return 0
+    if args.action == "rollback":
+        if not args.snapshot:
+            parser.error("snapshot rollback requires <profile> <snapshot>")
+        _print_json(pm.rollback_snapshot(args.profile, args.snapshot))
+        return 0
+    if args.action == "clone":
+        if not args.snapshot:
+            parser.error("snapshot clone requires <src_profile> <dst_profile>")
+        _print_json(pm.clone_profile(args.profile, args.snapshot, overwrite=args.overwrite))
+        return 0
+    if args.action == "delete":
+        if not args.snapshot:
+            parser.error("snapshot delete requires <profile> <snapshot>")
+        deleted = pm.delete_snapshot(args.profile, args.snapshot)
+        _print_json({"profile": args.profile, "snapshot": args.snapshot, "deleted": deleted})
+        return 0 if deleted else 1
+    return 1
+
+
+def _handle_doctor(cfg: Any, args: argparse.Namespace) -> int:
+    drv = resolve_driver(cfg, override=args.driver) if args.driver else None
+    report = run_system_doctor(cfg, env_name=args.env, driver=drv)
+    _print_json(report)
+    return 0 if report.get("ok") else 1
+
+
+def _handle_agent_run(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    import os as _os
+    from pathlib import Path as _Path
+    from .agent_runner import GhostDeskAgentRunner, redact_sensitive_data
+
+    api_key = args.api_key or _os.environ.get("OPENAI_API_KEY", "")
+    if not api_key:
+        parser.error("agent-run requires --api-key or OPENAI_API_KEY")
+    gw_url = args.gateway_url or f"http://{cfg.gateway_host}:{cfg.gateway_port}"
+    env_name = str(args.env or "").strip() or "default"
+    agent_name = str(args.agent_name or "").strip() or "cli-agent-run"
+    purpose = str(args.purpose or "").strip() or f"CLI agent run: {args.prompt[:160]}"
+    try:
+        cid, csec = oauth.create_client(cfg, env_name=env_name, label="cli-agent-run")
+    except ValueError as exc:
+        # R19: unknown --env is refused, never auto-created.
+        _print_json(
+            {
+                "ok": False,
+                "error": "unknown_env",
+                "env": env_name,
+                "detail": str(exc),
+                "hint": "Create the environment first (MCP env_create tool), then retry.",
+            }
+        )
+        return 1
+
+    async def _run_cli_agent():
+        runner = GhostDeskAgentRunner(
+            gateway_url=gw_url,
+            client_id=cid,
+            client_secret=csec,
+            llm_base_url=args.api_base,
+            llm_api_key=api_key,
+            model=args.model,
+            max_steps=args.max_steps,
+            max_images_in_context=0 if args.no_multimodal else 2,
+            transcript_path=args.output_json or None,
+            env_name=env_name,
+            agent_name=agent_name,
+            purpose=purpose,
+            lock_ttl=int(getattr(args, "lock_ttl", 86400) or 86400),
+        )
+        try:
+            return await runner.run(args.prompt)
+        finally:
+            await runner.aclose()
+
+    try:
+        res = asyncio.run(_run_cli_agent())
+    finally:
+        try:
+            oauth.delete_client(cfg, cid)
+        except Exception:
+            pass
+    payload = res.to_dict()
+    if args.output_json:
+        _Path(args.output_json).write_text(
+            json.dumps(redact_sensitive_data(payload), ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    _print_json(payload)
+    return 0 if res.ok else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(_rewrite_claim_token_argv(argv))
     cfg = load_config(args.config)
 
-    cmd = args.subcommand
-
-    if cmd == "up":
-        if args.driver:
-            cfg.runtime_driver = args.driver
-        if args.gpu:
-            cfg.gpu_mode = args.gpu
-            env = cfg.ensure_env(args.env)
-            env.gpu_mode = args.gpu
-        if args.port:
-            cfg.gateway_port = args.port
-        drv = resolve_driver(cfg, override=args.driver)
-        result = drv.up(env_name=args.env)
-        _print_json(result)
-        return 0 if result.get("ok") else 1
-
-    if cmd == "down":
-        drv = resolve_driver(cfg, override=args.driver)
-        result = drv.down(env_name=args.env)
-        _print_json(result)
-        return 0 if result.get("ok") else 1
-
-    if cmd == "status":
-        drv = resolve_driver(cfg, override=args.driver)
-        _print_json(drv.status(env_name=args.env))
-        return 0
-
-    if cmd == "gateway":
-        host = args.host or cfg.gateway_host
-        port = args.port or cfg.gateway_port
-        cfg.gateway_host = host
-        cfg.gateway_port = port
-        app = create_gateway_app(cfg)
-        print(f"GhostDesk gateway listening on http://{host}:{port}")
-        print(
-            f"  Web Console: http://{host}:{port}/ui "
-            "(run `ghostdesk ui` on the host for the one-time bootstrap URL; "
-            "bootstrap token expires in 600s, then a 12h HttpOnly session cookie)"
-        )
-        print(f"  MCP endpoint: http://{host}:{port}/mcp")
-        uvicorn.run(app, host=host, port=port, log_level="info")
-        return 0
-
-    if cmd == "ui":
-        host = args.host or cfg.gateway_host
-        port = args.port or cfg.gateway_port
-        try:
-            token = oauth.create_ui_bootstrap_token(cfg, env_name=args.env, ttl=args.ttl)
-        except ValueError as exc:
-            # R19: unknown --env is refused, never auto-created.
-            _print_json(
-                {
-                    "ok": False,
-                    "error": "unknown_env",
-                    "env": args.env,
-                    "detail": str(exc),
-                    "hint": "Create the environment first (MCP env_create tool), then retry.",
-                }
-            )
-            return 1
-        url = f"http://{host}:{port}/ui?token={token}"
-        if args.json:
-            _print_json({"env": args.env, "url": url, "expires_in": args.ttl})
-        else:
-            sys.stdout.write(url + "\n")
-            sys.stdout.flush()
-        return 0
-
-    if cmd == "mcp-client":
-        if args.action == "create":
-            allowed = _parse_env_list(args.allow_env) or None
-            try:
-                cid, secret = oauth.create_client(
-                    cfg,
-                    env_name=args.env,
-                    label=args.label,
-                    allowed_envs=allowed,
-                )
-            except ValueError as exc:
-                # R19: unknown --env is refused, never auto-created.
-                _print_json(
-                    {
-                        "ok": False,
-                        "error": "unknown_env",
-                        "env": args.env,
-                        "detail": str(exc),
-                        "hint": "Create the environment first (MCP env_create tool), then retry.",
-                    }
-                )
-                return 1
-            _print_json(
-                {
-                    "env": args.env,
-                    "label": args.label,
-                    "client_id": cid,
-                    "client_secret": secret,
-                    # R23: mirror `oauth.create_client`'s final stored
-                    # list (bound home env always first/included).
-                    "allowed_envs": [args.env]
-                    + [a for a in (allowed or []) if a != args.env],
-                    "mcp_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/mcp",
-                    "token_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/oauth/token",
-                    "note": "client_secret is shown ONLY once and stored solely as a salted SHA-256 hash.",
-                }
-            )
-            return 0
-        if args.action == "list":
-            env_filter = None if args.env == "all" else args.env
-            _print_json({"clients": oauth.list_clients(cfg, env_name=env_filter)})
-            return 0
-        if args.action == "revoke":
-            cid = (args.client_id or args.target_id).strip()
-            if not cid:
-                parser.error("mcp-client revoke requires --client-id <ID> or positional <ID>")
-            revoked = oauth.revoke_client(cfg, cid)
-            _print_json({"client_id": cid, "revoked": revoked})
-            return 0 if revoked else 1
-
-    if cmd == "env":
-        from . import env_lock
-
-        action = args.action
-        name = (args.name or "").strip().lower()
-        if action == "list":
-            locks = {
-                item["env"]: {
-                    key: item.get(key)
-                    for key in ("agent_name", "purpose", "acquired_at", "expires_at")
-                }
-                for item in env_lock.list_locks(cfg)
-            }
-            envs = [
-                {
-                    "name": env.name,
-                    "enabled": env.enabled,
-                    "profile": env.profile,
-                    "gpu_mode": env.gpu_mode,
-                    "daemon_endpoint": f"{env.daemon_host}:{env.daemon_port}",
-                    "vnc_port": env.vnc_port,
-                    "allow_js_eval": True,  # deprecated恒true: no JS gate (R26)
-                    "lock": locks.get(env.name),
-                }
-                for env in sorted(cfg.envs.values(), key=lambda e: e.name)
-            ]
-            _print_json(
-                {
-                    "environments": envs,
-                    "count": len(envs),
-                    "default_env": cfg.default_env,
-                }
-            )
-            return 0
-
-        if not name:
-            parser.error(f"env {action} requires an environment name")
-
-        # R20 path-traversal guard (stop/delete): validate the name before
-        # any lookup or `state_dir/envs/<name>` path splice (the delete
-        # residual-workspace path splices it directly). Illegally named
-        # envs (e.g. "..", "../x") get a structured refusal here; a
-        # hand-written config row with such a name is additionally blocked
-        # at the workspace-removal layer (`_removable_env_workspace`).
-        if action in ("stop", "delete") and not ENV_NAME_RE.fullmatch(name):
-            _print_json(
-                {
-                    "ok": False,
-                    "env": name,
-                    "error": "invalid_env_name",
-                    "hint": "Environment names must match [a-z0-9][a-z0-9_-]{0,31}; refusing to act on an invalid name.",
-                }
-            )
-            return 1
-
-        if action == "unlock":
-            if not args.force:
-                _print_json(
-                    {
-                        "ok": False,
-                        "env": name,
-                        "error": "force_required",
-                        "hint": (
-                            "Lock tokens are only held by the MCP client that acquired them; "
-                            "run `ghostdesk env unlock <env> --force` for a host-side override."
-                        ),
-                    }
-                )
-                return 1
-            res = env_lock.release(cfg, name, force=True)
-            _print_json(res)
-            return 0 if res.get("ok") else 1
-
-        target = cfg.get_env(name)
-        if target is None:
-            if action == "delete":
-                # R19: config already deleted by a failed delete whose
-                # workspace cleanup did not finish -- offer the workspace
-                # cleanup retry path instead of a dead-end unknown_env.
-                residual = _cli_delete_residual_workspace(
-                    cfg,
-                    name,
-                    confirm=args.confirm,
-                    claim_token=(args.claim_token or None),
-                )
-                if residual is not None:
-                    _print_json(residual)
-                    return 0 if residual.get("ok") else 1
-            _print_json({"ok": False, "env": name, "error": "unknown_env"})
-            return 1
-
-        if action == "stop":
-            # R19 semantics, aligned with MCP env_stop where the CLI's
-            # host-fallback identity allows:
-            # - A real env lock (non-claim) held and no --force ->
-            #   structured refusal; the container is NOT stopped. The
-            #   CLI holds no holder lock_token, so unlike MCP env_stop
-            #   (whose holder-token path stops and then releases by
-            #   default)/without presenting it the host fallback cannot
-            #   prove holder consent -- `--force` is that proof.
-            # - No real lock -> claim placeholder (operation="stop"),
-            #   exactly like MCP: down runs under the claim; success
-            #   clears it, a returned failure retains it and returns its
-            #   claim_token for a `--claim-token` retry.
-            # - --force -> stop and force-release whatever row exists.
-            cli_client_id = "local-stdio"
-            drv = resolve_driver(cfg, override=args.driver)
-            row_before = env_lock.get_lock(cfg, name)
-            was_locked_before = row_before is not None
-            was_real_lock = was_locked_before and not env_lock.is_claim(row_before)
-            if was_real_lock and not args.force:
-                foreign = str(row_before["client_id"]) != cli_client_id  # type: ignore[index]
-                _print_json(
-                    {
-                        "ok": False,
-                        "env": name,
-                        "error": "env_locked" if foreign else "lock_token_required",
-                        "locked_by": env_lock.public_lock(row_before),
-                        "driver": drv.driver_name,
-                        "down": None,
-                        "force": False,
-                        "lock_mode": "held",
-                        "lock_released": False,
-                        "was_locked": True,
-                        "lock_retained": True,
-                        "claim_token": None,
-                        "hint": (
-                            "Environment is locked by a real env lock; the container was NOT "
-                            "stopped. Wait for the holder to env_unlock/env_stop with its "
-                            "lock_token, or run "
-                            f"`ghostdesk env stop {name} --force` as the host operator override."
-                        ),
-                    }
-                )
-                return 1
-            if args.force:
-                res = drv.down(name)
-                lock_res: dict[str, Any] = {
-                    "released": False,
-                    "was_locked": was_locked_before,
-                }
-                if res.get("ok"):
-                    lock_res = env_lock.release(cfg, name, force=True)
-                lock_released = bool(lock_res.get("released"))
-                out_force: dict[str, Any] = {
-                    "ok": bool(res.get("ok")),
-                    "env": name,
-                    "driver": drv.driver_name,
-                    "down": res,
-                    "force": True,
-                    "lock_mode": "force",
-                    "lock_released": lock_released,
-                    "was_locked": bool(lock_res.get("was_locked", was_locked_before)),
-                    "lock_retained": bool(was_real_lock and not lock_released),
-                    "claim_token": None,
-                }
-                _print_json(out_force)
-                return 0 if out_force["ok"] else 1
-            begin_res = env_lock.begin_delete(
-                cfg,
-                name,
-                cli_client_id,
-                operation="stop",
-                agent_name="env_stop",
-                purpose="stop-claim",
-                claim_token=(args.claim_token or None),
-            )
-            if not begin_res.get("ok"):
-                _print_json(
-                    {
-                        "ok": False,
-                        "env": name,
-                        "error": str(begin_res.get("error") or "env_locked"),
-                        "locked_by": begin_res.get("locked_by"),
-                        "detail": begin_res.get("detail"),
-                        "driver": drv.driver_name,
-                        "down": None,
-                        "force": False,
-                        "lock_mode": "claim",
-                        "lock_released": False,
-                        "was_locked": was_locked_before,
-                        "lock_retained": was_locked_before,
-                        "claim_token": None,
-                        "hint": (
-                            str(begin_res.get("hint") or "")
-                            or "The stop claim was refused; no container stop was executed."
-                        ),
-                    }
-                )
-                return 1
-            claim_token = str(begin_res.get("claim_token") or "")
-            try:
-                res = drv.down(name)
-            except Exception as exc:
-                # MCP口径: a raising down clears our own claim (token dead)
-                # and answers a structured failure; retry needs no token.
-                cleared_exc = (
-                    env_lock.clear_delete_claim(cfg, name, cli_client_id, claim_token)
-                    if claim_token
-                    else {"released": False}
-                )
-                detail = _scrub_token_text(str(exc), claim_token, target.daemon_token, cfg.daemon_token)[:300]
-                _print_json(
-                    {
-                        "ok": False,
-                        "env": name,
-                        "error": "env_stop_failed",
-                        "detail": detail,
-                        "driver": drv.driver_name,
-                        "down": {"ok": False, "error": detail},
-                        "force": False,
-                        "lock_mode": "claim",
-                        "lock_released": False,
-                        "was_locked": was_locked_before,
-                        "lock_retained": False,
-                        "claim_released": bool(cleared_exc.get("released")),
-                        "claim_token": None,
-                        "hint": "driver.down raised; the stop-claim was cleared, retry `env stop`.",
-                    }
-                )
-                return 1
-            claim_released = False
-            if res.get("ok") and claim_token:
-                cleared = env_lock.clear_delete_claim(cfg, name, cli_client_id, claim_token)
-                claim_released = bool(cleared.get("released"))
-            stopped_ok = bool(res.get("ok"))
-            out = {
-                "ok": stopped_ok,
-                "env": name,
-                "driver": drv.driver_name,
-                "down": res,
-                "force": False,
-                "lock_mode": "claim",
-                "lock_released": claim_released,
-                "was_locked": was_locked_before,
-                "lock_retained": bool(was_locked_before and not claim_released),
-                "claim_released": claim_released,
-                # Retained-claim failure: return the live claim_token once
-                # (operator stdout) so the retry can present --claim-token.
-                "claim_token": claim_token if (claim_token and not stopped_ok and not claim_released) else None,
-            }
-            if not stopped_ok:
-                out["hint"] = (
-                    "Container stop failed; the stop-claim was retained. Retry with "
-                    f"`ghostdesk env stop {name} --claim-token=<claim_token from this response>`, "
-                    f"or `ghostdesk env unlock {name} --force` first."
-                )
-            _print_json(out)
-            return 0 if out["ok"] else 1
-
-        if action == "delete":
-            if args.confirm != name:
-                _print_json(
-                    {
-                        "ok": False,
-                        "env": name,
-                        "error": "confirm_mismatch",
-                        "hint": "Pass --confirm <env> with exactly the same name.",
-                    }
-                )
-                return 1
-            if name == cfg.default_env:
-                _print_json(
-                    {
-                        "ok": False,
-                        "env": name,
-                        "error": "cannot_delete_default_env",
-                        "hint": f"The default environment {cfg.default_env!r} cannot be deleted.",
-                    }
-                )
-                return 1
-
-            async def _delete() -> dict[str, Any]:
-                # R16: claim the env BEFORE purging, exactly like MCP
-                # env_delete, so a concurrent env_select cannot grab the
-                # lock and start the container mid-purge. The CLI's local
-                # operator identity is the same口径 as stdio
-                # (`local-stdio`, see mcp_tools._caller_client_id);
-                # begin_delete applies the shared DELETE_CLAIM_TTL.
-                # Refusal (foreign lock / held lock without its token)
-                # returns a structured error and never purges.
-                cli_client_id = "local-stdio"
-                pre_lock = env_lock.get_lock(cfg, name)
-                was_locked = pre_lock is not None and not env_lock.is_claim(pre_lock)
-                begin_res = env_lock.begin_delete(
-                    cfg, name, cli_client_id, claim_token=(args.claim_token or None)
-                )
-                if not begin_res.get("ok"):
-                    return {
-                        "ok": False,
-                        "env": name,
-                        "error": str(begin_res.get("error") or "env_locked"),
-                        "locked_by": begin_res.get("locked_by"),
-                        "detail": begin_res.get("detail"),
-                        "hint": (
-                            str(begin_res.get("hint") or "")
-                            or (
-                                "Environment is locked by another client; the delete "
-                                "claim was refused and no purge was executed. Wait for "
-                                "the holder to unlock, or run "
-                                f"`ghostdesk env unlock {name} --force` first."
-                            )
-                        ),
-                    }
-                lock_mode = str(begin_res.get("mode") or "claim")
-                claim_token = str(begin_res.get("claim_token") or "")
-                # R19: set only by the workspace-failure path below (config
-                # already deleted) -- the finally must NOT clear the claim
-                # there, so the failure stays retryable (see hint in out).
-                retain_claim = False
-                out: dict[str, Any] = {
-                    "env": name,
-                    "lock_mode": lock_mode,
-                    "was_locked": bool(was_locked),
-                }
-                try:
-                    drv = resolve_driver(cfg, override=args.driver) if args.driver else None
-                    # Shared purge path with MCP env_delete (no third copy).
-                    try:
-                        purge = await purge_env_runtime(cfg, target, driver=drv)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        out["ok"] = False
-                        out["error"] = "env_stop_failed"
-                        # R18: scrub credential plaintext (delete-claim /
-                        # daemon tokens in scope + token-shaped fragments).
-                        out["detail"] = _scrub_token_text(
-                            str(exc), claim_token, target.daemon_token, cfg.daemon_token
-                        )[:300]
-                        return out
-                    out.update(purge)
-                    if not purge.get("down_ok"):
-                        out["ok"] = False
-                        out["error"] = "env_stop_failed"
-                        return out
-                    if not purge.get("remove_ok", True):
-                        out["ok"] = False
-                        out["error"] = "env_remove_failed"
-                        return out
-                    if lock_mode == "held":
-                        # Unreachable without a holder token (begin_delete
-                        # refuses above), kept for completeness: a held
-                        # real lock is released only on this success path.
-                        lock_res = env_lock.release(cfg, name, force=True)
-                        out["lock_released"] = bool(lock_res.get("released"))
-                    try:
-                        out["config_deleted"] = cfg.delete_env(name)
-                    except Exception as exc:
-                        out["ok"] = False
-                        out["error"] = _scrub_token_text(
-                            str(exc), claim_token, target.daemon_token, cfg.daemon_token
-                        )
-                        return out
-                    try:
-                        out.update(remove_env_workspace(cfg, target))
-                    except Exception as exc:
-                        out["ok"] = False
-                        out["error"] = "env_workspace_remove_failed"
-                        out["detail"] = _scrub_token_text(
-                            str(exc), claim_token, target.daemon_token, cfg.daemon_token
-                        )[:300]
-                        # R19: config is already deleted (`config_deleted`
-                        # above) but the workspace remains. Retain the
-                        # claim and return its token in this operator
-                        # response so cleanup is retryable: rerun delete
-                        # with --claim-token, or `env unlock --force` then
-                        # rerun delete (residual workspace-cleanup path).
-                        # (MCP env_delete differs deliberately: its error
-                        # responses carry no token plaintext (R17) and it
-                        # clears the claim server-side instead.)
-                        if lock_mode == "claim":
-                            retain_claim = True
-                            out["claim_token"] = claim_token or None
-                            out["claim_retained"] = True
-                            out["hint"] = (
-                                "Config already deleted; workspace cleanup failed and the "
-                                "delete claim was retained. Fix the workspace issue, then retry "
-                                f"`ghostdesk env delete {name} --confirm {name} --claim-token=<claim_token>`; "
-                                f"or `ghostdesk env unlock {name} --force` then retry the delete."
-                            )
-                        return out
-                    profile_dir = (cfg.profiles_dir / target.profile) if cfg.profiles_dir else None
-                    out["profile_preserved"] = str(profile_dir) if profile_dir else None
-                    # Real snapshots root is profiles/.snapshots/<profile>
-                    # (profiles.ProfileManager.snapshots_root), NOT
-                    # profiles/<profile>/.snapshots.
-                    out["snapshots_preserved"] = (
-                        str(cfg.profiles_dir / ".snapshots" / target.profile)
-                        if cfg.profiles_dir
-                        else None
-                    )
-                    out["ok"] = True
-                    out["deleted"] = True
-                    return out
-                finally:
-                    # Atomically clear OUR claim (client+token ownership
-                    # re-verified inside env_lock) on success AND failure,
-                    # so a failed delete is immediately retryable instead
-                    # of stranding the claim to its TTL. A real held lock
-                    # is never cleared through the claim path.
-                    if lock_mode == "claim" and claim_token and retain_claim:
-                        # Workspace-failure-after-config-delete (R19):
-                        # claim intentionally retained + returned above.
-                        out["claim_released"] = False
-                        out["lock_released"] = False
-                    elif lock_mode == "claim" and claim_token:
-                        cleared = env_lock.clear_delete_claim(
-                            cfg, name, cli_client_id, claim_token
-                        )
-                        out["claim_released"] = bool(cleared.get("released"))
-                        out["lock_released"] = bool(cleared.get("released"))
-
-            res = asyncio.run(_delete())
-            _print_json(res)
-            return 0 if res.get("ok") else 1
-
-    if cmd == "mcp-stdio":
-        asyncio.run(run_stdio_server(cfg, env_name=args.env))
-        return 0
-
-    if cmd == "profile":
-        pm = ProfileManager(cfg)
-        if args.action == "list":
-            _print_json({"profiles": pm.list_profiles()})
-            return 0
-        if args.action == "create":
-            meta = pm.ensure_profile(
-                args.name,
-                proxy=args.proxy,
-                tz=args.tz or cfg.tz,
-                lang=args.lang or cfg.lang,
-                resolution=args.resolution or cfg.resolution,
-            )
-            _print_json(meta)
-            return 0
-        if args.action == "clean-locks":
-            res = pm.clean_singleton_locks(args.name, terminate_active=args.terminate)
-            _print_json(res)
-            return 0 if res.get("cleared") else 1
-
-    if cmd == "snapshot":
-        pm = ProfileManager(cfg)
-        if args.action == "list":
-            _print_json({"profile": args.profile, "snapshots": pm.list_snapshots(args.profile)})
-            return 0
-        if args.action == "create":
-            if not args.snapshot:
-                parser.error("snapshot create requires <profile> <snapshot>")
-            _print_json(pm.create_snapshot(args.profile, args.snapshot))
-            return 0
-        if args.action == "rollback":
-            if not args.snapshot:
-                parser.error("snapshot rollback requires <profile> <snapshot>")
-            _print_json(pm.rollback_snapshot(args.profile, args.snapshot))
-            return 0
-        if args.action == "clone":
-            if not args.snapshot:
-                parser.error("snapshot clone requires <src_profile> <dst_profile>")
-            _print_json(pm.clone_profile(args.profile, args.snapshot, overwrite=args.overwrite))
-            return 0
-        if args.action == "delete":
-            if not args.snapshot:
-                parser.error("snapshot delete requires <profile> <snapshot>")
-            deleted = pm.delete_snapshot(args.profile, args.snapshot)
-            _print_json({"profile": args.profile, "snapshot": args.snapshot, "deleted": deleted})
-            return 0 if deleted else 1
-
-    if cmd == "doctor":
-        drv = resolve_driver(cfg, override=args.driver) if args.driver else None
-        report = run_system_doctor(cfg, env_name=args.env, driver=drv)
-        _print_json(report)
-        return 0 if report.get("ok") else 1
-
-    if cmd == "agent-run":
-        import os as _os
-        from pathlib import Path as _Path
-        from .agent_runner import GhostDeskAgentRunner, redact_sensitive_data
-
-        api_key = args.api_key or _os.environ.get("OPENAI_API_KEY", "")
-        if not api_key:
-            parser.error("agent-run requires --api-key or OPENAI_API_KEY")
-        gw_url = args.gateway_url or f"http://{cfg.gateway_host}:{cfg.gateway_port}"
-        # Pure-whitespace values count as omitted (strip before judging).
-        env_name = str(args.env or "").strip() or "default"
-        agent_name = str(args.agent_name or "").strip() or "cli-agent-run"
-        purpose = str(args.purpose or "").strip() or f"CLI agent run: {args.prompt[:160]}"
-        # Temporary per-run client (client_credentials): created for this
-        # invocation only and deleted in the finally below, on success or
-        # failure alike. Pre-existing clients are never touched — only the
-        # row created on the line above is removed.
-        try:
-            cid, csec = oauth.create_client(cfg, env_name=env_name, label="cli-agent-run")
-        except ValueError as exc:
-            # R19: unknown --env is refused, never auto-created.
-            _print_json(
-                {
-                    "ok": False,
-                    "error": "unknown_env",
-                    "env": env_name,
-                    "detail": str(exc),
-                    "hint": "Create the environment first (MCP env_create tool), then retry.",
-                }
-            )
-            return 1
-
-        async def _run_cli_agent():
-            runner = GhostDeskAgentRunner(
-                gateway_url=gw_url,
-                client_id=cid,
-                client_secret=csec,
-                llm_base_url=args.api_base,
-                llm_api_key=api_key,
-                model=args.model,
-                max_steps=args.max_steps,
-                max_images_in_context=0 if args.no_multimodal else 2,
-                transcript_path=args.output_json or None,
-                env_name=env_name,
-                agent_name=agent_name,
-                purpose=purpose,
-                lock_ttl=int(getattr(args, "lock_ttl", 86400) or 86400),
-            )
-            try:
-                return await runner.run(args.prompt)
-            finally:
-                await runner.aclose()
-
-        try:
-            res = asyncio.run(_run_cli_agent())
-        finally:
-            try:
-                oauth.delete_client(cfg, cid)
-            except Exception:
-                pass
-        payload = res.to_dict()
-        if args.output_json:
-            # Persisted transcript file gets the same recursive credential
-            # redaction as agent_runner._flush_transcript (R16); stdout
-            # keeps the live payload for the operator running the CLI.
-            _Path(args.output_json).write_text(
-                json.dumps(redact_sensitive_data(payload), ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-        _print_json(payload)
-        return 0 if res.ok else 1
-
-    return 1
+    handlers = {
+        "up": lambda: _handle_up(cfg, args),
+        "down": lambda: _handle_down(cfg, args),
+        "status": lambda: _handle_status(cfg, args),
+        "gateway": lambda: _handle_gateway(cfg, args),
+        "ui": lambda: _handle_ui(cfg, args),
+        "mcp-client": lambda: _handle_mcp_client(cfg, args, parser),
+        "env": lambda: _handle_env(cfg, args, parser),
+        "mcp-stdio": lambda: _handle_mcp_stdio(cfg, args),
+        "profile": lambda: _handle_profile(cfg, args),
+        "snapshot": lambda: _handle_snapshot(cfg, args, parser),
+        "doctor": lambda: _handle_doctor(cfg, args),
+        "agent-run": lambda: _handle_agent_run(cfg, args, parser),
+    }
+    handler = handlers.get(args.subcommand)
+    return handler() if handler is not None else 1
 
 
 if __name__ == "__main__":

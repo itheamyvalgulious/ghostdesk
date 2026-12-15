@@ -959,25 +959,36 @@ async def handle_env_select(
                 up_res.get("error", ""), lock_token, lock_res.get("lock_token")
             ),
         }
-        # Retry the post-start health probe (slow container/daemon boot
-        # routinely outlasts a single 2.5s probe): immediate first
-        # attempt, then backoff 0.5s -> 2s inside a ~25s total window;
-        # stop at the first successful probe.
-        health = await asyncio.to_thread(
-            _probe_daemon_health, target, timeout=probe_timeout_sec
-        )
-        _probe_deadline = time.monotonic() + max(0.0, float(probe_total_sec))
-        _probe_delay = max(0.0, float(probe_initial_delay_sec))
-        _probe_max_delay = max(_probe_delay, float(probe_max_delay_sec))
-        while health is None:
-            _remaining = _probe_deadline - time.monotonic()
-            if _remaining <= 0:
-                break
-            await asyncio.sleep(min(_probe_delay, _remaining))
+        # Avoid redundant post-`up` health probe when the driver already verified
+        # live `/healthz` (`control_mode` / `screen_size` present and `ok=True`).
+        _up_dh = up_res.get("daemon_health") if isinstance(up_res, dict) else None
+        if (
+            started_now
+            and isinstance(_up_dh, dict)
+            and _up_dh.get("ok") is True
+            and ("control_mode" in _up_dh or "screen_size" in _up_dh)
+        ):
+            health = _up_dh
+        else:
+            # Retry the post-start health probe (slow container/daemon boot
+            # routinely outlasts a single 2.5s probe): immediate first
+            # attempt, then backoff 0.5s -> 2s inside a ~25s total window;
+            # stop at the first successful probe.
             health = await asyncio.to_thread(
                 _probe_daemon_health, target, timeout=probe_timeout_sec
             )
-            _probe_delay = min(_probe_delay * 2 if _probe_delay else _probe_max_delay, _probe_max_delay)
+            _probe_deadline = time.monotonic() + max(0.0, float(probe_total_sec))
+            _probe_delay = max(0.0, float(probe_initial_delay_sec))
+            _probe_max_delay = max(_probe_delay, float(probe_max_delay_sec))
+            while health is None:
+                _remaining = _probe_deadline - time.monotonic()
+                if _remaining <= 0:
+                    break
+                await asyncio.sleep(min(_probe_delay, _remaining))
+                health = await asyncio.to_thread(
+                    _probe_daemon_health, target, timeout=probe_timeout_sec
+                )
+                _probe_delay = min(_probe_delay * 2 if _probe_delay else _probe_max_delay, _probe_max_delay)
     if health is None:
         # A lock acquired fresh by THIS call (not a renewal) must not be
         # stranded for the full TTL when the start/probe ultimately

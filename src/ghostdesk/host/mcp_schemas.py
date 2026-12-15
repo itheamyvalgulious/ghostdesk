@@ -44,7 +44,11 @@ CADENCE_SCHEMA = {
 VERIFY_SCHEMA = {
     "type": "string",
     "enum": ["full", "light", "none"],
-    "description": "Post-action verification depth: 'full' = structural probe supplement on change, 'light' = state/frame probe only (default for hover/scroll), 'none' = skip verification.",
+    "description": (
+        "Post-action verification depth: 'full' = structural probe supplement on change "
+        "(default for click/type/press/drag), 'light' = state/frame probe only "
+        "(default for hover/scroll/scroll_to/ui_action), 'none' = skip verification."
+    ),
 }
 
 TOOLS: list[dict[str, Any]] = [
@@ -54,10 +58,10 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Perceive active browser/desktop state (`Perceive -> Ground (@eN)`). "
             "Returns `snapshot_id`, active window/tab metadata, and compact `@e1..@eN` element table "
-            "budgeted to ~1k-3k tokens, plus optional PNG screenshot block. "
+            "budgeted to MAX_OBSERVE_CHARS=8800 (~2.2k tokens), plus optional PNG screenshot block. "
             "Table shows the viewport-prioritised, budget-trimmed subset: the header's `N shown / M total` "
             "and `coverage:` line report the true candidate/page totals, so M > N is normal on long pages — "
-            "scroll then re-observe, or use view=document, instead of expecting every element at once. "
+            "scroll then re-observe, or use scope='document', instead of expecting every element at once. "
             "To read a long page/form end-to-end use mode=\"markdown\" with offset/max_chars pagination "
             "(mode=\"text\" is a legacy alias of mode=\"markdown\"). "
             "Hidden native controls behind custom styling appear as their visible label/proxy element; click its @eN ref. "
@@ -115,7 +119,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "include_screenshot": {
                     "type": "boolean",
-                    "description": "Attach MCP image/png content block alongside @eN table (default: false).",
+                    "description": "Attach MCP image/png content block (resized to max_width=1280) alongside @eN table (default: false).",
                 },
                 "som": {
                     "type": "boolean",
@@ -123,7 +127,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "max_elements": {
                     "type": "integer",
-                    "description": "Maximum interactive/salient @eN elements to emit (default: 120).",
+                    "description": "Maximum interactive/salient @eN elements to emit (default: 120, clamped 1..250).",
                 },
             }
         ),
@@ -133,7 +137,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Whole-page / whole-window search without scrolling and without the observe display budget: "
             "find by text substring, regex pattern, role, CSS selector (browser), checked state, or near_text disambiguation. "
-            "Returns total matches plus a paginated slice; matches are registered into the current snapshot as @eN refs you can click directly. "
+            "Returns structured JSON (`total`, `matches`, `elements`, `snapshot_id`, `untrusted_content`) with a paginated slice; "
+            "matches are registered into the current snapshot as @eN refs you can click directly. "
             "Use this to locate offscreen/long-page targets (e.g. text='False', near_text='Question 17') instead of scrolling blindly."
         ),
         "inputSchema": _schema(
@@ -206,6 +211,8 @@ TOOLS: list[dict[str, Any]] = [
                 "role": {"type": "string", "description": "Role filter to disambiguate text matches (e.g. 'radio')."},
                 "index": {"type": "integer", "description": "0-based index among text matches (default: 0)."},
                 "near_text": {"type": "string", "description": "Anchor text near the intended match for disambiguation."},
+                "snapshot_id": {"type": "string", "description": "Snapshot the ref belongs to (defaults to latest)."},
+                "exact": {"type": "boolean", "description": "Click exact bbox center instead of Gaussian safe-zone sampling (default: false)."},
                 "verify": VERIFY_SCHEMA,
                 "x": {"type": "integer", "description": "Fallback physical screen X coordinate."},
                 "y": {"type": "integer", "description": "Fallback physical screen Y coordinate."},
@@ -236,6 +243,7 @@ TOOLS: list[dict[str, Any]] = [
             {
                 "text": {"type": "string", "description": "Text to enter."},
                 "ref": {"type": "string", "description": "Optional @eN target input to click/focus first."},
+                "snapshot_id": {"type": "string", "description": "Snapshot the ref belongs to (defaults to latest)."},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "clear_first": {"type": "boolean", "description": "Select-all & clear existing text before typing."},
@@ -289,7 +297,10 @@ TOOLS: list[dict[str, Any]] = [
                 "dx": {"type": "number", "description": "Legacy horizontal delta expressed in `unit` (default: 0)."},
                 "dy": {"type": "number", "description": "Legacy vertical delta expressed in `unit` (+down / -up; when amount/dx/dy are all omitted, amount=0.8 viewport is used)."},
                 "viewport_px": {"type": "number", "description": "Explicit viewport height for unit='viewport' (defaults to live CSS viewport)."},
+                "viewport_width_px": {"type": "number", "description": "Explicit viewport width for horizontal unit='viewport' (defaults to live CSS viewport width)."},
+                "window_id": {"type": "integer", "description": "Native target Sway window id for scroll metric capture."},
                 "ref": {"type": "string"},
+                "snapshot_id": {"type": "string", "description": "Snapshot the ref belongs to (defaults to latest)."},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "coord_space": COORD_SPACE_SCHEMA,
@@ -303,7 +314,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Scroll so a target lands in view: by `ref`/`selector`/`text` (browser scrolls the node into view; "
             "native wheels it toward the window centre) or by `percent` 0.0-1.0 of the document/window. "
-            "Returns real scroll_y_before/scroll_y_after/doc_height/at_top/at_bottom."
+            "Returns Post-Action `verify` plus `action` metrics (`scroll_y_before`, `scroll_y_after`, `doc_height`, `at_top`, `at_bottom`)."
         ),
         "inputSchema": _schema(
             {
@@ -316,6 +327,8 @@ TOOLS: list[dict[str, Any]] = [
                 "near_text": {"type": "string", "description": "Anchor text for disambiguation."},
                 "window_id": {"type": "integer", "description": "Native target Sway window id (daemon scroll/selection scope)."},
                 "snapshot_id": {"type": "string", "description": "Snapshot the ref belongs to (defaults to latest)."},
+                "viewport_px": {"type": "number", "description": "Explicit viewport height for percent calculation."},
+                "coord_space": COORD_SPACE_SCHEMA,
                 "cadence": CADENCE_SCHEMA,
                 "verify": VERIFY_SCHEMA,
             }
@@ -332,6 +345,7 @@ TOOLS: list[dict[str, Any]] = [
                 "to_ref": {"type": "string"},
                 "to_x": {"type": "integer"},
                 "to_y": {"type": "integer"},
+                "snapshot_id": {"type": "string", "description": "Snapshot the refs belong to (defaults to latest)."},
                 "button": {"type": "string", "enum": ["left", "right", "middle"]},
                 "hold_ms": {"type": "integer"},
                 "coord_space": COORD_SPACE_SCHEMA,
@@ -347,6 +361,11 @@ TOOLS: list[dict[str, Any]] = [
             {
                 "ref": {"type": "string"},
                 "text": {"type": "string"},
+                "role": {"type": "string", "description": "Role filter to disambiguate text matches."},
+                "index": {"type": "integer", "description": "0-based index among text matches (default: 0)."},
+                "near_text": {"type": "string", "description": "Anchor text near the intended match for disambiguation."},
+                "snapshot_id": {"type": "string", "description": "Snapshot the ref belongs to (defaults to latest)."},
+                "exact": {"type": "boolean", "description": "Move to exact bbox center instead of Gaussian safe-zone sampling (default: false)."},
                 "x": {"type": "integer"},
                 "y": {"type": "integer"},
                 "coord_space": COORD_SPACE_SCHEMA,
@@ -504,8 +523,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Evaluates `expression` in an isolated world "
             "(Page.createIsolatedWorld, never Runtime.enable) unless world='main'. "
-            "There is no JS content screening or allow_js_eval switch: once the env "
-            "exclusive lock and the desktop ActionLock (needs_human takeover) pass, "
+            "Once the env exclusive lock and the desktop ActionLock (needs_human takeover) pass, "
             "the agent has full browser control and any expression executes as-is. "
             "Result is untrusted-isolated and capped at 12KB."
         ),
@@ -568,20 +586,30 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "terminal_exec",
         "description": (
-            "Execute a sandboxed shell command inside `/workspace` (guarded by SafetyReviewer). "
+            "Execute a sandboxed shell command inside `/workspace` (guarded by SafetyReviewer), "
+            "or poll a background job by `job_id`. "
             "Result keeps stdout and stderr as SEPARATE fields plus returncode: on failure read `stderr` "
             "(e.g. returncode 127 means command not found, named on stderr) — streams are never merged. "
             "cwd is confined to /workspace; reading Chrome profile credential stores (Cookies/Login Data/Local State) "
-            "is blocked or escalated to human approval."
+            "is blocked (single-shot block, no desktop lock triggered)."
         ),
         "inputSchema": _schema(
             {
                 "command": {"type": "string"},
                 "argv": {"type": "array", "items": {"type": "string"}},
                 "cwd": {"type": "string", "description": "Working directory inside sandbox (default: /workspace)."},
-                "timeout_ms": {"type": "integer", "description": "Timeout in ms (default: 60000)."},
-                "background": {"type": "boolean"},
-                "job_id": {"type": "string"},
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Timeout in ms (default: 60000; foreground max 120000, background max 600000).",
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "Run asynchronously in background and return `job_id` immediately (default: false).",
+                },
+                "job_id": {
+                    "type": "string",
+                    "description": "Poll status/output of an existing background job by passing `job_id` without `command`/`argv`.",
+                },
             }
         ),
     },
@@ -600,11 +628,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "file_stage",
-        "description": "List, upload, download, or delete staged files in `/workspace/uploads` and `/workspace/downloads`.",
+        "description": (
+            "List, upload, download, or delete staged files (up to 128 MiB) in `/workspace/uploads` (default), "
+            "`/workspace/downloads`, or `/workspace` (`box='workspace'`)."
+        ),
         "inputSchema": _schema(
             {
                 "action": {"type": "string", "enum": ["list", "upload", "download", "delete"]},
-                "box": {"type": "string", "enum": ["uploads", "downloads", "workspace"]},
+                "box": {"type": "string", "enum": ["uploads", "downloads", "workspace"], "description": "Target directory box (default: uploads)."},
                 "filename": {"type": "string"},
                 "path": {"type": "string"},
                 "content_b64": {"type": "string", "description": "Base64 file payload when action='upload'."},
@@ -653,10 +684,6 @@ TOOLS: list[dict[str, Any]] = [
                 "start": {"type": "boolean", "description": "Start the sandbox container immediately (default: true)."},
                 "agent_name": {"type": "string", "description": "Stable agent identity for the exclusive lock (pair with purpose)."},
                 "purpose": {"type": "string", "description": "Short human-readable reason for holding the lock (pair with agent_name)."},
-                "allow_js_eval": {
-                    "type": "boolean",
-                    "description": "Deprecated/no-op: accepted for backwards compatibility only; `browser_eval` is not gated by it (default: false).",
-                },
                 "lock_token": {
                     "type": "string",
                     "description": "Existing lock token; required (with the holder client) to renew while pre-locking.",
@@ -673,7 +700,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "env_select",
         "description": (
             "Take (or renew) the exclusive lock on `env`, optionally start it if down, and issue a new short-lived Bearer token "
-            "scoped to it; call /mcp again with that token. `agent_name` + `purpose` are REQUIRED: another agent holding the lock "
+            "scoped to it (on HTTP `/mcp`, call `/mcp` again with that token; `mcp-stdio` automatically switches to the selected env). "
+            "`agent_name` + `purpose` are REQUIRED: another agent holding the lock "
             "returns error='env_locked' with `locked_by` and the container is NOT started. Renew by passing the original `lock_token` "
             "(`lock_ttl` seconds, max 86400). Every non-env-management tool requires this lock. If any tool returns error='env_offline', "
             "call this once with start_if_down=true and then retry the original call — do not retry-loop the failing call."

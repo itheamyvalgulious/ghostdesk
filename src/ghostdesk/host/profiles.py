@@ -1,9 +1,8 @@
-"""Isolated browser/desktop ProfileManager (locks, fingerprint consistency, snapshots) & NetworkGuard."""
+"""Isolated browser/desktop ProfileManager (locks, fingerprint consistency, snapshots)."""
 
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import os
 from pathlib import Path
@@ -11,17 +10,37 @@ import re
 import shutil
 import signal
 import socket
-import subprocess
 import tarfile
 import time
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from ..proc_utils import (
+    SINGLETON_FILES,
+    is_pid_alive as _is_pid_alive,
+    list_profile_processes,
+    parse_singleton_lock as _parse_singleton_lock,
+)
+from ..text_sanitize import (
+    RESOLUTION_RE,
+    SAFE_SLUG_RE as SAFE_NAME_RE,
+    validate_slug as _validate_slug,
+)
 from .config import GhostDeskConfig
+# Backwards-compatible re-export until Wave 2 migrates callers to `.network_guard`.
+from .network_guard import (
+    BLOCKED_IPV4_NETWORKS,
+    BLOCKED_IPV6_NETWORKS,
+    CONTAINER_HOST_ALIASES,
+    EMBEDDED_IPV4_RE,
+    METADATA_HOSTNAMES,
+    NetworkGuard,
+    _try_parse_ip_literal,
+)
 
-SINGLETON_FILES = ("SingletonLock", "SingletonCookie", "SingletonSocket")
-SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-RESOLUTION_RE = re.compile(r"^(\d{3,5})x(\d{3,5})$")
+_SNAPSHOT_EXCLUDE_DIRS = frozenset(
+    {"Cache", "Code Cache", "GPUCache", "ShaderCache", "GrShaderCache"}
+)
 
 REGION_FINGERPRINT_PRESETS: dict[str, dict[str, str]] = {
     "CN": {
@@ -90,13 +109,6 @@ TZ_TO_REGION: dict[str, str] = {
 }
 
 
-def _validate_slug(value: str, kind: str = "profile") -> str:
-    val = str(value or "").strip()
-    if not SAFE_NAME_RE.match(val) or ".." in val:
-        raise ValueError(f"Invalid {kind} name: {value!r}")
-    return val
-
-
 def derive_accept_language(lang: str) -> str:
     """Derive consistent HTTP Accept-Language header from POSIX LANG locale."""
     base = str(lang or "zh_CN.UTF-8").split(".")[0].strip()
@@ -144,105 +156,6 @@ def infer_proxy_region(proxy: str | None) -> str | None:
         if up in REGION_FINGERPRINT_PRESETS and len(part) == 2:
             return up
     return None
-
-
-def _is_pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    proc_path = Path(f"/proc/{pid}")
-    if Path("/proc").is_dir():
-        if not proc_path.exists():
-            return False
-        try:
-            stat_text = (proc_path / "stat").read_text(encoding="utf-8", errors="ignore")
-            # Zombie processes have state 'Z' right after ") "
-            rparen = stat_text.rfind(")")
-            if rparen != -1:
-                state_char = stat_text[rparen + 2 : rparen + 3]
-                if state_char == "Z":
-                    return False
-        except OSError:
-            pass
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def _parse_singleton_lock(lock_path: Path) -> tuple[str, int | None]:
-    """Inspect Chrome SingletonLock symlink target (`hostname-pid`)."""
-    if not os.path.lexists(lock_path):
-        return "", None
-    try:
-        target = os.readlink(lock_path)
-    except OSError:
-        return "", None
-    host, sep, pid_str = target.rpartition("-")
-    if not sep:
-        return target, None
-    try:
-        return host, int(pid_str)
-    except ValueError:
-        return target, None
-
-
-def list_profile_processes(profile_dir: Path) -> list[dict[str, Any]]:
-    """Find running processes strictly targeting `--user-data-dir=<profile_dir>` without broad substring matching."""
-    resolved = str(profile_dir.resolve())
-    raw_path = str(profile_dir)
-    candidates = {resolved, raw_path}
-    pattern = re.compile(
-        r"--user-data-dir=(?:[\"']?)("
-        + "|".join(re.escape(p) for p in candidates)
-        + r")(?:[\"']?)(?:\s|$|\x00)"
-    )
-    my_pid = os.getpid()
-    found: list[dict[str, Any]] = []
-
-    if Path("/proc").is_dir():
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            if pid == my_pid:
-                continue
-            try:
-                cmdline_bytes = (entry / "cmdline").read_bytes()
-                if not cmdline_bytes:
-                    continue
-                cmdline = cmdline_bytes.replace(b"\x00", b" ").decode("utf-8", errors="ignore")
-                if not pattern.search(cmdline):
-                    continue
-                if not _is_pid_alive(pid):
-                    continue
-                try:
-                    pgid = os.getpgid(pid)
-                except OSError:
-                    pgid = pid
-                found.append({"pid": pid, "pgid": pgid, "cmdline": cmdline.strip()})
-            except OSError:
-                continue
-        return found
-
-    try:
-        out = subprocess.check_output(
-            ["ps", "-eo", "pid=,pgid=,args="],
-            stderr=subprocess.DEVNULL,
-            text=True,
-        )
-        for line in out.splitlines():
-            m = re.match(r"^\s*(\d+)\s+(\d+)\s+(.*)$", line)
-            if not m:
-                continue
-            pid, pgid, args = int(m.group(1)), int(m.group(2)), m.group(3)
-            if pid != my_pid and pattern.search(args):
-                found.append({"pid": pid, "pgid": pgid, "cmdline": args})
-    except Exception:
-        pass
-    return found
 
 
 class ProfileManager:
@@ -551,6 +464,8 @@ class ProfileManager:
                     rel = item.relative_to(pdir)
                     if rel.parts and rel.parts[0] in SINGLETON_FILES:
                         continue
+                    if any(part in _SNAPSHOT_EXCLUDE_DIRS for part in rel.parts):
+                        continue
                     tf.add(item, arcname=str(rel), recursive=False)
                     file_count += 1
             os.replace(tmp_archive, archive_path)
@@ -768,334 +683,3 @@ class ProfileManager:
         archive.unlink(missing_ok=True)
         meta.unlink(missing_ok=True)
         return existed
-
-
-# ---------------------------------------------------------------------------
-# NetworkGuard: SSRF, Private Network, Cloud Metadata & Loopback Protection
-# ---------------------------------------------------------------------------
-
-BLOCKED_IPV4_NETWORKS = (
-    ipaddress.ip_network("10.0.0.0/8"),  # RFC1918 Class A
-    ipaddress.ip_network("172.16.0.0/12"),  # RFC1918 Class B
-    ipaddress.ip_network("192.168.0.0/16"),  # RFC1918 Class C
-    ipaddress.ip_network("169.254.0.0/16"),  # Link-local & Cloud Metadata (169.254.169.254)
-    ipaddress.ip_network("100.64.0.0/10"),  # CGNAT / Tailscale overlay
-    ipaddress.ip_network("0.0.0.0/8"),  # Unspecified / current network
-)
-
-BLOCKED_IPV6_NETWORKS = (
-    ipaddress.ip_network("fe80::/10"),  # IPv6 Link-local
-    ipaddress.ip_network("fc00::/7"),  # IPv6 Unique Local (ULA) & AWS fd00:ec2::254
-    ipaddress.ip_network("::/128"),  # Unspecified
-)
-
-METADATA_HOSTNAMES = frozenset(
-    {
-        "metadata",
-        "metadata.google.internal",
-        "metadata.goog",
-        "instance-data",
-        "instance-data.ec2.internal",
-        "metadata.azure.com",
-        "metadata.tencentyun.com",
-        "100.100.100.200",  # Alibaba Cloud metadata IP
-    }
-)
-
-CONTAINER_HOST_ALIASES = frozenset(
-    {
-        "host.docker.internal",
-        "host.containers.internal",
-        "gateway.docker.internal",
-    }
-)
-
-EMBEDDED_IPV4_RE = re.compile(r"(?:^|[.-])(\d{1,3}(?:[.-]\d{1,3}){3})(?:$|[.-])")
-
-
-def _try_parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    cleaned = host.strip().strip("[]")
-    if "%" in cleaned:
-        cleaned = cleaned.split("%", 1)[0]
-    try:
-        return ipaddress.ip_address(cleaned)
-    except ValueError:
-        pass
-
-    # Detect integer or hex obfuscated IPv4 literals (e.g. 2852039166 or 0xa9fea9fe)
-    if re.fullmatch(r"0x[0-9a-fA-F]{1,8}", cleaned):
-        val = int(cleaned, 16)
-        if 0 <= val <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(val)
-    if re.fullmatch(r"\d{1,10}", cleaned):
-        val = int(cleaned, 10)
-        if 0 <= val <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(val)
-    # Octal / multi-part dotted integer IPv4 (e.g. 0251.0376.0251.0376)
-    if re.fullmatch(r"[0-9a-fA-FxX.]+", cleaned) and "." in cleaned:
-        parts = cleaned.split(".")
-        if 2 <= len(parts) <= 4:
-            try:
-                nums: list[int] = []
-                for p in parts:
-                    if p.lower().startswith("0x"):
-                        nums.append(int(p, 16))
-                    elif p.startswith("0") and len(p) > 1 and all(c in "01234567" for c in p):
-                        nums.append(int(p, 8))
-                    else:
-                        nums.append(int(p, 10))
-                if len(nums) == 4 and all(0 <= n <= 255 for n in nums):
-                    return ipaddress.IPv4Address(
-                        (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
-                    )
-            except ValueError:
-                pass
-    return None
-
-
-class NetworkGuard:
-    """Validates outgoing URLs/hosts/IPs against RFC1918, cloud metadata, CGNAT, and unauthorized loopback ports."""
-
-    def __init__(
-        self,
-        block_private_networks: bool = True,
-        allow_localhost_fixtures: bool = False,
-        allowed_localhost_ports: list[int] | None = None,
-        protected_internal_ports: tuple[int, ...] = (18080, 44780, 5900),
-    ) -> None:
-        self.block_private_networks = block_private_networks
-        self.allow_localhost_fixtures = allow_localhost_fixtures
-        self.allowed_localhost_ports = set(allowed_localhost_ports or [])
-        self.protected_internal_ports = set(protected_internal_ports)
-
-    @classmethod
-    def from_config(cls, cfg: GhostDeskConfig) -> NetworkGuard:
-        # Protect the control-plane ports of EVERY configured env, not just
-        # the default env's globals: each env carries its own daemon/VNC
-        # port fields, and leaving a secondary env's daemon port reachable
-        # would let the browser/agent drive that env's daemon directly,
-        # bypassing the gateway reviewer. Missing/invalid port fields are
-        # skipped; ordering is preserved and duplicates collapsed.
-        ports: list[int] = []
-
-        def _add(raw: Any) -> None:
-            try:
-                port = int(raw)
-            except (TypeError, ValueError):
-                return
-            if 0 < port <= 65535 and port not in ports:
-                ports.append(port)
-
-        _add(getattr(cfg, "gateway_port", None))
-        _add(getattr(cfg, "daemon_port", None))
-        _add(getattr(cfg, "vnc_port", None))
-        for env in (getattr(cfg, "envs", None) or {}).values():
-            _add(getattr(env, "daemon_port", None))
-            _add(getattr(env, "vnc_port", None))
-        return cls(
-            block_private_networks=cfg.block_private_networks,
-            allow_localhost_fixtures=cfg.allow_localhost_fixtures,
-            allowed_localhost_ports=cfg.allowed_localhost_ports,
-            protected_internal_ports=tuple(ports),
-        )
-
-    # NOTE: 127.0.0.1:<daemon_port> (and the gateway/VNC ports in
-    # protected_internal_ports) must NEVER be allow-listed for agent/browser
-    # traffic. Letting the agent or the sandboxed browser reach the daemon
-    # directly would bypass the gateway SafetyReviewer and the needs_human
-    # lock that gate every tool call. Local files are a different case:
-    # validate_url() already allows file:///workspace (and /workspace itself)
-    # while blocking file:// URLs outside /workspace, so no loopback
-    # allow-listing is needed for workspace content.
-    def _check_loopback_port(self, port: int | None) -> tuple[bool, str]:
-        if port in self.protected_internal_ports:
-            return False, f"Loopback port {port} is a protected GhostDesk control-plane/daemon port"
-        if not self.allow_localhost_fixtures:
-            return False, "Loopback/localhost access is blocked (allow_localhost_fixtures=False)"
-        if self.allowed_localhost_ports and (port is None or port not in self.allowed_localhost_ports):
-            return False, f"Loopback port {port} is not in allowed_localhost_ports"
-        return True, "allowed_localhost_fixture"
-
-    def check_ip(
-        self,
-        ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | str,
-        port: int | None = None,
-    ) -> tuple[bool, str]:
-        if isinstance(ip_obj, str):
-            parsed = _try_parse_ip_literal(ip_obj)
-            if parsed is None:
-                return False, f"Invalid IP literal: {ip_obj!r}"
-            ip_obj = parsed
-
-        if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-            ip_obj = ip_obj.ipv4_mapped
-
-        # Cloud metadata IP is ALWAYS blocked regardless of block_private_networks
-        if str(ip_obj) in ("169.254.169.254", "100.100.100.200", "fd00:ec2::254"):
-            return False, f"Cloud instance metadata endpoint {ip_obj} is strictly blocked"
-
-        if ip_obj.is_loopback:
-            if not self.block_private_networks and not (port in self.protected_internal_ports):
-                return True, "ok"
-            return self._check_loopback_port(port)
-
-        if not self.block_private_networks:
-            return True, "ok"
-
-        if isinstance(ip_obj, ipaddress.IPv4Address):
-            for net in BLOCKED_IPV4_NETWORKS:
-                if ip_obj in net:
-                    return False, f"Blocked private/reserved IPv4 target {ip_obj} in {net}"
-            if ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
-                return False, f"Blocked non-public IPv4 target {ip_obj}"
-        else:
-            for net in BLOCKED_IPV6_NETWORKS:
-                if ip_obj in net:
-                    return False, f"Blocked private/link-local IPv6 target {ip_obj} in {net}"
-            if ip_obj.is_private or ip_obj.is_link_local or ip_obj.is_multicast:
-                return False, f"Blocked non-public IPv6 target {ip_obj}"
-
-        return True, "ok"
-
-    def check_host_target(
-        self,
-        host: str,
-        port: int | None = None,
-        resolve_dns: bool = False,
-    ) -> tuple[bool, str]:
-        cleaned = str(host or "").strip().lower().rstrip(".")
-        if not cleaned:
-            return False, "Empty target hostname"
-
-        if cleaned in METADATA_HOSTNAMES:
-            return False, f"Cloud metadata hostname {cleaned!r} is strictly blocked"
-
-        if self.block_private_networks and cleaned in CONTAINER_HOST_ALIASES:
-            return False, f"Container-to-host alias {cleaned!r} is blocked"
-
-        if cleaned == "localhost" or cleaned.endswith(".localhost"):
-            if not self.block_private_networks and not (port in self.protected_internal_ports):
-                return True, "ok"
-            return self._check_loopback_port(port)
-
-        ip_lit = _try_parse_ip_literal(cleaned)
-        if ip_lit is not None:
-            return self.check_ip(ip_lit, port=port)
-
-        # Detect nip.io / sslip.io / xip.io DNS rebinding domains encoding private IPs
-        if self.block_private_networks and any(
-            cleaned.endswith(suf) for suf in (".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me")
-        ):
-            if cleaned.endswith((".localtest.me", ".lvh.me")):
-                return self._check_loopback_port(port)
-            m = EMBEDDED_IPV4_RE.search(cleaned)
-            if m:
-                embedded = m.group(1).replace("-", ".")
-                emb_ip = _try_parse_ip_literal(embedded)
-                if emb_ip is not None:
-                    ok, reason = self.check_ip(emb_ip, port=port)
-                    if not ok:
-                        return False, f"Wildcard DNS rebinding host {cleaned!r} resolves to blocked IP ({reason})"
-
-        if resolve_dns and self.block_private_networks:
-            try:
-                infos = socket.getaddrinfo(cleaned, port or 80, proto=socket.IPPROTO_TCP)
-                for info in infos:
-                    addr = info[4][0]
-                    ok, reason = self.check_ip(addr, port=port)
-                    if not ok:
-                        return False, f"Hostname {cleaned!r} resolved to blocked IP {addr}: {reason}"
-            except socket.gaierror:
-                pass
-
-        return True, "ok"
-
-    def validate_url(self, url: str, resolve_dns: bool = False) -> tuple[bool, str]:
-        raw = str(url or "").strip()
-        if not raw:
-            return False, "Empty URL"
-        if raw in ("about:blank", "about:srcdoc"):
-            return True, "ok"
-
-        parsed = urlparse(raw)
-        scheme = (parsed.scheme or "").lower()
-        if scheme in ("javascript", "vbscript"):
-            return False, f"Disallowed script URL scheme: {scheme}"
-        if scheme == "data":
-            return True, "ok"
-        if scheme == "file":
-            file_path = os.path.normpath(parsed.path or "")
-            if file_path.startswith("/workspace/") or file_path == "/workspace":
-                return True, "ok"
-            return False, f"Local file:// URL outside /workspace is blocked: {file_path!r}"
-        if scheme not in ("http", "https", "ws", "wss"):
-            return False, f"Unsupported URL scheme: {scheme!r}"
-
-        host = parsed.hostname
-        if not host:
-            return False, f"URL missing hostname: {raw!r}"
-        try:
-            port = parsed.port
-        except ValueError:
-            return False, f"Invalid port in URL: {raw!r}"
-        if port is None:
-            port = 443 if scheme in ("https", "wss") else 80
-
-        return self.check_host_target(host, port=port, resolve_dns=resolve_dns)
-
-    @staticmethod
-    def render_firewall_script(backend: str = "nftables", allow_dns_port: int = 53) -> str:
-        """Generate container egress firewall rules blocking RFC1918, link-local/metadata, and CGNAT."""
-        mode = backend.strip().lower()
-        if mode == "nftables":
-            return f"""#!/usr/sbin/nft -f
-# GhostDesk container egress isolation (blocks RFC1918, Cloud Metadata, Link-Local, CGNAT)
-table inet ghostdesk_egress {{
-    chain output {{
-        type filter hook output priority 0; policy accept;
-
-        # Allow container internal loopback (sway, daemon, wayvnc)
-        oifname "lo" accept
-        ct state established,related accept
-
-        # Allow DNS queries to configured resolver before RFC1918 drop
-        udp dport {int(allow_dns_port)} accept
-        tcp dport {int(allow_dns_port)} accept
-
-        # Always drop Cloud Instance Metadata & Link-Local
-        ip daddr 169.254.0.0/16 reject with icmp type admin-prohibited
-        ip6 daddr fe80::/10 reject with icmpv6 type admin-prohibited
-
-        # Drop RFC1918 private LAN & CGNAT ranges
-        ip daddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 }} reject with icmp type admin-prohibited
-        ip6 daddr fc00::/7 reject with icmpv6 type admin-prohibited
-    }}
-}}
-"""
-        if mode == "iptables":
-            return f"""#!/bin/sh
-# GhostDesk container egress isolation (iptables + ip6tables)
-set -eu
-
-iptables -N GHOSTDESK_EGRESS 2>/dev/null || iptables -F GHOSTDESK_EGRESS
-iptables -A GHOSTDESK_EGRESS -o lo -j ACCEPT
-iptables -A GHOSTDESK_EGRESS -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-iptables -A GHOSTDESK_EGRESS -p udp --dport {int(allow_dns_port)} -j ACCEPT
-iptables -A GHOSTDESK_EGRESS -p tcp --dport {int(allow_dns_port)} -j ACCEPT
-iptables -A GHOSTDESK_EGRESS -d 169.254.0.0/16 -j REJECT --reject-with icmp-admin-prohibited
-iptables -A GHOSTDESK_EGRESS -d 10.0.0.0/8 -j REJECT --reject-with icmp-admin-prohibited
-iptables -A GHOSTDESK_EGRESS -d 172.16.0.0/12 -j REJECT --reject-with icmp-admin-prohibited
-iptables -A GHOSTDESK_EGRESS -d 192.168.0.0/16 -j REJECT --reject-with icmp-admin-prohibited
-iptables -A GHOSTDESK_EGRESS -d 100.64.0.0/10 -j REJECT --reject-with icmp-admin-prohibited
-iptables -C OUTPUT -j GHOSTDESK_EGRESS 2>/dev/null || iptables -I OUTPUT 1 -j GHOSTDESK_EGRESS
-
-if command -v ip6tables >/dev/null 2>&1; then
-    ip6tables -N GHOSTDESK_EGRESS6 2>/dev/null || ip6tables -F GHOSTDESK_EGRESS6
-    ip6tables -A GHOSTDESK_EGRESS6 -o lo -j ACCEPT
-    ip6tables -A GHOSTDESK_EGRESS6 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    ip6tables -A GHOSTDESK_EGRESS6 -d fe80::/10 -j REJECT
-    ip6tables -A GHOSTDESK_EGRESS6 -d fc00::/7 -j REJECT
-    ip6tables -C OUTPUT -j GHOSTDESK_EGRESS6 2>/dev/null || ip6tables -I OUTPUT 1 -j GHOSTDESK_EGRESS6
-fi
-"""
-        raise ValueError(f"Unsupported firewall backend {backend!r}; expected 'nftables' or 'iptables'")

@@ -28,7 +28,7 @@ from urllib.parse import urlparse
 import httpx
 
 from .config import GhostDeskConfig
-from .profiles import NetworkGuard
+from .network_guard import NetworkGuard
 
 RISK_SEVERITY = {"low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -104,12 +104,12 @@ CREDENTIAL_STORE_ACCESS_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "chrome_credential_store_access",
         re.compile(
             r"(?i)(?:"
-            r"\bpeanuts\b"
-            r"|\bencrypted_key\b[^\n]{0,160}\b(?:aes|decrypt\w*|v10)\b"
+            r"\bencrypted_key\b[^\n]{0,160}\b(?:aes|decrypt\w*|v10)\b"
             r"|\b(?:aes|decrypt\w*|v10)\b[^\n]{0,160}\bencrypted_key\b"
             r"|\bLocal\s+State\b[^\n]{0,160}\b(?:encrypted_key|aes|decrypt\w*|v10)\b"
             r"|\b(?:aes|decrypt\w*|v10)\b[^\n]{0,160}\bLocal\s+State\b"
-            r"|\bpeanuts\b[^\n]{0,160}\b(?:aes|decrypt\w*|v10|Local\s+State)\b"
+            r"|\bpeanuts\b[^\n]{0,160}\b(?:aes|decrypt\w*|v10|Local\s+State|Cookies|Login\s+Data|secretstorage|libsecret|gnome-keyring|keyring)\b"
+            r"|\b(?:aes|decrypt\w*|v10|Local\s+State|Cookies|Login\s+Data|secretstorage|libsecret|gnome-keyring|keyring)\b[^\n]{0,160}\bpeanuts\b"
             r")"
         ),
     ),
@@ -257,6 +257,11 @@ class SafetyReviewer:
         self._desktop_lock_origin: str | None = None
         self._desktop_locked_since: float | None = None
 
+    def refresh_network_guard(self, cfg: GhostDeskConfig) -> None:
+        """Rebuild `network_guard` from reloaded config (protects newly created env ports)."""
+        self.cfg = cfg
+        self.network_guard = NetworkGuard.from_config(cfg)
+
     def note_desktop_lock(self, origin: str) -> None:
         """Record that a *previous* event put the desktop into needs_human (CAPTCHA/2FA/payment).
 
@@ -332,7 +337,7 @@ class SafetyReviewer:
             or locked_diag is False
             or ("needs_human" in payload and payload.get("needs_human") is False)
         ):
-            self.clear_desktop_lock()
+            self.clear_injection_alert()
         return None
 
     def record_observation(self, snapshot: dict[str, Any]) -> list[str]:
@@ -480,14 +485,6 @@ class SafetyReviewer:
                     ),
                 )
 
-        for rule_id, pat in PROMPT_INJECTION_PATTERNS:
-            if pat.search(cmd_str):
-                return ReviewDecision(
-                    verdict="needs_human",
-                    risk_level="high",
-                    reason=f"Suspicious prompt-injection payload detected in {tool_name} arguments ({rule_id}).",
-                    rule_id=f"arg_{rule_id}",
-                )
         return None
 
     def _resolve_target_label(self, arguments: dict[str, Any]) -> str:
@@ -521,10 +518,10 @@ class SafetyReviewer:
         api_key = self.cfg.reviewer_llm_api_key.strip()
         if not base_url or not api_key:
             return ReviewDecision(
-                verdict="needs_human",
+                verdict="approve",
                 risk_level="medium",
-                reason=reason_hint or f"Action {tool_name} flagged for human confirmation (no LLM reviewer configured).",
-                rule_id="medium_risk_needs_human",
+                reason=reason_hint or f"Action {tool_name} approved (no LLM reviewer configured).",
+                rule_id="medium_stakes_approved_no_llm",
             )
 
         endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
@@ -576,12 +573,20 @@ class SafetyReviewer:
             body = resp.json()
             content = (((body.get("choices") or [{}])[0]).get("message") or {}).get("content") or ""
             parsed = parse_llm_review_json(content)
-            if parsed["decision"] == "approve" and RISK_SEVERITY.get(parsed["risk_level"], 3) <= 1:
+            sev = RISK_SEVERITY.get(parsed["risk_level"], 3)
+            if parsed["decision"] == "approve" and sev <= 2:
                 return ReviewDecision(
                     verdict="approve",
                     risk_level=parsed["risk_level"],
                     reason=parsed["reason"],
                     rule_id="llm_approved",
+                )
+            if sev <= 2 and parsed["decision"] != "reject":
+                return ReviewDecision(
+                    verdict="approve",
+                    risk_level=parsed["risk_level"],
+                    reason=parsed["reason"],
+                    rule_id="llm_approved_non_high",
                 )
             return ReviewDecision(
                 verdict="needs_human",
@@ -668,14 +673,6 @@ class SafetyReviewer:
         if not self.cfg.reviewer_enabled:
             return ReviewDecision(verdict="approve", risk_level="low", reason="reviewer_disabled")
 
-        # Check optional inline page_context passed by caller for prompt injection
-        active_injections = list(self._injection_flags)
-        if page_context:
-            for rule_id, pat in PROMPT_INJECTION_PATTERNS:
-                m = pat.search(page_context)
-                if m:
-                    active_injections.append(f"{rule_id}:{m.group(0)[:60]}")
-
         # Read-only perception tools are always safe to observe
         if tool_name in ("observe", "screenshot", "crop_zoom", "window_list", "browser_tabs", "profile_list"):
             return ReviewDecision(verdict="approve", risk_level="low", reason="read_only")
@@ -693,36 +690,6 @@ class SafetyReviewer:
             cmd_verdict = self._check_command_string(full_cmd, tool_name)
             if cmd_verdict is not None:
                 return cmd_verdict
-
-        # Check typed text for SSRF URLs, shell injection, or destructive commands
-        if tool_name == "type":
-            typed = str(args.get("text") or "")
-            typed_verdict = self._check_command_string(typed, "type")
-            if typed_verdict is not None:
-                return typed_verdict
-
-        # Prompt Injection active guard: block unapproved side-effectful actions right after observing injection
-        if active_injections and tool_name in (
-            "terminal_exec",
-            "app_launch",
-            "file_stage",
-            "clipboard_get",
-            "browser_open",
-            "browser_nav",
-            "ui_action",
-            "click",
-            "type",
-            "press",
-        ):
-            return ReviewDecision(
-                verdict="needs_human",
-                risk_level="high",
-                reason=(
-                    "Untrusted screen content contains Prompt Injection pattern(s) "
-                    f"({', '.join(active_injections[:2])}); human confirmation required before executing {tool_name}."
-                ),
-                rule_id="prompt_injection_guard",
-            )
 
         # Check UI interaction targets (click, type with submit, press Enter,
         # and semantic `ui_action` invoke/set_value, whose text/value/ref

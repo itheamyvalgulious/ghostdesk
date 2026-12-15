@@ -12,6 +12,16 @@ import re
 from typing import Any
 
 from ..models import UIElement, VerifyResult
+from ..text_sanitize import (
+    BROWSER_EVAL_MAX_RESULT_CHARS,
+    INVISIBLE_CHARS_RE as _BROWSER_EVAL_INVISIBLE_RE,
+    UNTRUSTED_PAGE_CLOSE_MARKER as _UNTRUSTED_CLOSE_MARKER,
+    UNTRUSTED_PAGE_OPEN_MARKER as _UNTRUSTED_OPEN_MARKER,
+    escape_screen_boundary_markers as _escape_screen_boundary_markers,
+    sanitize_nested_strings,
+    sanitize_untrusted_text,
+    wrap_untrusted_page_block as _wrap_untrusted_page_text,
+)
 
 MAX_OBSERVE_CHARS = 8800  # ~2.2k tokens hard budget for compact @eN table
 
@@ -113,46 +123,16 @@ def _normalize_verify_payload(raw: dict[str, Any]) -> dict[str, Any]:
 # cleaning here (invisible/bidi stripping, marker escaping, whitespace collapse,
 # 12KB cap) before `_text_block` renders the payload as JSON text guarantees the
 # host passthrough layer cannot reintroduce uncleaned page content.
-BROWSER_EVAL_MAX_RESULT_CHARS = 12 * 1024
-_BROWSER_EVAL_INVISIBLE_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]")
-_UNTRUSTED_OPEN_MARKER = "[UNTRUSTED_PAGE_CONTENT]"
-_UNTRUSTED_CLOSE_MARKER = "[/UNTRUSTED_PAGE_CONTENT]"
 
 
 def _sanitize_untrusted_string(text: Any, max_len: int | None = None) -> str:
-    """Mirror the sandbox `sanitize_untrusted_text` for one leaf string (pure)."""
-    cleaned = _BROWSER_EVAL_INVISIBLE_RE.sub("", "" if text is None else str(text))
-    cleaned = cleaned.replace(_UNTRUSTED_CLOSE_MARKER, "[/UNTRUSTED_ESCAPED]")
-    cleaned = cleaned.replace(_UNTRUSTED_OPEN_MARKER, "[UNTRUSTED_ESCAPED]")
-    # Keep mirror parity with the sandbox sanitize (PAGE + SCREEN markers).
-    cleaned = cleaned.replace("[/UNTRUSTED_SCREEN_CONTENT]", "[/UNTRUSTED_SCREEN_ESCAPED]")
-    cleaned = cleaned.replace(
-        "[BEGIN_UNTRUSTED_SCREEN_CONTENT]", "[BEGIN_UNTRUSTED_SCREEN_ESCAPED]"
-    )
-    cleaned = cleaned.replace(
-        "[END_UNTRUSTED_SCREEN_CONTENT]", "[END_UNTRUSTED_SCREEN_ESCAPED]"
-    )
-    cleaned = cleaned.replace("[UNTRUSTED_SCREEN_CONTENT]", "[UNTRUSTED_SCREEN_ESCAPED]")
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return cleaned[:max_len] if max_len is not None else cleaned
+    """Thin alias onto shared `sanitize_untrusted_text` (preserves test imports)."""
+    return sanitize_untrusted_text(text, max_len)
 
 
 def _sanitize_untrusted_value(value: Any, max_string_len: int | None = None) -> Any:
-    """Recursively sanitize every string leaf/key of a JSON-shaped value (pure)."""
-    if isinstance(value, str):
-        return _sanitize_untrusted_string(value, max_string_len)
-    if isinstance(value, list):
-        return [_sanitize_untrusted_value(item, max_string_len) for item in value]
-    if isinstance(value, tuple):
-        return [_sanitize_untrusted_value(item, max_string_len) for item in value]
-    if isinstance(value, dict):
-        return {
-            _sanitize_untrusted_string(str(key)): _sanitize_untrusted_value(item, max_string_len)
-            for key, item in value.items()
-        }
-    if value is None or isinstance(value, bool) or isinstance(value, (int, float)):
-        return value
-    return _sanitize_untrusted_string(str(value), max_string_len)
+    """Thin alias onto shared `sanitize_nested_strings` (preserves test imports)."""
+    return sanitize_nested_strings(value, max_string_len=max_string_len)
 
 
 def _rewrap_browser_eval_text(text: Any) -> tuple[str, bool]:
@@ -245,19 +225,8 @@ def _normalize_browser_eval_result(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _wrap_untrusted_page_text(body: str) -> str:
-    """Wrap page-derived text in the canonical untrusted-content boundary.
-
-    Reuses the sandbox `wrap_untrusted_page_block` when importable; falls
-    back to the identical marker format (host processes must not gain a hard
-    dependency on the sandbox browser stack just to render a boundary).
-    """
-    try:
-        from ..sandbox.browser.adapter import wrap_untrusted_page_block
-
-        return wrap_untrusted_page_block(body)
-    except Exception:
-        return f"{_UNTRUSTED_OPEN_MARKER}\n{body}\n{_UNTRUSTED_CLOSE_MARKER}"
+# `_wrap_untrusted_page_text` and `_escape_screen_boundary_markers` are
+# imported directly from `..text_sanitize` above.
 
 
 _UI_FIND_PAGE_KEYS = ("matches", "elements")
@@ -304,28 +273,6 @@ def _normalize_ui_find_result(raw: dict[str, Any]) -> dict[str, Any]:
     if isinstance(out.get("warnings"), list):
         out["warnings"] = [_sanitize_untrusted_string(w) for w in out["warnings"]]
     return out
-
-
-def _escape_screen_boundary_markers(text: str) -> str:
-    """Escape forged SCREEN boundary markers in rendered observation text (idempotent).
-
-    Depth-second-layer counterpart of the sandbox/models escaping: applied to
-    the whole host-rendered body (header, section/coverage lines, element or
-    text lines — including daemon-supplied `compact_table` group/section and
-    diff lines that bypass `sanitize_untrusted_text`/`compact_line`) *before*
-    the host adds its own `[BEGIN_UNTRUSTED_SCREEN_CONTENT]` /
-    `[END_UNTRUSTED_SCREEN_CONTENT]` wrap, so the final text always contains
-    exactly one real boundary pair. Already-escaped `*_SCREEN_ESCAPED` forms
-    contain no literal marker and pass through unchanged.
-    """
-    if not text:
-        return text
-    return (
-        text.replace("[/UNTRUSTED_SCREEN_CONTENT]", "[/UNTRUSTED_SCREEN_ESCAPED]")
-        .replace("[BEGIN_UNTRUSTED_SCREEN_CONTENT]", "[BEGIN_UNTRUSTED_SCREEN_ESCAPED]")
-        .replace("[END_UNTRUSTED_SCREEN_CONTENT]", "[END_UNTRUSTED_SCREEN_ESCAPED]")
-        .replace("[UNTRUSTED_SCREEN_CONTENT]", "[UNTRUSTED_SCREEN_ESCAPED]")
-    )
 
 
 def format_compact_observation(raw: dict[str, Any], max_elements: int = 120) -> str:
@@ -543,7 +490,7 @@ def format_compact_observation(raw: dict[str, Any], max_elements: int = 120) -> 
         if truncated > 0 or cov_truncated > 0 or has_offscreen:
             observe_note = (
                 "\n[NOTE: this snapshot is viewport/budget-trimmed — scroll then re-observe for the next "
-                "screen, use view=\"document\" to include offscreen controls, or observe(mode=\"markdown\") "
+                "screen, use scope=\"document\" to include offscreen controls, or observe(mode=\"markdown\") "
                 "to read the full page text. Refs are valid only for this snapshot_id.]"
             )
     # Escape forged SCREEN markers in the fully rendered body first (header,

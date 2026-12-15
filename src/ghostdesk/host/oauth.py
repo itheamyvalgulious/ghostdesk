@@ -19,6 +19,7 @@ import threading
 import time
 from typing import Any
 
+from ._db import open_sqlite_db, run_wal_and_immediate
 from .config import GhostDeskConfig
 
 TOKEN_TTL = 3600
@@ -79,21 +80,13 @@ def _backfill_allowed_envs(conn: sqlite3.Connection) -> None:
 
 _SCHEMA_INITED: set[str] = set()
 _SCHEMA_INIT_LOCK = threading.Lock()
+_PRUNE_LOCK = threading.Lock()
+_LAST_PRUNE_AT: dict[str, float] = {}
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
-    # WAL is part of the one-time-per-process/path init (same set as the
-    # schema below), not a per-connection pragma: once any connection has
-    # switched the database to WAL the mode is persistent for the file.
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError:
-        # Concurrent writer active (converting to/already WAL): busy_timeout
-        # still serializes writers; a later process retries the switch.
-        pass
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute(
+    def _migrate(c: sqlite3.Connection) -> None:
+        c.execute(
             """CREATE TABLE IF NOT EXISTS mcp_clients (
                 client_id TEXT PRIMARY KEY,
                 secret_hash TEXT NOT NULL,
@@ -106,13 +99,13 @@ def _init_schema(conn: sqlite3.Connection) -> None:
             )"""
         )
         # Lightweight in-place migration for databases created before `allowed_envs` existed.
-        client_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(mcp_clients)")}
+        client_cols = {str(r[1]) for r in c.execute("PRAGMA table_info(mcp_clients)")}
         if "allowed_envs" not in client_cols:
-            conn.execute(
+            c.execute(
                 "ALTER TABLE mcp_clients ADD COLUMN allowed_envs TEXT NOT NULL DEFAULT ''"
             )
-        _backfill_allowed_envs(conn)
-        conn.execute(
+        _backfill_allowed_envs(c)
+        c.execute(
             """CREATE TABLE IF NOT EXISTS oauth_codes (
                 code_hash TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL,
@@ -124,7 +117,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 used INTEGER NOT NULL
             )"""
         )
-        conn.execute(
+        c.execute(
             """CREATE TABLE IF NOT EXISTS mcp_refresh (
                 token_hash TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL,
@@ -133,7 +126,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 revoked INTEGER NOT NULL
             )"""
         )
-        conn.execute(
+        c.execute(
             """CREATE TABLE IF NOT EXISTS mcp_tokens (
                 token_hash TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL,
@@ -143,7 +136,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 revoked INTEGER NOT NULL
             )"""
         )
-        conn.execute(
+        c.execute(
             """CREATE TABLE IF NOT EXISTS ui_tokens (
                 token_hash TEXT PRIMARY KEY,
                 env TEXT NOT NULL,
@@ -152,7 +145,7 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 created REAL NOT NULL
             )"""
         )
-        conn.execute(
+        c.execute(
             """CREATE TABLE IF NOT EXISTS ui_sessions (
                 session_hash TEXT PRIMARY KEY,
                 env TEXT NOT NULL,
@@ -161,52 +154,90 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 created REAL NOT NULL
             )"""
         )
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
+
+    run_wal_and_immediate(conn, _migrate)
 
 
 def _db(cfg: GhostDeskConfig) -> sqlite3.Connection:
-    """Open the OAuth DB with WAL/busy_timeout; schema init runs once per process/path.
-
-    `isolation_level=None` (autocommit, R17): every connection is
-    autocommit and transactions are always explicit (`BEGIN IMMEDIATE` /
-    `COMMIT` / `ROLLBACK` issued via `execute`), never the legacy implicit
-    transaction the default `""` isolation level opened before DML. This
-    removes the old mixture where an implicit transaction could already
-    be open when a helper issued `BEGIN IMMEDIATE`, and makes each
-    multi-statement write below declare its transaction explicitly.
-    Single-statement writes (token/code/session inserts) are atomic by
-    themselves in autocommit; `conn.commit()` calls retained on those
-    paths are no-ops.
-    """
+    """Open the OAuth DB with WAL/busy_timeout; schema init runs once per process/path."""
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = cfg.oauth_db_path
-    is_new = not db_path.exists()
-    conn = sqlite3.connect(db_path, timeout=15, isolation_level=None)
-    if is_new:
+    return open_sqlite_db(
+        cfg.oauth_db_path,
+        _init_schema,
+        _SCHEMA_INITED,
+        _SCHEMA_INIT_LOCK,
+        row_factory=None,
+        timeout=15.0,
+    )
+
+
+def prune_expired_rows(conn: sqlite3.Connection, now: float | None = None) -> dict[str, int]:
+    """Delete expired, revoked, or already-used OAuth/UI token rows."""
+    ts = time.time() if now is None else float(now)
+    return {
+        "mcp_tokens": int(
+            conn.execute(
+                "DELETE FROM mcp_tokens WHERE expires_at <= ? OR revoked = 1", (ts,)
+            ).rowcount
+        ),
+        "mcp_refresh": int(
+            conn.execute(
+                "DELETE FROM mcp_refresh WHERE expires_at <= ? OR revoked = 1", (ts,)
+            ).rowcount
+        ),
+        "oauth_codes": int(
+            conn.execute(
+                "DELETE FROM oauth_codes WHERE expires_at <= ? OR used = 1", (ts,)
+            ).rowcount
+        ),
+        "ui_tokens": int(
+            conn.execute(
+                "DELETE FROM ui_tokens WHERE expires_at <= ? OR used = 1", (ts,)
+            ).rowcount
+        ),
+        "ui_sessions": int(
+            conn.execute(
+                "DELETE FROM ui_sessions WHERE expires_at <= ? OR revoked = 1", (ts,)
+            ).rowcount
+        ),
+    }
+
+
+def _maybe_prune_expired_rows(
+    cfg: GhostDeskConfig,
+    conn: sqlite3.Connection,
+    now: float,
+    *,
+    min_interval_sec: float = 60.0,
+) -> None:
+    key = str(cfg.oauth_db_path.expanduser().resolve())
+    mono = time.monotonic()
+    with _PRUNE_LOCK:
+        last = _LAST_PRUNE_AT.get(key, -1e9)
+        if mono - last < min_interval_sec:
+            return
+        _LAST_PRUNE_AT[key] = mono
+    try:
+        prune_expired_rows(conn, now=now)
+    except sqlite3.Error:
+        pass
+
+
+def cleanup_expired_tokens(cfg: GhostDeskConfig, now: float | None = None) -> dict[str, int]:
+    """Explicitly prune all expired/revoked/used token, code, and session rows."""
+    conn = _db(cfg)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            db_path.chmod(0o600)
-        except OSError:
-            pass
-    # busy_timeout/synchronous are per-connection and stay on every _db();
-    # journal_mode=WAL + schema run once per process/path inside
-    # _init_schema (see below), never per connection.
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    key = str(db_path.expanduser().resolve())
-    if key not in _SCHEMA_INITED:
-        with _SCHEMA_INIT_LOCK:
-            if key not in _SCHEMA_INITED:
-                try:
-                    _init_schema(conn)
-                except BaseException:
-                    conn.close()
-                    raise
-                _SCHEMA_INITED.add(key)
-    return conn
+            counts = prune_expired_rows(conn, now=now)
+            conn.execute("COMMIT")
+            return counts
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
 
 
 def _salted_hash(secret: str, salt: str) -> str:
@@ -547,6 +578,7 @@ def issue_token(cfg: GhostDeskConfig, client: dict[str, Any], ttl: int = TOKEN_T
     expires = now + ttl
     conn = _db(cfg)
     try:
+        _maybe_prune_expired_rows(cfg, conn, now)
         conn.execute(
             "INSERT INTO mcp_tokens VALUES (?,?,?,?,?,0)",
             (_sha256(token), client["client_id"], client["env"], expires, now),
@@ -639,8 +671,10 @@ def create_code(
     if method_norm not in ("S256", "plain"):
         raise ValueError(f"Unsupported PKCE code_challenge_method: {method_norm!r}")
     code = secrets.token_urlsafe(32)
+    now = time.time()
     conn = _db(cfg)
     try:
+        _maybe_prune_expired_rows(cfg, conn, now)
         conn.execute(
             "INSERT INTO oauth_codes VALUES (?,?,?,?,?,?,?,0)",
             (
@@ -650,7 +684,7 @@ def create_code(
                 redirect_uri,
                 challenge or "",
                 method_norm,
-                time.time() + CODE_TTL,
+                now + CODE_TTL,
             ),
         )
         conn.commit()
@@ -727,11 +761,13 @@ def consume_code(
 
 def issue_refresh(cfg: GhostDeskConfig, client_id: str, env: str) -> str:
     token = secrets.token_urlsafe(32)
+    now = time.time()
     conn = _db(cfg)
     try:
+        _maybe_prune_expired_rows(cfg, conn, now)
         conn.execute(
             "INSERT INTO mcp_refresh VALUES (?,?,?,?,0)",
-            (_sha256(token), client_id, env, time.time() + REFRESH_TTL),
+            (_sha256(token), client_id, env, now + REFRESH_TTL),
         )
         conn.commit()
     finally:
@@ -826,6 +862,7 @@ def create_ui_bootstrap_token(
     now = time.time()
     conn = _db(cfg)
     try:
+        _maybe_prune_expired_rows(cfg, conn, now)
         conn.execute(
             "INSERT INTO ui_tokens VALUES (?,?,?,0,?)",
             (_sha256(token), env_name, now + ttl, now),
@@ -909,6 +946,7 @@ def create_ui_session(
     now = time.time()
     conn = _db(cfg)
     try:
+        _maybe_prune_expired_rows(cfg, conn, now)
         conn.execute(
             "INSERT INTO ui_sessions VALUES (?,?,?,0,?)",
             (_sha256(session_token), env_name, now + ttl, now),

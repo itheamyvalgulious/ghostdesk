@@ -95,8 +95,8 @@ async function apiFetch(path, options = {}) {
   };
   const resp = await fetch(path, opts);
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    throw new Error(data.error || `HTTP ${resp.status}`);
+  if (!resp.ok || (data && data.ok === false)) {
+    throw new Error(data.error || data.error_code || data.reason || `HTTP ${resp.status}`);
   }
   return data;
 }
@@ -193,6 +193,7 @@ function connectVnc() {
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
       rfb.viewOnly = state.controlMode === 'ai_auto';
+      observeCanvasGeometry();
       syncOverlayGeometry();
     });
 
@@ -406,7 +407,13 @@ function connectEventsWs() {
     }
   });
 
-  ws.addEventListener('close', () => {
+  ws.addEventListener('close', (ev) => {
+    if (ev && ev.code === 4401) {
+      elConnDot.className = 'conn-dot offline';
+      elConnDot.title = '桌面控制台鉴权已失效，请重新运行 ghostdesk ui 登录';
+      showToast('会话鉴权已失效（4401），请刷新并使用 ghostdesk ui 重新登录', 6000);
+      return;
+    }
     setTimeout(connectEventsWs, 3500);
   });
 }
@@ -785,22 +792,36 @@ async function refreshTraces() {
       const top = document.createElement('div');
       top.className = 'trace-card-top';
 
+      const opLabel = tr.op || tr.tool || tr.action || 'step';
       const toolSpan = document.createElement('span');
       toolSpan.className = 'trace-tool';
-      const latency = tr.duration_ms ?? tr.latency_ms ?? 0;
-      toolSpan.textContent = `${tr.tool || tr.action || 'step'} (${latency} ms)`;
+      const latency = tr.latency_ms ?? tr.duration_ms ?? 0;
+      toolSpan.textContent = `${opLabel} (${latency} ms)`;
 
-      const layer = tr.hit_layer || tr.source || 'cdp_ax';
+      const statusText = tr.status || tr.hit_layer || tr.source || 'ok';
+      const statusKind = (tr.status === 'error' || tr.error) ? 'error' : statusText;
       const pill = document.createElement('span');
-      pill.className = `layer-pill layer-${layer}`;
-      pill.textContent = layer;
+      pill.className = `layer-pill layer-${statusKind}`;
+      pill.textContent = statusText;
 
       top.appendChild(toolSpan);
       top.appendChild(pill);
 
       const detail = document.createElement('div');
       detail.className = 'trace-detail';
-      detail.textContent = tr.summary || JSON.stringify(tr.verify || tr.args || {}).slice(0, 140);
+      const detailParts = [];
+      if (tr.resolved_target) {
+        detailParts.push(
+          typeof tr.resolved_target === 'string'
+            ? tr.resolved_target
+            : JSON.stringify(tr.resolved_target)
+        );
+      }
+      if (tr.error) {
+        detailParts.push(`错误: ${tr.error}`);
+      }
+      const detailFallback = tr.summary || JSON.stringify(tr.verify || tr.args || {});
+      detail.textContent = (detailParts.length ? detailParts.join(' | ') : detailFallback).slice(0, 180);
 
       card.appendChild(top);
       card.appendChild(detail);

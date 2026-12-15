@@ -631,9 +631,22 @@ class GhostDeskConfig:
         # the existing-env early return, so a malicious profile never
         # rides along on an idempotent retry). Lazy import: `profiles`
         # imports this module, so a top-level import would be circular.
-        from .profiles import _validate_slug  # noqa: PLC0415
+        from ..text_sanitize import validate_slug  # noqa: PLC0415
 
-        profile = _validate_slug(profile or name, kind="profile")
+        profile = validate_slug(profile or name, kind="profile")
+        # Belt-and-braces containment proof (R29): `_validate_slug` already
+        # guarantees a single path component, but resolve the joined path
+        # and prove it stays strictly inside `profiles_dir` BEFORE any
+        # mkdir, so a future loosening of the slug regex (or a symlinked
+        # `profiles_dir`) can never create directories outside the
+        # profiles root from here.
+        if self.profiles_dir is not None:
+            profiles_root = self.profiles_dir.resolve()
+            candidate = (profiles_root / profile).resolve()
+            if candidate == profiles_root or not candidate.is_relative_to(profiles_root):
+                raise ValueError(
+                    f"Invalid profile {profile!r}: resolves outside the profiles directory"
+                )
         existing = self.get_env(name)
         if existing is not None:
             return existing, False
@@ -979,7 +992,8 @@ class GhostDeskConfig:
             lines.append(f"resolution = {_q(env.resolution)}")
             lines.append(f"lang = {_q(env.lang)}")
             lines.append(f"tz = {_q(env.tz)}")
-            lines.append(f"allow_js_eval = {'true' if env.allow_js_eval else 'false'}")
+            if env.allow_js_eval:
+                lines.append("allow_js_eval = true")
             if env.proxy:
                 lines.append(f"proxy = {_q(env.proxy)}")
             unknown_env = getattr(env, "_unknown_env_keys", None)

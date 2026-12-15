@@ -541,6 +541,8 @@ body {
 .layer-atspi { background: rgba(167, 139, 250, 0.2); color: #c4b5fd; }
 .layer-ocr { background: rgba(251, 191, 36, 0.2); color: #fde68a; }
 .layer-vision { background: rgba(52, 211, 153, 0.2); color: #6ee7b7; }
+.layer-ok { background: rgba(52, 211, 153, 0.2); color: #6ee7b7; }
+.layer-error { background: rgba(248, 113, 113, 0.2); color: #fca5a5; }
 .trace-detail {
   color: var(--text-muted);
   font-size: 11px;

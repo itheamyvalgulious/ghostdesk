@@ -16,6 +16,7 @@ import threading
 import time
 from typing import Any
 
+from ._db import open_sqlite_db, run_wal_and_immediate
 from .config import GhostDeskConfig
 
 DEFAULT_LOCK_TTL = 3600
@@ -36,22 +37,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     for rows whose legacy display fields mark them as delete/stop claims
     (display fields are only consulted during this one-time migration).
     """
-    # WAL pragma stays outside any transaction (it cannot run inside one).
-    try:
-        conn.execute("PRAGMA journal_mode=WAL")
-    except sqlite3.OperationalError:
-        # A concurrent writer holds the DB (its connection is converting or
-        # already WAL); busy_timeout still serializes writers, and a later
-        # process retries the mode switch.
-        pass
-    # R19: the whole schema + migration runs under BEGIN IMMEDIATE so two
-    # cold-start processes/threads cannot both observe the missing
-    # `is_claim` column and race the ALTER TABLE (duplicate-column crash).
-    # The second initializer blocks on busy_timeout, then re-reads the
-    # column list inside its own transaction and migrates nothing.
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        conn.execute(
+
+    def _migrate(c: sqlite3.Connection) -> None:
+        c.execute(
             """CREATE TABLE IF NOT EXISTS env_locks (
                 env TEXT PRIMARY KEY,
                 client_id TEXT NOT NULL,
@@ -63,12 +51,12 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                 is_claim INTEGER NOT NULL DEFAULT 0
             )"""
         )
-        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(env_locks)")}
+        cols = {str(r[1]) for r in c.execute("PRAGMA table_info(env_locks)")}
         if "is_claim" not in cols:
-            conn.execute(
+            c.execute(
                 "ALTER TABLE env_locks ADD COLUMN is_claim INTEGER NOT NULL DEFAULT 0"
             )
-            conn.execute(
+            c.execute(
                 "UPDATE env_locks SET is_claim=1 WHERE "
                 "(agent_name=? AND purpose=?) OR (agent_name=? AND purpose=?)",
                 (
@@ -78,41 +66,20 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                     STOP_CLAIM_PURPOSE,
                 ),
             )
-        conn.execute("COMMIT")
-    except BaseException:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
+
+    run_wal_and_immediate(conn, _migrate)
 
 
 def _connect(cfg: GhostDeskConfig) -> sqlite3.Connection:
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
-    db_path = cfg.oauth_db_path
-    is_new = not db_path.exists()
-    conn = sqlite3.connect(db_path, timeout=15.0, isolation_level=None)
-    if is_new:
-        try:
-            db_path.chmod(0o600)
-        except OSError:
-            pass
-    conn.row_factory = sqlite3.Row
-    # Per-connection pragmas stay on every connection; the WAL switch and
-    # schema/migration run once per process per db path (module-level set +
-    # lock, mirroring oauth._db). Connections are still opened fresh per
-    # call, preserving cross-process safety.
-    conn.execute("PRAGMA busy_timeout=15000")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    key = str(db_path.expanduser().resolve())
-    if key not in _SCHEMA_INITED:
-        with _SCHEMA_INIT_LOCK:
-            if key not in _SCHEMA_INITED:
-                try:
-                    _init_schema(conn)
-                except BaseException:
-                    conn.close()
-                    raise
-                _SCHEMA_INITED.add(key)
-    return conn
+    return open_sqlite_db(
+        cfg.oauth_db_path,
+        _init_schema,
+        _SCHEMA_INITED,
+        _SCHEMA_INIT_LOCK,
+        row_factory=sqlite3.Row,
+        timeout=15.0,
+    )
 
 
 def hash_token(token: str) -> str:
