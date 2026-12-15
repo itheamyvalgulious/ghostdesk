@@ -18,7 +18,7 @@
 | OAuth 边界 | `allowed_envs` 只控制可见范围，**取消「未锁放行」**——所有非 env 管理工具必须先经 `env_select` 持锁 |
 | `scroll` 默认单位 | **直接切换**为 `unit="viewport"`（`amount=0.8` = 80% 屏），不再以反直觉的 `axis` 作为默认值 |
 | `browser_eval` 策略 | **无 JS 内容拦截、agent 完全控制**：`browser_eval` 直接可用（隔离世界，仍永不调用 `Runtime.enable`），仅受 env 排他锁与桌面 ActionLock 约束，不做任何表达式审查/开关门禁；零 JS 的 `observe`/`ui_find`/`batch_actions` 轨道仍保留 |
-| 登录持久化定位 | 修复 [entrypoint.sh](file:///home/ithea/projects/ghostdesk/image/entrypoint.sh#L89-L106) `0.5s` 粗暴 `SIGKILL`（改为 8s 轮询宽限）+ 靠 `env_lock` 杜绝抢占重启；`RestoreOnStartup` 作为可选配置项，不强行承诺服务端 Session Cookie 跨重启永久有效 |
+| 登录持久化定位 | 修复 [entrypoint.sh](file:///home/ithea/projects/ghostdesk/image/entrypoint.sh#L89-L106) `0.5s` 粗暴 `SIGKILL`（改为 16s 轮询宽限，部署侧 `TimeoutStopSec`/`stop_grace_period` 已对齐 25s）+ 靠 `env_lock` 杜绝抢占重启；`RestoreOnStartup` 作为可选配置项，不强行承诺服务端 Session Cookie 跨重启永久有效 |
 
 ---
 
@@ -194,7 +194,7 @@ CREATE TABLE IF NOT EXISTS env_locks (
    - `CREDENTIAL_STORE_ACCESS`（`terminal_exec` 碰 Chrome `Cookies/Login Data/Local State`）由 `needs_human` 改为 **`verdict="block"`**——拒掉该次命令并给出 `steering_prompt`，**不触发桌面级 `needs_human` 锁**；
    - 桌面 `ActionLock` 记录 `lock_origin` 与 `locked_since`；当确实因 CAPTCHA/2FA/支付确认处于 `needs_human` 锁态时，后续被拒操作显式返回 `desktop_locked_by_previous_event: true`、`lock_origin` 与解锁指引，彻底消除排障误导。
 3. **优雅关机与窗口稳定**：
-   - [image/entrypoint.sh](file:///home/ithea/projects/ghostdesk/image/entrypoint.sh#L89-L106)：`SIGTERM → SIGKILL` 宽限由 `0.5s` 升至**最长 8s 轮询等待**，保障 Chrome SQLite/LevelDB 刷盘；[image/chrome-policy.json](file:///home/ithea/projects/ghostdesk/image/chrome-policy.json) 支持通过环境变量/配置可选启用 `RestoreOnStartup=1`。
+   - [image/entrypoint.sh](file:///home/ithea/projects/ghostdesk/image/entrypoint.sh#L89-L106)：`SIGTERM → SIGKILL` 宽限由 `0.5s` 升至**最长 16s 轮询等待**（部署侧 `TimeoutStopSec`/`stop_grace_period` 已对齐 25s），保障 Chrome SQLite/LevelDB 刷盘；[image/chrome-policy.json](file:///home/ithea/projects/ghostdesk/image/chrome-policy.json) 支持通过环境变量/配置可选启用 `RestoreOnStartup=1`。
    - [image/sway.conf.tmpl](file:///home/ithea/projects/ghostdesk/image/sway.conf.tmpl)：增加 `for_window [app_id="foot"] floating enable, resize set 900 600`，避免终端将 Chrome 挤到左半屏导致视口与坐标基准跳变。
 
 ---
@@ -204,7 +204,7 @@ CREATE TABLE IF NOT EXISTS env_locks (
 | 阶段 | 范围 | 核心文件 |
 |---|---|---|
 | **Phase 0：基线整理** | 核验并按主题提交工作区已有的 12 个未提交改动与 4 个新单测 | 现有 diff 文件 |
-| **Phase 1：环境治理 + 高危止血** | `env_lock` / `env_unlock` / `env_stop`(默认解锁) / `env_delete` / `allowed_envs` + `agent_runner` / `cli env`；修复 `Ctrl+A/V` 误加 Shift、`ReadTimeout` 拆 504、`CREDENTIAL_STORE` 改 `block` + 锁态诊断、`coord_space` 默认 `screen` + `norm1000`、`entrypoint.sh` 8s 关机、`sway.conf.tmpl` 浮动终端 | `host/env_lock.py`(新), `host/oauth.py`, `host/config.py`, `host/container.py`, `host/mcp_tools.py`, `host/reviewer.py`, `host/agent_runner.py`, `host/cli.py`, `sandbox/input_client.py`, `sandbox/daemon.py`, `image/entrypoint.sh`, `image/sway.conf.tmpl` |
+| **Phase 1：环境治理 + 高危止血** | `env_lock` / `env_unlock` / `env_stop`(默认解锁) / `env_delete` / `allowed_envs` + `agent_runner` / `cli env`；修复 `Ctrl+A/V` 误加 Shift、`ReadTimeout` 拆 504、`CREDENTIAL_STORE` 改 `block` + 锁态诊断、`coord_space` 默认 `screen` + `norm1000`、`entrypoint.sh` 16s 关机（部署侧 25s 宽限）、`sway.conf.tmpl` 浮动终端 | `host/env_lock.py`(新), `host/oauth.py`, `host/config.py`, `host/container.py`, `host/mcp_tools.py`, `host/reviewer.py`, `host/agent_runner.py`, `host/cli.py`, `sandbox/input_client.py`, `sandbox/daemon.py`, `image/entrypoint.sh`, `image/sway.conf.tmpl` |
 | **Phase 2：观测/检索重构 + 提速** | Browser `observe(mode="markdown")` 主内容去噪与内联表单、`observe(mode="browser")` 分组/侧边栏上限/真实 `scroll_y`/`\|SCROLL\|`/diff/radio label 修复；Native 常驻 AT-SPI worker、`window_id`/默认聚焦活跃窗、无名容器免深度、全文 `Text`、内容区覆盖率 OCR+SoM；统一 `ui_find`；`scroll` 切默认 `viewport` + `scroll_to`；轻量 Verify + `batch_actions(verify="end")` + `screenshot` 时效 + `crop_zoom(grid)` | `sandbox/browser/adapter.py`, `sandbox/desktop/atspi.py`, `sandbox/daemon.py`, `sandbox/verify.py`, `sandbox/vision/som.py`, `sandbox/input_client.py`, `host/mcp_tools.py`, `models.py` |
 | **Phase 3：双轨 `browser_eval` + 原生 `ui_action`** | 无 `Runtime.enable` 隔离世界 `browser_eval`（无 JS 内容拦截、agent 完全控制，仅锁门禁）；原生 AT-SPI `ui_action`（`invoke`/`set_value`）；文档与 README 同步 | `sandbox/browser/cdp.py`, `sandbox/browser/adapter.py`, `sandbox/desktop/atspi.py`, `sandbox/daemon.py`, `host/config.py`, `host/reviewer.py`, `host/mcp_tools.py`, `README.md` |
 
