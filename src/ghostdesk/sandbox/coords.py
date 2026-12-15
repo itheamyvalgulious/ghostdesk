@@ -7,12 +7,22 @@ Converts across:
 2. AT-SPI2 window/desktop coordinates -> physical screen `[sx, sy, sw, sh]`.
 3. Physical screen coordinates (identity + bounds normalization).
 4. VLM downscaled screenshot coordinates (`max_width=1280` or region crop) -> physical screen.
+5. Normalized screen per-mille coordinates (`coord_space="norm1000"`, 0-999) -> physical screen.
+
+Coordinate spaces exposed to callers (`coord_space`):
+- `screen`  : physical screen pixels (DEFAULT; never re-scaled by any screenshot size).
+- `norm1000`: integer 0-999 per-mille of the physical screen (immune to VLM resizing).
+- `auto` / `vlm` / `screenshot`: legacy opt-in, scales from the last `observe`/`screenshot`
+  image size (1280 px wide) back to physical pixels. Kept for compatibility only.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
+
+NORM1000_MAX = 999
+"""Highest value of the `norm1000` coordinate space (0 and 999 are both on-screen)."""
 
 
 @dataclass
@@ -221,6 +231,63 @@ class CoordinateMapper:
             sh = max(1, int(round(float(bbox_or_point[3]))))
             return [sx, sy, sw, sh]
         raise ValueError("Expected 2-element point [x, y] or 4-element bbox [x, y, w, h]")
+
+    def norm1000_to_screen(
+        self,
+        bbox_or_point: list[int | float] | tuple[int | float, ...],
+        screen_size: tuple[int, int] | list[int] | None = None,
+    ) -> list[int]:
+        """Convert `norm1000` per-mille coordinates (0-999) into physical screen pixels.
+
+        Point convention (inclusive): `0` maps to the first pixel and
+        `NORM1000_MAX` (999) maps to the last on-screen pixel, so both
+        boundaries are addressable; out-of-range input is clamped to stay
+        on screen instead of producing negative/huge targets.
+
+        Rectangle convention (half-open / exclusive far edge): a
+        `[x, y, w, h]` box is converted by its two edges — `left`/`top`
+        and `right = x + w` / `bottom = y + h` are each mapped through
+        the edge mapping `0..1000 -> 0..span` and the size is their
+        difference. The far edge `1000` therefore maps one pixel past
+        the last on-screen pixel (to `span`), so a full-screen box
+        `(0, 0, 1000, 1000)` measures exactly `(span_w, span_h)` instead
+        of `span - 1`. The one-pixel difference from the point
+        convention is deliberate: points name pixels (inclusive), rect
+        far edges name the boundary after the last covered pixel.
+        """
+        scr_w, scr_h = (
+            (int(screen_size[0]), int(screen_size[1])) if screen_size else (self.screen_w, self.screen_h)
+        )
+        scr_w = max(1, scr_w)
+        scr_h = max(1, scr_h)
+
+        def _norm(value: float, span: int) -> int:
+            v = max(0.0, min(float(NORM1000_MAX), float(value)))
+            return int(round(v / NORM1000_MAX * (span - 1)))
+
+        def _edge(value: float, span: int) -> int:
+            v = max(0.0, min(1000.0, float(value)))
+            return int(round(v / 1000.0 * span))
+
+        if len(bbox_or_point) == 2:
+            return [
+                max(0, min(scr_w - 1, _norm(bbox_or_point[0], scr_w))),
+                max(0, min(scr_h - 1, _norm(bbox_or_point[1], scr_h))),
+            ]
+        if len(bbox_or_point) == 4:
+            x, y = float(bbox_or_point[0]), float(bbox_or_point[1])
+            w, h = max(0.0, float(bbox_or_point[2])), max(0.0, float(bbox_or_point[3]))
+            left = min(_edge(x, scr_w), scr_w - 1)
+            top = min(_edge(y, scr_h), scr_h - 1)
+            right = _edge(x + w, scr_w)
+            bottom = _edge(y + h, scr_h)
+            return [
+                left,
+                top,
+                max(1, right - left),
+                max(1, bottom - top),
+            ]
+        raise ValueError("Expected 2-element point [x, y] or 4-element bbox [x, y, w, h] (norm1000)")
 
     def vlm_to_screen(
         self,

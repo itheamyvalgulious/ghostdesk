@@ -13,7 +13,8 @@ Implements 5-layer input realism:
    - Tier 1 (<= 40 chars single-line ASCII): per-key XKB down/up with bigram/hand-alternation rhythm.
    - Tier 2 (<= 40 chars single-line Unicode/CJK/Emoji): `wlr-inputd` `"unicode"` op (fallback `wtype`).
    - Tier 3 (> 40 chars or multiline): traceless Wayland clipboard backup -> `wl-copy` -> humanized
-     `Ctrl+V` -> 120 ms settle -> original clipboard restoration.
+     `Ctrl+V` -> settle (`CLIPBOARD_RESTORE_SETTLE_S`) -> original clipboard restoration
+     (MIME-preserving: saved via `wl-paste --list-types`, restored with `wl-copy -t`).
 """
 
 from __future__ import annotations
@@ -32,6 +33,86 @@ from typing import Any
 from ghostdesk.models import CadenceMode
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Scroll unit normalisation.
+#
+# `wlr-inputd` speaks raw Wayland `wl_pointer.axis` values. By protocol convention a
+# compositor sends 10 axis units per physical wheel notch, and Chromium converts every
+# notch into `MouseWheelEvent::kWheelDelta` (120 px):
+#
+#   ui/ozone/platform/wayland/host/wayland_pointer.cc::OnAxis
+#     constexpr double kAxisValueScale = 10.0;
+#     delta = delta / kAxisValueScale * MouseWheelEvent::kWheelDelta;   // 10 -> 120
+#
+# so 1 axis unit == 12 px inside Chrome, while GTK/Qt map one notch to their own line
+# height. Chrome additionally clamps one oversized axis event to roughly one viewport,
+# hence the per-event cap below (the planner already splits large deltas into flick bursts).
+# ---------------------------------------------------------------------------
+WAYLAND_AXIS_UNITS_PER_NOTCH = 10.0
+CHROME_PX_PER_NOTCH = 120.0
+CHROME_PX_PER_AXIS_UNIT = CHROME_PX_PER_NOTCH / WAYLAND_AXIS_UNITS_PER_NOTCH  # 12.0 px
+MAX_AXIS_UNITS_PER_EVENT = 44.0
+
+# Settle between the paste `Ctrl+V` and restoring the user's original
+# clipboard in Tier-3 typing. The old fixed 125ms raced slow/high-load apps
+# that had not consumed the selection yet (they then pasted the *restored*
+# old content). 300ms default; overridable per `type_text` call.
+CLIPBOARD_RESTORE_SETTLE_S = 0.3
+
+SCROLL_UNIT_ALIASES: dict[str, str] = {
+    "": "axis",
+    "axis": "axis",
+    "unit": "axis",
+    "units": "axis",
+    "notch": "notch",
+    "notches": "notch",
+    "wheel": "notch",
+    "tick": "notch",
+    "ticks": "notch",
+    "px": "px",
+    "pixel": "px",
+    "pixels": "px",
+    "page": "viewport",
+    "pages": "viewport",
+    "screen": "viewport",
+    "viewport": "viewport",
+}
+
+SCROLL_UNITS: tuple[str, ...] = ("axis", "notch", "px", "viewport")
+
+
+def normalize_scroll_unit(unit: str | None) -> str:
+    """Map a caller-supplied unit alias onto one of `SCROLL_UNITS` (default: axis)."""
+    key = str(unit or "").strip().lower()
+    return SCROLL_UNIT_ALIASES.get(key, "axis")
+
+
+def scroll_amount_to_axis(
+    amount: float,
+    unit: str = "axis",
+    *,
+    viewport_px: float | None = None,
+) -> float:
+    """Convert a scroll amount in `unit` into raw Wayland axis units.
+
+    - ``axis``: passed through unchanged (10 units == 1 wheel notch).
+    - ``notch``: amount * 10 (physical wheel clicks; ~120 px each in Chrome).
+    - ``px``: Chrome-calibrated pixels / 12 (other toolkits may differ).
+    - ``viewport``: fraction of the visible page (0.8 == 80% of one screen).
+    """
+    norm = normalize_scroll_unit(unit)
+    value = float(amount or 0.0)
+    if norm == "notch":
+        return value * WAYLAND_AXIS_UNITS_PER_NOTCH
+    if norm == "px":
+        return value / CHROME_PX_PER_AXIS_UNIT
+    if norm == "viewport":
+        if viewport_px is None or float(viewport_px) <= 0:
+            raise ValueError("viewport_px must be > 0 when unit='viewport'")
+        return (value * float(viewport_px)) / CHROME_PX_PER_AXIS_UNIT
+    return value
+
 
 # Fitts's Law parameters per cadence tier: T = a + b * log2(D / max(W, 4) + 1) + eps
 FITTS_PARAMS: dict[str, tuple[float, float, float, float, float]] = {
@@ -142,6 +223,17 @@ KEY_ALIAS_MAP: dict[str, str] = {
 MODIFIER_KEYSYMS = frozenset(
     {"Control_L", "Control_R", "Shift_L", "Shift_R", "Alt_L", "Alt_R", "Super_L", "Super_R"}
 )
+
+# Modifiers that already imply a chord (`Ctrl+A` is the control chord, not `Ctrl+Shift+A`).
+NON_SHIFT_MODIFIER_KEYSYMS = frozenset(
+    {"Control_L", "Control_R", "Alt_L", "Alt_R", "Super_L", "Super_R"}
+)
+
+
+def _is_single_ascii_letter(token: str) -> bool:
+    """True for a lone ASCII letter token (`A`, `v`); excludes `F5`, `space`, `!`, etc."""
+    t = token.strip()
+    return len(t) == 1 and t.isascii() and t.isalpha()
 
 
 def normalize_keysym(key_name: str) -> tuple[str, bool]:
@@ -477,6 +569,8 @@ def plan_inertial_scroll_steps(
         return []
 
     max_step = 44.0 if cadence == CadenceMode.FAST.value else (32.0 if cadence == CadenceMode.NORMAL.value else 24.0)
+    # Keep every emitted axis event below Chrome's ~1-viewport clamp (see module constants).
+    max_step = min(max_step, MAX_AXIS_UNITS_PER_EVENT)
     # Break very long scrolls into flick chunks (~360-540 px each) with reading pauses between flicks
     flick_budget = 480.0 if cadence != CadenceMode.STEALTH.value else 360.0
     num_flicks = max(1, math.ceil(total_mag / flick_budget))
@@ -535,7 +629,33 @@ def plan_inertial_scroll_steps(
             pause_ms = r.randint(95, 190) if cadence != CadenceMode.FAST.value else r.randint(55, 95)
             steps[-1][2] = int(steps[-1][2]) + pause_ms
 
-    return steps
+    # Envelope weights can push a single weighted share slightly past `max_step`
+    # (e.g. a 44.0 cap emitting 44.6). Hard-split any oversized step so the
+    # injected axis event can never hit Chrome's ~1-viewport clamp.
+    return _split_oversized_scroll_steps(steps, MAX_AXIS_UNITS_PER_EVENT)
+
+
+def _split_oversized_scroll_steps(
+    steps: list[list[float | int]],
+    cap: float = MAX_AXIS_UNITS_PER_EVENT,
+) -> list[list[float | int]]:
+    """Split any wheel step whose largest component exceeds `cap` into equal sub-steps."""
+    if cap <= 0:
+        return steps
+    out: list[list[float | int]] = []
+    for raw_sx, raw_sy, raw_dt in steps:
+        sx, sy, dt = float(raw_sx), float(raw_sy), int(raw_dt)
+        mag = max(abs(sx), abs(sy))
+        if mag <= cap:
+            out.append([raw_sx, raw_sy, raw_dt])
+            continue
+        parts = max(2, int(math.ceil(mag / cap)))
+        share = 1.0 / parts
+        for idx in range(parts):
+            # Keep total dwell time identical while spreading it across sub-steps.
+            sub_dt = dt if parts == 1 else max(4, int(round(dt * share)))
+            out.append([round(sx * share, 2), round(sy * share, 2), sub_dt])
+    return out
 
 
 def sample_inter_key_delay_ms(
@@ -581,6 +701,7 @@ class HumanizedInputClient:
         screen_size: tuple[int, int] = (1920, 1080),
         trajectory_callback: Callable[[dict[str, Any]], Any] | None = None,
         rng_seed: int | None = None,
+        child_tracker: Any = None,
     ) -> None:
         xdg_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
         self.socket_path = socket_path or os.environ.get(
@@ -594,6 +715,76 @@ class HumanizedInputClient:
         self._sock_lock = asyncio.Lock()
         self.trajectory_callback = trajectory_callback
         self._rng = random.Random(rng_seed)
+        # In-flight one-shot child registry (daemon-injected tracker plus
+        # this client's own pid set): swaymsg/wtype/wl-paste/wl-copy spawn
+        # points register on spawn and unregister once reaped so the
+        # daemon subreaper never steals their exit codes.
+        self.child_tracker = child_tracker
+        self._inflight_child_pids: set[int] = set()
+
+    def _tracker_call(self, verb: str, proc: Any, pid: int | None) -> None:
+        tracker = getattr(self, "child_tracker", None)
+        if tracker is None:
+            return
+        if verb == "register":
+            names = ("register_proc", "register", "track")
+        else:
+            names = ("unregister_proc", "unregister", "untrack")
+        for name in names:
+            fn = getattr(tracker, name, None)
+            if callable(fn):
+                fn(proc)
+                return
+        try:
+            if verb == "register" and pid is not None:
+                tracker.add(pid)  # type: ignore[attr-defined]
+            elif verb == "unregister" and pid is not None:
+                tracker.discard(pid)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _track_child_proc(self, proc: Any) -> None:
+        pid = getattr(proc, "pid", None)
+        try:
+            pid_int = int(pid) if pid is not None else None
+        except (TypeError, ValueError):
+            pid_int = None
+        if pid_int is not None:
+            inflight = getattr(self, "_inflight_child_pids", None)
+            if not isinstance(inflight, set):
+                inflight = set()
+                self._inflight_child_pids = inflight
+            inflight.add(pid_int)
+        self._tracker_call("register", proc, pid_int)
+
+    def _untrack_child_proc(self, proc: Any) -> None:
+        pid = getattr(proc, "pid", None)
+        try:
+            pid_int = int(pid) if pid is not None else None
+        except (TypeError, ValueError):
+            pid_int = None
+        if pid_int is not None:
+            inflight = getattr(self, "_inflight_child_pids", None)
+            if isinstance(inflight, set):
+                inflight.discard(pid_int)
+        self._tracker_call("unregister", proc, pid_int)
+
+    def tracked_child_pids(self) -> set[int]:
+        """Pids of this client's in-flight one-shot children (reaper guard)."""
+        tracked = set(getattr(self, "_inflight_child_pids", set()) or set())
+        tracker = getattr(self, "child_tracker", None)
+        pids_fn = getattr(tracker, "pids", None)
+        if callable(pids_fn):
+            try:
+                tracked |= {int(v) for v in pids_fn()}
+            except Exception:
+                pass
+        elif isinstance(tracker, (set, frozenset, list, tuple)):
+            try:
+                tracked |= {int(v) for v in tracker}
+            except (TypeError, ValueError):
+                pass
+        return tracked
 
     def set_trajectory_callback(self, cb: Callable[[dict[str, Any]], Any] | None) -> None:
         self.trajectory_callback = cb
@@ -709,21 +900,28 @@ class HumanizedInputClient:
         if swaysock:
             cmd.extend(["-s", swaysock])
         cmd.extend(["seat", "seat0", "cursor", *args])
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
+            self._track_child_proc(proc)
             await asyncio.wait_for(proc.wait(), timeout=2.0)
             return proc.returncode == 0
         except Exception:
+            # Timed-out / failed helpers must be killed and reaped, never left behind.
+            await self._kill_and_reap(proc)
             return False
+        finally:
+            self._untrack_child_proc(proc)
 
     async def _wtype_fallback(self, args: list[str]) -> bool:
         wtype = shutil.which("wtype")
         if not wtype:
             return False
+        proc = None
         try:
             proc = await asyncio.create_subprocess_exec(
                 wtype,
@@ -731,10 +929,15 @@ class HumanizedInputClient:
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
+            self._track_child_proc(proc)
             await asyncio.wait_for(proc.wait(), timeout=5.0)
             return proc.returncode == 0
         except Exception:
+            # Timed-out / failed helpers must be killed and reaped, never left behind.
+            await self._kill_and_reap(proc)
             return False
+        finally:
+            self._untrack_child_proc(proc)
 
     async def move_to(
         self,
@@ -954,8 +1157,27 @@ class HumanizedInputClient:
         x: float | None = None,
         y: float | None = None,
         cadence: str = "normal",
+        unit: str = "axis",
+        viewport_px: float | None = None,
+        viewport_width_px: float | None = None,
     ) -> dict[str, Any]:
-        """Humanized inertial wheel scroll (`scroll_steps` acceleration -> cruise -> deceleration)."""
+        """Humanized inertial wheel scroll in explicit units (`axis`/`notch`/`px`/`viewport`).
+
+        `dx`/`dy` are expressed in `unit` (default `axis` = raw Wayland units, 10 per wheel
+        notch). They are converted to axis units before planning, then split into inertial
+        flick bursts so no single event exceeds `MAX_AXIS_UNITS_PER_EVENT`.
+
+        With `unit="viewport"`, `dy` is a fraction of the viewport *height*
+        (`viewport_px`, defaulting to the screen height) while `dx` is a
+        fraction of the viewport *width* (`viewport_width_px`, defaulting to
+        the screen width) — horizontal amounts must never be scaled by height.
+        """
+        requested_unit = normalize_scroll_unit(unit)
+        vp_h_px = float(viewport_px) if viewport_px is not None else float(self.screen_h)
+        vp_w_px = float(viewport_width_px) if viewport_width_px is not None else float(self.screen_w)
+        axis_dx = scroll_amount_to_axis(dx, requested_unit, viewport_px=vp_w_px)
+        axis_dy = scroll_amount_to_axis(dy, requested_unit, viewport_px=vp_h_px)
+
         if bbox_screen is not None or (x is not None and y is not None):
             tx, ty = sample_target_point(
                 bbox_screen=bbox_screen,
@@ -967,9 +1189,17 @@ class HumanizedInputClient:
             await self.move_to(tx, ty, cadence=cadence)
             await asyncio.sleep(self._rng.uniform(0.035, 0.085))
 
-        steps = plan_inertial_scroll_steps(dx=dx, dy=dy, cadence=cadence, rng=self._rng)
+        steps = plan_inertial_scroll_steps(dx=axis_dx, dy=axis_dy, cadence=cadence, rng=self._rng)
         if not steps:
-            return {"steps": 0, "dx": 0.0, "dy": 0.0, "duration_ms": 0}
+            return {
+                "steps": 0,
+                "dx": 0.0,
+                "dy": 0.0,
+                "unit": "axis",
+                "requested": {"dx": dx, "dy": dy, "unit": requested_unit},
+                "expected_px": {"dx": 0.0, "dy": 0.0},
+                "duration_ms": 0,
+            }
 
         total_ms = sum(int(s[2]) for s in steps)
         resp = await self._rpc(
@@ -978,14 +1208,26 @@ class HumanizedInputClient:
         )
         if resp is None:
             # Fallback discrete wheel taps via swaymsg seat cursor
-            ticks_y = max(1, round(abs(dy) / 40.0)) if abs(dy) >= 1 else 0
-            btn = "button5" if dy > 0 else "button4"
+            ticks_y = max(1, round(abs(axis_dy) / WAYLAND_AXIS_UNITS_PER_NOTCH)) if abs(axis_dy) >= 1 else 0
+            btn = "button5" if axis_dy > 0 else "button4"
             for _ in range(min(ticks_y, 30)):
                 await self._sway_cursor_fallback(["press", btn])
                 await self._sway_cursor_fallback(["release", btn])
                 await asyncio.sleep(0.018)
 
-        return {"steps": len(steps), "dx": dx, "dy": dy, "duration_ms": total_ms}
+        return {
+            "steps": len(steps),
+            "dx": axis_dx,
+            "dy": axis_dy,
+            "unit": "axis",
+            "requested": {"dx": dx, "dy": dy, "unit": requested_unit},
+            "expected_px": {
+                "dx": axis_dx * CHROME_PX_PER_AXIS_UNIT,
+                "dy": axis_dy * CHROME_PX_PER_AXIS_UNIT,
+            },
+            "px_per_axis_unit": CHROME_PX_PER_AXIS_UNIT,
+            "duration_ms": total_ms,
+        }
 
     async def press(
         self,
@@ -993,22 +1235,33 @@ class HumanizedInputClient:
         hold_ms: int | None = None,
         cadence: str = "normal",
     ) -> dict[str, Any]:
-        """Press a single key or modifier combination (e.g. `'Enter'`, `'Ctrl+V'`, `'Ctrl+Shift+I'`, `'Alt+F4'`).
+        """Press a single key or modifier combination (e.g. `'Enter'`, `'Ctrl+V'`, `'Ctrl+Shift+I'`, `'Alt+F4'`, `'Ctrl++'`).
 
         Modifier sequence:
           `Mod1 down -> 30-65ms -> [Mod2 down -> 30-65ms ->] Key down -> hold -> Key up -> 25-55ms -> Mod up`
+
+        Shift policy: a lone uppercase letter is shifted (`press("A")`), and an explicit `Shift`
+        token is always honoured (`Ctrl+Shift+A`). But when a non-Shift modifier is present
+        (`Ctrl`/`Alt`/`Super`), a single-letter main key is sent as its lowercase keysym with
+        **no** implicit `Shift_L` — otherwise `Ctrl+A` becomes `Ctrl+Shift+A` (e.g. Chrome's
+        "select all" turns into something else entirely).
         """
         raw = keys.strip()
         if not raw:
             return {"keys": "", "pressed": []}
 
-        if raw == "+":
-            tokens = ["+"]
-        else:
-            tokens = [t for t in raw.split("+") if t]
+        # Split on "+": a trailing "+" is the main key itself, not an empty
+        # separator segment, so it must survive as a "+" token instead of
+        # being filtered away. `"Ctrl++"` -> `Ctrl` + `+`, `"++"` -> `+`,
+        # `"+"` -> `+`, `"Ctrl+Shift++"` -> `Ctrl`, `Shift`, `+`.
+        _parts = raw.split("+")
+        tokens = [t for t in _parts if t]
+        if _parts and _parts[-1] == "":
+            tokens.append("+")
 
         modifiers: list[str] = []
         main_keysym: str | None = None
+        implied_shift_suppressed = False
 
         for idx, tok in enumerate(tokens):
             ks, needs_shift = normalize_keysym(tok)
@@ -1016,6 +1269,17 @@ class HumanizedInputClient:
                 if ks not in modifiers:
                     modifiers.append(ks)
             else:
+                has_explicit_shift = "Shift_L" in modifiers or "Shift_R" in modifiers
+                if (
+                    needs_shift
+                    and not has_explicit_shift
+                    and any(m in NON_SHIFT_MODIFIER_KEYSYMS for m in modifiers)
+                    and (_is_single_ascii_letter(tok) or tok == "+")
+                ):
+                    # `Ctrl+A` / `Ctrl+V` / `Ctrl++`: literal chord key,
+                    # no implicit Shift (the caller named the key itself).
+                    needs_shift = False
+                    implied_shift_suppressed = True
                 if needs_shift and "Shift_L" not in modifiers and "Shift_R" not in modifiers:
                     modifiers.append("Shift_L")
                 main_keysym = ks
@@ -1040,37 +1304,201 @@ class HumanizedInputClient:
                 await asyncio.sleep(self._rng.uniform(0.025, 0.055))
                 await self._key_event(mod, "up")
 
-        return {"keys": raw, "modifiers": modifiers, "key": main_keysym, "hold_ms": round(dwell, 1)}
+        return {
+            "keys": raw,
+            "modifiers": modifiers,
+            "key": main_keysym,
+            "hold_ms": round(dwell, 1),
+            "implied_shift_suppressed": implied_shift_suppressed,
+        }
 
-    async def _read_wayland_clipboard(self) -> tuple[bool, bytes]:
-        """Read current Wayland clipboard bytes without trailing newline (`(has_content, raw_bytes)`)."""
+    @staticmethod
+    async def _kill_and_reap(proc: Any) -> None:
+        """Kill a still-running helper subprocess and await its exit (no orphans)."""
+        if proc is None or getattr(proc, "returncode", None) is not None:
+            return
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
+
+    async def _read_wayland_clipboard(self, mime_type: str | None = None) -> tuple[bool, bytes]:
+        """Read current Wayland clipboard bytes without trailing newline (`(has_content, raw_bytes)`).
+
+        `mime_type` pins the read to one offered type (`wl-paste --type`);
+        `None` keeps the default (source-preferred) representation.
+        """
         wl_paste = shutil.which("wl-paste")
         if not wl_paste:
             return (False, b"")
         for attempt in range(3):
+            proc = None
             try:
+                paste_args = [wl_paste]
+                if mime_type:
+                    paste_args += ["--type", str(mime_type)]
+                paste_args.append("--no-newline")
                 proc = await asyncio.create_subprocess_exec(
-                    wl_paste,
-                    "--no-newline",
+                    *paste_args,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
+                self._track_child_proc(proc)
                 out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
                 if proc.returncode == 0:
                     return (True, out)
             except Exception:
-                pass
+                # Timed-out / failed helpers must be killed and reaped, never left behind.
+                await self._kill_and_reap(proc)
+            finally:
+                self._untrack_child_proc(proc)
             if attempt < 2:
                 await asyncio.sleep(0.03)
         return (False, b"")
 
-    async def _write_wayland_clipboard(self, data: bytes | None) -> bool:
-        """Write bytes to Wayland clipboard via `wl-copy`, or clear clipboard when `data is None`."""
+    async def _read_wayland_clipboard_types(self) -> list[str]:
+        """Offered clipboard MIME types (`wl-paste --list-types`), best-effort.
+
+        Returns `[]` when wl-paste is unavailable or fails; callers then
+        restore without a pinned type (plain-text口径, exactly as before).
+        """
+        wl_paste = shutil.which("wl-paste")
+        if not wl_paste:
+            return []
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                wl_paste,
+                "--list-types",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            self._track_child_proc(proc)
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            if proc.returncode == 0:
+                return [
+                    line.strip()
+                    for line in out.decode("utf-8", errors="replace").splitlines()
+                    if line.strip()
+                ]
+        except Exception:
+            await self._kill_and_reap(proc)
+        finally:
+            self._untrack_child_proc(proc)
+        return []
+
+    @staticmethod
+    def _normalize_mime_type(mime_type: str) -> str:
+        """Main MIME type for comparisons: lowercase, parameters (`;...`) dropped (pure)."""
+        return str(mime_type or "").strip().lower().split(";")[0].strip()
+
+    @staticmethod
+    def _select_restore_mime(types: list[str] | None, original_bytes: bytes) -> str | None:
+        """Pick the MIME type to restore `original_bytes` under (pure).
+
+        Offered types are compared by normalized main type (lowercase,
+        `;`-parameters dropped), so `text/plain;charset=utf-8` satisfies
+        the `text/plain` preference instead of falling through to an
+        unrelated first type such as `text/html`. Text-decodable bytes
+        restore as `text/plain` when offered in any parameterised form,
+        else as the first offered `text/*` main type; non-text bytes
+        keep the first offered type verbatim (the source's primary
+        representation, byte-for-byte). No types known -> `None`
+        (restore unpinned, legacy口径).
+        """
+        offered = [str(t).strip() for t in (types or []) if str(t).strip()]
+        if not offered:
+            return None
+        try:
+            original_bytes.decode("utf-8")
+            is_text = True
+        except (UnicodeDecodeError, AttributeError):
+            is_text = False
+        if is_text:
+            for offered_type in offered:
+                if HumanizedInputClient._normalize_mime_type(offered_type) == "text/plain":
+                    return "text/plain"
+            for offered_type in offered:
+                normalized = HumanizedInputClient._normalize_mime_type(offered_type)
+                if normalized.startswith("text/"):
+                    return normalized
+        return offered[0]
+
+    async def _backup_wayland_clipboard(self) -> tuple[bool, bytes, str | None]:
+        """Capture the clipboard for later restore as one coherently typed read.
+
+        Types are listed first; the bytes are then read with a single
+        pinned `wl-paste --type <selected>` call, so the returned bytes
+        and restore type always describe the same representation even
+        if the clipboard contents change between the list and the read
+        (no two-call tearing between an untyped read and a type list).
+
+        Selection gate: when the first offered (primary) type is a
+        `text/*` type, the text branch reads the preferred text
+        representation (`text/plain` in any parameterised form, else
+        the first `text/*`); the wire type is the exact offered string
+        (real `wl-paste` matches offered types verbatim), with the
+        normalized main type as fallback. When the primary type is
+        non-text, the primary representation itself is read pinned and
+        restored under its verbatim first offered type, preserving
+        binary originals byte-for-byte. Returns
+        `(has_content, bytes, restore_mime)`.
+        """
+        types = await self._read_wayland_clipboard_types()
+        offered = [str(t).strip() for t in (types or []) if str(t).strip()]
+        if not offered:
+            had, data = await self._read_wayland_clipboard()
+            return (had, data, None)
+        first_normalized = self._normalize_mime_type(offered[0])
+        if first_normalized.startswith("text/"):
+            exact: str | None = None
+            normalized: str | None = None
+            for offered_type in offered:
+                if self._normalize_mime_type(offered_type) == "text/plain":
+                    exact, normalized = offered_type, "text/plain"
+                    break
+            if exact is None:
+                for offered_type in offered:
+                    candidate = self._normalize_mime_type(offered_type)
+                    if candidate.startswith("text/"):
+                        exact, normalized = offered_type, candidate
+                        break
+            if exact is not None:
+                had, data = await self._read_wayland_clipboard(mime_type=exact)
+                if not had and normalized is not None and normalized != exact:
+                    had, data = await self._read_wayland_clipboard(mime_type=normalized)
+                if had:
+                    return (True, data, self._select_restore_mime(offered, data))
+        else:
+            had, data = await self._read_wayland_clipboard(mime_type=offered[0])
+            if had:
+                return (True, data, offered[0])
+        # The pinned type vanished between list and read (or no usable
+        # type): fall back to one default read and select the restore
+        # type from those bytes.
+        had, data = await self._read_wayland_clipboard()
+        if had:
+            return (True, data, self._select_restore_mime(offered, data))
+        return (False, b"", None)
+
+    async def _write_wayland_clipboard(self, data: bytes | None, mime_type: str | None = None) -> bool:
+        """Write bytes to Wayland clipboard via `wl-copy`, or clear clipboard when `data is None`.
+
+        `mime_type` pins the written selection's type (`wl-copy -t`); `None`
+        keeps the legacy unpinned write. The read-back verification reads
+        the same pinned type so typed restores verify against their own
+        representation.
+        """
         wl_copy = shutil.which("wl-copy")
         if not wl_copy:
             return False
 
         for attempt in range(3):
+            proc = None
             try:
                 if data is None:
                     proc = await asyncio.create_subprocess_exec(
@@ -1079,27 +1507,36 @@ class HumanizedInputClient:
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
+                    self._track_child_proc(proc)
                     await asyncio.wait_for(proc.wait(), timeout=4.0)
                     if proc.returncode == 0:
                         return True
                 else:
+                    copy_args = [wl_copy]
+                    if mime_type:
+                        copy_args += ["-t", str(mime_type)]
+                    copy_args.append("--")
                     proc = await asyncio.create_subprocess_exec(
-                        wl_copy,
-                        "--",
+                        *copy_args,
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
                     )
+                    self._track_child_proc(proc)
                     await asyncio.wait_for(proc.communicate(input=data), timeout=4.0)
                     if proc.returncode == 0:
                         # Wait until forked wl-copy daemon finishes Wayland set_selection
                         for _ in range(20):
                             await asyncio.sleep(0.025)
-                            ok_r, cur_b = await self._read_wayland_clipboard()
+                            ok_r, cur_b = await self._read_wayland_clipboard(mime_type=mime_type)
                             if ok_r and cur_b == data:
                                 return True
             except Exception as exc:
                 logger.debug("wl-copy attempt %d warning: %s", attempt + 1, exc)
+                # Timed-out / failed helpers must be killed and reaped, never left behind.
+                await self._kill_and_reap(proc)
+            finally:
+                self._untrack_child_proc(proc)
             if attempt < 2:
                 await asyncio.sleep(0.05)
         return False
@@ -1132,6 +1569,8 @@ class HumanizedInputClient:
         cadence: str = "normal",
         clear_first: bool = False,
         submit: bool = False,
+        preserve_clipboard: bool = True,
+        restore_settle_s: float | None = None,
     ) -> dict[str, Any]:
         """Type text using the 3-tier humanized strategy (`key` | `unicode` | `clipboard`)."""
         if clear_first:
@@ -1182,25 +1621,59 @@ class HumanizedInputClient:
                 await self._wtype_fallback(["-d", str(delay_ms), "--", text])
 
         else:
-            # Tier 3: Traceless Wayland Clipboard Paste
-            had_original, original_bytes = await self._read_wayland_clipboard()
-            copied = await self._write_wayland_clipboard(text.encode("utf-8"))
-            if copied:
-                await asyncio.sleep(0.030)
-                await self.press("Ctrl+v", cadence=cadence)
-                await asyncio.sleep(0.125)  # >= 120ms settle before restoring original clipboard
-                if had_original:
-                    await self._write_wayland_clipboard(original_bytes)
-                else:
-                    await self._write_wayland_clipboard(None)
+            # Tier 3: Traceless Wayland Clipboard Paste (`preserve_clipboard=False`
+            # deliberately leaves the typed text in the clipboard, no backup/restore).
+            # The backup is one pinned `wl-paste --type` read whose bytes and
+            # restore MIME describe the same representation, so the restore
+            # (`wl-copy -t`) writes the original back under its own type
+            # instead of flattening or mislabelling it.
+            restore_mime: str | None = None
+            if preserve_clipboard:
+                had_original, original_bytes, restore_mime = await self._backup_wayland_clipboard()
             else:
-                # Fallback if wl-copy unavailable in minimal environment
-                resp = await self._rpc(
-                    {"op": "unicode", "text": text, "delay_ms": 18, "hold_ms": 16},
-                    timeout=max(8.0, len(text) * 0.05),
-                )
-                if resp is None or not resp.get("ok"):
-                    await self._wtype_fallback(["--", text])
+                had_original, original_bytes = False, b""
+            # Once the write is attempted the clipboard may be ours: restore the
+            # backup in `finally` so a failed/aborted paste (copy or press
+            # failure, mid-tier exception) never strands the typed text in the
+            # user's clipboard nor loses the original.
+            write_attempted = False
+            copied = False
+            tier_failed = False
+            try:
+                write_attempted = True
+                copied = await self._write_wayland_clipboard(text.encode("utf-8"))
+                if copied:
+                    await asyncio.sleep(0.030)
+                    await self.press("Ctrl+v", cadence=cadence)
+                    # Settle before the finally-restore: a slow app must
+                    # consume our selection before the original returns.
+                    _settle_s = (
+                        CLIPBOARD_RESTORE_SETTLE_S
+                        if restore_settle_s is None
+                        else max(0.0, float(restore_settle_s))
+                    )
+                    if _settle_s > 0:
+                        await asyncio.sleep(_settle_s)
+                else:
+                    # Fallback if wl-copy unavailable in minimal environment
+                    resp = await self._rpc(
+                        {"op": "unicode", "text": text, "delay_ms": 18, "hold_ms": 16},
+                        timeout=max(8.0, len(text) * 0.05),
+                    )
+                    if resp is None or not resp.get("ok"):
+                        await self._wtype_fallback(["--", text])
+            except BaseException:
+                tier_failed = True
+                raise
+            finally:
+                if preserve_clipboard and write_attempted and (copied or tier_failed):
+                    try:
+                        if had_original:
+                            await self._write_wayland_clipboard(original_bytes, mime_type=restore_mime)
+                        else:
+                            await self._write_wayland_clipboard(None)
+                    except Exception as exc:  # restore failure must not mask the typing outcome
+                        logger.debug("clipboard restore after type_text failed: %s", exc)
 
         if submit:
             await asyncio.sleep(self._rng.uniform(0.055, 0.120))
@@ -1210,4 +1683,5 @@ class HumanizedInputClient:
             "strategy_used": chosen,
             "length": len(text),
             "submitted": submit,
+            "preserve_clipboard": bool(preserve_clipboard),
         }

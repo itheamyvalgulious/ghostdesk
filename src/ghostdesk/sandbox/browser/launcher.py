@@ -19,6 +19,7 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import subprocess
 import time
 from typing import Any
 
@@ -462,7 +463,20 @@ class ChromeLauncher:
                 "--force-renderer-accessibility",
             ]
         elif mode == "stealth_cdp":
-            # L0: Pipe CDP (FD 3/4) + Blink AutomationControlled suppression
+            # L0: Pipe CDP (FD 3/4) + Blink AutomationControlled suppression.
+            #
+            # Trade-off accepted: `--disable-blink-features=AutomationControlled` can
+            # surface Chrome's program UI banner (browser chrome above the web
+            # content rect, not page content), so screenshot/OCR perception must
+            # stay below that chrome (see `content_rect_screen` / chrome top
+            # offset calibration). Do NOT replace this flag with a
+            # `Page.addScriptToEvaluateOnNewDocument` JS override of
+            # `navigator.webdriver`: it cannot cover Workers/ServiceWorkers,
+            # races synchronous iframes created before injection, is detectable
+            # via its getter, and violates this mode's zero-JS / zero
+            # `Runtime.evaluate` contract (enforced by smoke tests). Agents that
+            # need a zero-banner browser should use `zero_cdp` instead, which
+            # passes no debugging/automation flags at all.
             cmd = [
                 binary,
                 f"--user-data-dir={self.profile_dir}",
@@ -476,6 +490,13 @@ class ChromeLauncher:
                 f"--lang={lang}",
                 f"--ozone-platform-hint={ozone_hint}",
             ]
+            # `--force-renderer-accessibility` is default-OFF in stealth_cdp:
+            # full AT-SPI tree sync adds D-Bus cost and freeze risk, while CDP
+            # (AX tree + DOMSnapshot + box model) is the primary perception
+            # channel here. Opt in with GHOSTDESK_FORCE_A11Y=1. zero_cdp keeps
+            # the flag always (see above) because AT-SPI is its only channel.
+            if os.environ.get("GHOSTDESK_FORCE_A11Y", "").strip().lower() in ("1", "true", "yes"):
+                cmd.append("--force-renderer-accessibility")
         else:
             raise ValueError(f"Unsupported browser mode: {mode!r} (expected 'stealth_cdp' or 'zero_cdp')")
 

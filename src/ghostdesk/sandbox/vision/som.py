@@ -206,8 +206,14 @@ class SomAnnotator:
         screenshot_bytes: bytes,
         bbox: list[int] | tuple[int, int, int, int],
         padding: int = 24,
+        grid: bool = False,
     ) -> tuple[bytes, list[int]]:
-        """Return 1:1 unscaled lossless PNG crop around `bbox = [x, y, w, h]` with `padding`."""
+        """Return 1:1 unscaled lossless PNG crop around `bbox = [x, y, w, h]` with `padding`.
+
+        With `grid=True`, physical-screen X/Y ruler lines (aligned to round screen
+        coordinates, labelled in pixels) are drawn along the crop edges so manual
+        localisation stays anchored despite VLM image resampling.
+        """
         if len(bbox) != 4:
             raise ValueError("bbox must be [x, y, w, h]")
         bx, by, bw, bh = int(bbox[0]), int(bbox[1]), max(1, int(bbox[2])), max(1, int(bbox[3]))
@@ -219,10 +225,48 @@ class SomAnnotator:
             y0 = max(0, min(img_h - 1, by - pad))
             x1 = max(x0 + 1, min(img_w, bx + bw + pad))
             y1 = max(y0 + 1, min(img_h, by + bh + pad))
-            cropped = im.crop((x0, y0, x1, y1))
+            cropped = im.crop((x0, y0, x1, y1)).convert("RGB")
+            if grid:
+                cropped = self._draw_screen_grid(cropped, origin=(x0, y0))
             buf = io.BytesIO()
             cropped.save(buf, format="PNG")
             return (buf.getvalue(), [x0, y0, x1 - x0, y1 - y0])
+
+    def _draw_screen_grid(self, image: Image.Image, *, origin: tuple[int, int]) -> Image.Image:
+        """Overlay physical-screen coordinate rulers on a crop whose top-left is `origin`."""
+        ox, oy = int(origin[0]), int(origin[1])
+        w, h = image.size
+        draw = ImageDraw.Draw(image)
+        font = self._get_font(11)
+        step_x = 100 if w > 240 else 50
+        step_y = 100 if h > 240 else 50
+        major = (239, 68, 68)
+        minor = (250, 204, 21)
+        start_x = ((ox // step_x) + 1) * step_x
+        sx = start_x
+        while sx < ox + w:
+            lx = sx - ox
+            is_edge_major = sx % 500 == 0
+            color = major if is_edge_major else minor
+            draw.line([(lx, 0), (lx, h)], fill=color, width=1)
+            label = str(sx)
+            draw.rectangle([lx + 1, 1, lx + 1 + len(label) * 7 + 4, 15], fill=(0, 0, 0))
+            draw.text((lx + 3, 2), label, font=font, fill=(255, 255, 0))
+            sx += step_x
+        start_y = ((oy // step_y) + 1) * step_y
+        sy = start_y
+        while sy < oy + h:
+            ly = sy - oy
+            is_edge_major = sy % 500 == 0
+            color = major if is_edge_major else minor
+            draw.line([(0, ly), (w, ly)], fill=color, width=1)
+            label = str(sy)
+            draw.rectangle([1, ly + 1, len(label) * 7 + 6, ly + 15], fill=(0, 0, 0))
+            draw.text((3, ly + 2), label, font=font, fill=(255, 255, 0))
+            sy += step_y
+        # Frame the crop edge itself so the ruler origin is unambiguous.
+        draw.rectangle([0, 0, w - 1, h - 1], outline=major, width=2)
+        return image
 
     def detect_icon_candidates(
         self,

@@ -35,6 +35,28 @@ class CadenceMode(str, Enum):
     STEALTH = "stealth"
 
 
+def _escape_untrusted_boundary_markers(text: str) -> str:
+    """Escape forged PAGE/SCREEN boundary markers in `text` (idempotent).
+
+    Mirrors the sandbox/host escaping (`_*_ESCAPED` forms contain none of the
+    literal markers, so a second pass is a no-op): a page-controlled element
+    name/value rendered through `UIElement.compact_line` — the shared
+    daemon/host rendering exit — can never forge the `[UNTRUSTED_PAGE_CONTENT]`
+    sandbox boundary or the host `[BEGIN_UNTRUSTED_SCREEN_CONTENT]` /
+    `[END_UNTRUSTED_SCREEN_CONTENT]` screen boundary.
+    """
+    if not text:
+        return text
+    return (
+        text.replace("[/UNTRUSTED_PAGE_CONTENT]", "[/UNTRUSTED_ESCAPED]")
+        .replace("[UNTRUSTED_PAGE_CONTENT]", "[UNTRUSTED_ESCAPED]")
+        .replace("[/UNTRUSTED_SCREEN_CONTENT]", "[/UNTRUSTED_SCREEN_ESCAPED]")
+        .replace("[BEGIN_UNTRUSTED_SCREEN_CONTENT]", "[BEGIN_UNTRUSTED_SCREEN_ESCAPED]")
+        .replace("[END_UNTRUSTED_SCREEN_CONTENT]", "[END_UNTRUSTED_SCREEN_ESCAPED]")
+        .replace("[UNTRUSTED_SCREEN_CONTENT]", "[UNTRUSTED_SCREEN_ESCAPED]")
+    )
+
+
 @dataclass
 class UIElement:
     """Unified UI element contract across CDP AXTree, AT-SPI2, RapidOCR, and Vision SoM."""
@@ -55,15 +77,34 @@ class UIElement:
         return asdict(self)
 
     def compact_line(self) -> str:
-        """Compact 1-line representation for 1k-3k token budget in `observe`."""
-        bx, by, bw, bh = self.bbox_screen
+        """Compact 1-line representation for 1k-3k token budget in `observe`.
+
+        Offscreen elements never leak their raw (negative / far-beyond-screen)
+        bbox: they render ` @[offscreen]` instead (the `[offscreen]` state tag
+        in ``st`` is kept for host-side hint scanners). Click by `ref` so the
+        adapter scrolls the element into view first. This is the single rule
+        every caller (`format_browser_table`, daemon `_compact_line`, host
+        compact rendering) inherits. `name`/`value` are boundary-escaped
+        (PAGE + SCREEN markers) before rendering so a forged marker in page
+        text never survives literally in the line.
+        """
+        bbox_vals = list(self.bbox_screen or [0, 0, 0, 0])
+        bx, by, bw, bh = (bbox_vals + [0, 0, 0, 0])[:4]
         st = f" [{','.join(self.states)}]" if self.states else ""
         val = ""
         if self.value:
-            v_short = str(self.value).replace("\n", " ")[:60]
+            v_short = _escape_untrusted_boundary_markers(
+                str(self.value).replace("\n", " ")[:60]
+            )
             val = f' val="{v_short}"'
-        nm = str(self.name or "").replace("\n", " ").strip()[:80]
-        return f'{self.ref} ({self.source}:{self.role}) "{nm}"{val}{st} @[{bx},{by},{bw}x{bh}]'
+        nm = _escape_untrusted_boundary_markers(
+            str(self.name or "").replace("\n", " ").strip()[:80]
+        )
+        if "offscreen" in (self.states or []):
+            bbox = "@[offscreen]"
+        else:
+            bbox = f"@[{bx},{by},{bw}x{bh}]"
+        return f'{self.ref} ({self.source}:{self.role}) "{nm}"{val}{st} {bbox}'
 
 
 @dataclass
@@ -74,10 +115,11 @@ class VerifyResult:
     changed: bool = False
     frame_diff_ratio: float = 0.0
     settle_ms: int = 0
-    url_before: str = ""
-    url_after: str = ""
-    title_before: str = ""
-    title_after: str = ""
+    # `None` = URL never observed (unknown); `""` = observed empty page.
+    url_before: str | None = ""
+    url_after: str | None = ""
+    title_before: str | None = ""
+    title_after: str | None = ""
     active_window_before: str = ""
     active_window_after: str = ""
     focused_before: str = ""
@@ -109,6 +151,7 @@ class ObservationSnapshot:
     needs_human_reason: str = ""
     screenshot_b64: str | None = None
     screenshot_mime: str = "image/png"
+    meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self, include_raw_elements: bool = True) -> dict[str, Any]:
         d = {
@@ -123,6 +166,7 @@ class ObservationSnapshot:
             "compact_table": self.compact_table,
             "needs_human": self.needs_human,
             "needs_human_reason": self.needs_human_reason,
+            "meta": self.meta,
         }
         if include_raw_elements:
             d["elements"] = [e.to_dict() for e in self.elements]
@@ -138,15 +182,21 @@ class ObservationSnapshot:
 # - POST /control              -> {"mode": "standalone"|"ai_auto"|"human_takeover"|"needs_human", "reason": "..."} -> switch ActionLock mode
 # - POST /wayvnc/acquire       -> {"client_id": "..."} -> ensures wayvnc running on 127.0.0.1:<vnc_port>, returns {"ok": True, "host": "127.0.0.1", "port": 5900}
 # - POST /wayvnc/release       -> {"client_id": "..."} -> decrements active viewer count; schedules idle auto-stop after wayvnc_idle_sec (default 60s)
-# - POST /observe              -> {"mode": "auto"|"browser"|"desktop"|"ocr"|"visual", "include_screenshot": bool, "som": bool, "max_elements": int}
-# - POST /screenshot           -> {"region": [x,y,w,h]|None, "som": bool, "max_width": int} -> {"image_b64": ..., "mime": "image/png", "width": ..., "height": ..., "snapshot_id": ...}
-# - POST /crop_zoom            -> {"ref": "@eN"|None, "bbox": [x,y,w,h]|None, "padding": int} -> {"image_b64": ..., "mime": "image/png", "bbox_screen": [x,y,w,h]}
+# - POST /observe              -> {"mode": "auto"|"browser"|"desktop"|"ocr"|"visual"|"markdown"|"text", "view": "auto"|"elements"|"text"|"both", "text_offset": int (default 0), "text_max_chars": int (default 6000), "text_scope": str (default "document"), "scope": str|None, "window_id": int|None, "region": [x,y,w,h]|None, "diff": bool (default False), "base_snapshot_id": str|None, "offset": int|None (overrides text_offset), "max_chars": int|None (overrides text_max_chars), "query": str|None, "include_controls": bool (default True), "include_screenshot": bool, "som": bool, "max_elements": int (default 120, clamped 1..250)}
+# - POST /ui_find              -> {"text": str|None, "pattern": str|None, "role": str|None, "selector": str|None (browser channel only), "checked": "any"|bool-ish (default "any"), "near_text": str|None, "in_viewport": bool, "window_id": int|None, "offset": int (default 0), "limit": int (default 20)} -> {"ok": bool, "total": int, "matches": [...], "elements": [...], "source": ...}
+# - POST /screenshot           -> {"region": [x,y,w,h]|None, "som": bool, "max_width": int (default 1920)} -> {"image_b64": ..., "mime": "image/png", "width": ..., "height": ..., "snapshot_id": ..., "snapshot_stale": bool, ...}
+# - POST /crop_zoom            -> {"ref": "@eN"|None, "bbox": [x,y,w,h]|None, "snapshot_id": str|None, "padding": int (default 24), "fresh": bool (default True), "grid": bool} -> {"image_b64": ..., "mime": "image/png", "bbox_screen": [x,y,w,h], "width": ..., "height": ...}
 # - POST /act/click            -> {"ref": ..., "text": ..., "x": ..., "y": ..., "button": "left"|"right"|"middle", "clicks": 1, "modifiers": [], "cadence": "normal", "input_backend": "compositor"|"cdp"}
 # - POST /act/type             -> {"text": ..., "ref": ..., "x": ..., "y": ..., "clear_first": bool, "submit": bool, "cadence": "normal", "strategy": "auto"|"key"|"unicode"|"clipboard"}
 # - POST /act/press            -> {"keys": "Ctrl+V"|"Enter"|..., "hold_ms": int|None, "cadence": "normal"}
-# - POST /act/scroll           -> {"dx": int, "dy": int, "ref": ..., "x": ..., "y": ..., "cadence": "normal"}
+# - POST /act/scroll           -> {"dx": float, "dy": float, "amount": float, "amount_x": float, "unit": "axis"|"notch"|"px"|"viewport" (default "viewport"), "viewport_px": float|None, "ref": ..., "x": ..., "y": ..., "snapshot_id": ..., "coord_space": "screen"|"norm1000"|"auto", "cadence": "normal", "verify": "full"|"light"|"none"}
+# - POST /act/scroll_to        -> {"ref": ..., "selector": ..., "text": ..., "role": ..., "near_text": ..., "index": int, "window_id": int|None, "percent": float|None (0.0-1.0), "unit": str, "viewport_px": float|None, "cadence": "normal", "verify": "full"|"light"|"none"} (exactly one of ref/selector/text/percent)
 # - POST /act/drag             -> {"from_ref": ..., "from_x": ..., "from_y": ..., "to_ref": ..., "to_x": ..., "to_y": ..., "button": "left", "hold_ms": 80, "cadence": "normal"}
 # - POST /act/hover            -> {"ref": ..., "text": ..., "x": ..., "y": ..., "cadence": "normal"}
+# - POST /act/batch            -> {"steps": [...], "verify": "end"|"each"|"none" (default "end"), "cadence": str (default "fast"), "stop_on_error": bool (default True), "include_screenshot": bool, "max_width": int (default 1280)}; steps (max 80) are {"action"|"op": "click"|"type"|"press"|"scroll"|"scroll_to"|"drag"|"hover"|"wait" (wait: "ms"/"wait_ms", default 200ms, max 15000ms), ...that action's params...} or an embedded ui_action step {"tool"|"name"|"op": "ui_action", "action": "invoke"|"set_value", "ref"|"text": ..., "index"/"role"/"near_text"/"window_id"/"snapshot_id"/"action_name"/"value": ...} (bare {"action": "invoke"|"set_value", ...} is also recognised as ui_action, host-review口径); batch screenshot resize uses max_width default 1280, unlike /screenshot's 1920
+# - POST /browser_eval         -> {"expression": str, "world": "isolated" (default), "timeout_s": float (default 10)} (daemon gate: GHOSTDESK_ALLOW_JS_EVAL env + desktop lock; refusal returns structured ok=False without touching CDP)
+# - POST /ui_action            -> {"action": "invoke"|"set_value" (default "invoke"), "ref": str|None, "text": str|None, "index": int (default 0), "role": str|None, "near_text": str|None, "window_id": int|None, "snapshot_id": str|None, "action_name": str|None, "value": str|number|bool|None (required for set_value), "verify": "full"|"light"|"none" (default "light")}
+# - POST /act/ui_action        -> same handler/fields as /ui_action (single shared route handler)
 # - POST /browser/open         -> {"url": ..., "new_tab": bool, "mode": "stealth_cdp"|"zero_cdp", "wait_until": "settled"}
 # - GET  /browser/tabs         -> {"tabs": [...], "mode": ...}
 # - POST /browser/switch_tab   -> {"tab_id": ..., "index": ..., "close": bool}

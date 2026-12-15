@@ -141,14 +141,26 @@ class PipeCDPClient:
             self._dispatch_message(msg)
 
     def _dispatch_message(self, msg: dict[str, Any]) -> None:
+        if not isinstance(msg, dict):
+            logger.debug("Malformed CDP pipe message ignored (not a dict): %r", msg)
+            return
         msg_id = msg.get("id")
         if isinstance(msg_id, int) and msg_id in self._pending:
             fut = self._pending.pop(msg_id)
             if not fut.done():
                 if "error" in msg and msg["error"]:
                     err = msg["error"]
-                    err_text = err.get("message") if isinstance(err, dict) else str(err)
-                    fut.set_exception(RuntimeError(f"CDP error ({err.get('code', '?')}): {err_text}"))
+                    # Error payloads are not guaranteed dicts (Chrome/fakes may
+                    # send a bare string/number); never call .get on them.
+                    if isinstance(err, dict):
+                        err_code = err.get("code", "?")
+                        err_text = err.get("message")
+                        if err_text is None:
+                            err_text = str(err)
+                    else:
+                        err_code = "?"
+                        err_text = str(err)
+                    fut.set_exception(RuntimeError(f"CDP error ({err_code}): {err_text}"))
                 else:
                     res = msg.get("result")
                     fut.set_result(res if isinstance(res, dict) else {})
@@ -176,40 +188,97 @@ class PipeCDPClient:
             except Exception:
                 pass
             self._reader_registered = False
+        # Pair any pending pipe-writer registration with remove_writer so a
+        # blocked _write_all waiter (and the loop) never keeps a stale writer.
+        if self._loop is not None and self.write_fd >= 0:
+            try:
+                self._loop.remove_writer(self.write_fd)
+            except Exception:
+                pass
 
         for fut in self._pending.values():
             if not fut.done():
                 fut.set_exception(ConnectionError("Chrome CDP pipe closed"))
         self._pending.clear()
 
-    async def _write_all(self, data: bytes) -> None:
-        """Write complete frame bytes + trailing NUL byte to non-blocking `write_fd`."""
+    async def _write_all(self, data: bytes, timeout: float | None = None) -> None:
+        """Write complete frame bytes + trailing NUL byte to non-blocking `write_fd`.
+
+        The synchronous `os.write` loop semantics are unchanged, but a
+        `BlockingIOError` (pipe full) now waits via `asyncio.wait_for` bounded
+        by the caller's remaining budget instead of hanging forever. On
+        timeout the connection is torn down (`_handle_eof`: reader/writer
+        deregistered, pending futures failed) because a partial frame leaves
+        the pipe stream unrecoverable, and a structured `TimeoutError`
+        (bytes written / total) is raised. Cancellation likewise always
+        removes the writer registration before propagating.
+        """
         assert self._loop is not None
         view = memoryview(data)
         offset = 0
         total = len(data)
-        while offset < total:
-            if self._closed or self.write_fd < 0:
-                raise ConnectionError("Chrome CDP pipe closed during write")
-            try:
-                written = os.write(self.write_fd, view[offset:])
-                if written == 0:
-                    raise ConnectionError("Chrome CDP pipe write returned 0")
-                offset += written
-            except BlockingIOError:
-                writable = self._loop.create_future()
+        deadline = None if timeout is None else self._loop.time() + max(0.0, float(timeout))
+        writer_registered = False
 
-                def _on_writable(f: asyncio.Future[None] = writable) -> None:
-                    if self._loop is not None and self.write_fd >= 0:
-                        try:
-                            self._loop.remove_writer(self.write_fd)
-                        except Exception:
-                            pass
-                    if not f.done():
-                        f.set_result(None)
+        def _remove_writer_quietly() -> None:
+            nonlocal writer_registered
+            if writer_registered and self._loop is not None and self.write_fd >= 0:
+                try:
+                    self._loop.remove_writer(self.write_fd)
+                except Exception:
+                    pass
+            writer_registered = False
 
-                self._loop.add_writer(self.write_fd, _on_writable)
-                await writable
+        try:
+            while offset < total:
+                if self._closed or self.write_fd < 0:
+                    raise ConnectionError("Chrome CDP pipe closed during write")
+                try:
+                    written = os.write(self.write_fd, view[offset:])
+                    if written == 0:
+                        raise ConnectionError("Chrome CDP pipe write returned 0")
+                    offset += written
+                except BlockingIOError:
+                    remaining = None if deadline is None else deadline - self._loop.time()
+                    if remaining is not None and remaining <= 0:
+                        raise TimeoutError(
+                            f"CDP pipe write timed out after {float(timeout):.1f}s "
+                            f"({offset}/{total} bytes written)"
+                        )
+                    writable: asyncio.Future[None] = self._loop.create_future()
+
+                    def _on_writable(f: asyncio.Future[None] = writable) -> None:
+                        nonlocal writer_registered
+                        writer_registered = False
+                        if self._loop is not None and self.write_fd >= 0:
+                            try:
+                                self._loop.remove_writer(self.write_fd)
+                            except Exception:
+                                pass
+                        if not f.done():
+                            f.set_result(None)
+
+                    self._loop.add_writer(self.write_fd, _on_writable)
+                    writer_registered = True
+                    try:
+                        if remaining is None:
+                            await writable
+                        else:
+                            await asyncio.wait_for(writable, timeout=remaining)
+                    finally:
+                        _remove_writer_quietly()
+        except asyncio.TimeoutError as exc:
+            _remove_writer_quietly()
+            self._handle_eof()
+            if isinstance(exc, TimeoutError) and str(exc):
+                raise
+            raise TimeoutError(
+                f"CDP pipe write timed out after {float(timeout or 0.0):.1f}s "
+                f"({offset}/{total} bytes written)"
+            ) from exc
+        except asyncio.CancelledError:
+            _remove_writer_quietly()
+            raise
 
     async def send(
         self,
@@ -241,13 +310,24 @@ class PipeCDPClient:
         self._pending[req_id] = fut
         self.sent_methods_log.append(method)
 
+        # One shared budget for lock acquisition + pipe drain + response:
+        # previously the write sat outside any timeout (a full pipe hung the
+        # send forever) and the response wait got a fresh full timeout.
+        deadline = None if timeout is None else self._loop.time() + max(0.0, float(timeout))
+
+        def _remaining() -> float | None:
+            return None if deadline is None else max(0.0, deadline - self._loop.time())
+
         try:
             async with self._write_lock:
-                await self._write_all(frame)
-            return await asyncio.wait_for(fut, timeout=timeout)
+                await self._write_all(frame, timeout=_remaining())
+            return await asyncio.wait_for(fut, timeout=_remaining())
         except asyncio.TimeoutError as exc:
             self._pending.pop(req_id, None)
-            raise TimeoutError(f"CDP {method} timed out after {timeout:.1f}s") from exc
+            raise TimeoutError(f"CDP {method} timed out after {float(timeout or 0.0):.1f}s") from exc
+        except asyncio.CancelledError:
+            self._pending.pop(req_id, None)
+            raise
         except Exception:
             self._pending.pop(req_id, None)
             raise
@@ -261,6 +341,21 @@ class PipeCDPClient:
             except (asyncio.CancelledError, Exception):
                 pass
             self._reader_task = None
+
+        # Pair loop deregistration with fd close even when _handle_eof()
+        # already ran (early-return path): remove_reader/remove_writer are
+        # no-ops when nothing is registered.
+        if self._loop is not None:
+            if self.read_fd >= 0:
+                try:
+                    self._loop.remove_reader(self.read_fd)
+                except Exception:
+                    pass
+            if self.write_fd >= 0:
+                try:
+                    self._loop.remove_writer(self.write_fd)
+                except Exception:
+                    pass
 
         for fd_attr in ("read_fd", "write_fd"):
             fd_val = getattr(self, fd_attr)
@@ -449,12 +544,83 @@ class PipeCDPClient:
         nodes = res.get("nodes")
         return nodes if isinstance(nodes, list) else []
 
+    async def create_isolated_world(
+        self,
+        session_id: str,
+        frame_id: str,
+        world_name: str,
+        timeout: float = 10.0,
+    ) -> dict[str, Any]:
+        """`Page.createIsolatedWorld` — the only sanctioned JS-entry path (never `Runtime.enable`).
+
+        Returns the raw CDP result dict, expected to carry `executionContextId`.
+        """
+        return await self.send(
+            "Page.createIsolatedWorld",
+            {"frameId": str(frame_id), "worldName": str(world_name)},
+            session_id=session_id,
+            timeout=float(timeout),
+        )
+
+    async def evaluate(
+        self,
+        session_id: str,
+        expression: str,
+        *,
+        context_id: int | None = None,
+        timeout: float = 10.0,
+        timeout_ms: float | int | None = None,
+    ) -> dict[str, Any]:
+        """`Runtime.evaluate` with `returnByValue=True, awaitPromise=True`.
+
+        `context_id=None` evaluates in the main world (explicit `world="main"` path);
+        an isolated-world id comes from `create_isolated_world`. Returns the raw CDP
+        result dict (`result` / `exceptionDetails`); JS exceptions are data here,
+        not Python exceptions, so callers can structure them.
+
+        `timeout_ms` (when given) is forwarded as the CDP `Runtime.evaluate`
+        `timeout` field (milliseconds) so Chrome itself bounds a runaway
+        script (e.g. `while(true){}`); the Python-side `timeout` still bounds
+        the pipe wait, and callers terminate execution on Python timeout.
+        """
+        params: dict[str, Any] = {
+            "expression": str(expression),
+            "returnByValue": True,
+            "awaitPromise": True,
+        }
+        if context_id is not None:
+            params["contextId"] = int(context_id)
+        if timeout_ms is not None:
+            try:
+                params["timeout"] = int(float(timeout_ms))
+            except (TypeError, ValueError):
+                pass
+        return await self.send(
+            "Runtime.evaluate",
+            params,
+            session_id=session_id,
+            timeout=float(timeout),
+        )
+
+    async def terminate_execution(
+        self,
+        session_id: str,
+        timeout: float = 5.0,
+    ) -> dict[str, Any]:
+        """`Runtime.terminateExecution` — abort a runaway evaluation on a session."""
+        return await self.send(
+            "Runtime.terminateExecution",
+            {},
+            session_id=session_id,
+            timeout=float(timeout),
+        )
+
     async def capture_dom_snapshot(
         self,
         session_id: str,
         computed_styles: list[str] | None = None,
     ) -> dict[str, Any]:
-        styles = computed_styles or ["display", "visibility", "opacity", "pointer-events"]
+        styles = computed_styles or ["display", "visibility", "opacity", "pointer-events", "cursor"]
         return await self.send(
             "DOMSnapshot.captureSnapshot",
             {

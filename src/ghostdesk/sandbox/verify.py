@@ -86,12 +86,20 @@ class PreActionState:
     timestamp: float
     raw_png: bytes
     thumb: np.ndarray
-    url: str = ""
-    title: str = ""
+    # `None` is the explicit unknown sentinel (URL never observed); a real
+    # observed empty page keeps `""`. The two must never be conflated.
+    url: str | None = ""
+    # Title follows the same `None`-means-unknown口径 as `url` above.
+    title: str | None = None
     active_window: str = ""
     active_window_id: int | None = None
     focused: str = ""
     signatures: list[str] = field(default_factory=list)
+    # False when the pre-action probe never observed structure (e.g. a light
+    # probe with no element list). An observed-empty ``signatures == []`` with
+    # ``structure_known=True`` is a real signal; unknown must never be
+    # compared as if it were an observed empty set.
+    structure_known: bool = True
 
 
 class VerifyEngine:
@@ -114,29 +122,42 @@ class VerifyEngine:
         browser_state: dict[str, Any] | None = None,
         active_window: dict[str, Any] | None = None,
         elements: list[UIElement] | None = None,
+        *,
+        structure_known: bool | None = None,
     ) -> PreActionState:
         png_bytes, _ = await self.sway.capture_screenshot(allow_placeholder=True)
-        thumb = png_to_gray_thumb(png_bytes)
+        thumb = await asyncio.to_thread(png_to_gray_thumb, png_bytes)
         awin = active_window if active_window is not None else await self.sway.get_active_window()
         bstate = browser_state or {}
         els = elements or []
+        # Missing/`None` URL means never observed -> keep the `None`
+        # sentinel; an explicit `""` is a real empty page and stays `""`.
+        _raw_url = bstate.get("url")
+        captured_url: str | None = None if _raw_url is None else str(_raw_url)
+        # Same unknown sentinel for title: missing/`None` means never
+        # observed; an explicit `""` is a real empty title and stays `""`.
+        _raw_title = bstate.get("title")
+        captured_title: str | None = None if _raw_title is None else str(_raw_title)
 
         return PreActionState(
             timestamp=time.time(),
             raw_png=png_bytes,
             thumb=thumb,
-            url=str(bstate.get("url") or ""),
-            title=str(bstate.get("title") or ""),
+            url=captured_url,
+            title=captured_title,
             active_window=summarize_active_window(awin),
             active_window_id=awin.get("id") if awin else None,
             focused=extract_focused_summary(els),
             signatures=build_element_signatures(els),
+            # An explicit element list (even empty) is an observation; no list
+            # at all means structure was never probed and must stay unknown.
+            structure_known=bool(structure_known) if structure_known is not None else elements is not None,
         )
 
     async def verify_post_action(
         self,
         pre: PreActionState,
-        post_context_fn: Callable[[], Awaitable[tuple[dict[str, Any], list[UIElement], bool, str]]] | None = None,
+        post_context_fn: Callable[[], Awaitable[tuple[dict[str, Any], list[UIElement] | None, bool, str]]] | None = None,
         expect_change: bool = True,
     ) -> tuple[VerifyResult, bytes]:
         """Wait for visual frame quietness (`< 0.003` diff) and compute post-action delta."""
@@ -147,7 +168,7 @@ class VerifyEngine:
         # Initial short wait for compositor repaint / event delivery
         await asyncio.sleep(poll_sec)
         prev_png, _ = await self.sway.capture_screenshot(allow_placeholder=True)
-        prev_thumb = png_to_gray_thumb(prev_png)
+        prev_thumb = await asyncio.to_thread(png_to_gray_thumb, prev_png)
 
         settled = False
         final_png = prev_png
@@ -157,7 +178,7 @@ class VerifyEngine:
         while (time.perf_counter() - t0) < max_sec or checks < 2:
             await asyncio.sleep(poll_sec)
             curr_png, _ = await self.sway.capture_screenshot(allow_placeholder=True)
-            curr_thumb = png_to_gray_thumb(curr_png)
+            curr_thumb = await asyncio.to_thread(png_to_gray_thumb, curr_png)
             step_diff = compute_frame_diff_ratio(prev_thumb, curr_thumb)
             checks += 1
             final_png = curr_png
@@ -175,8 +196,9 @@ class VerifyEngine:
         awin_after_dict = await self.sway.get_active_window()
         awin_after = summarize_active_window(awin_after_dict)
 
-        url_after = pre.url
-        title_after = pre.title
+        url_after: str | None = pre.url
+        pre_title: str | None = getattr(pre, "title", None)
+        title_after: str | None = pre_title
         focused_after = ""
         added_summary: list[str] = []
         removed_summary: list[str] = []
@@ -187,23 +209,38 @@ class VerifyEngine:
         if post_context_fn is not None:
             try:
                 bstate_after, els_after, nh, nh_reason = await post_context_fn()
-                url_after = str(bstate_after.get("url") or "")
-                title_after = str(bstate_after.get("title") or "")
-                focused_after = extract_focused_summary(els_after)
+                # Missing/`None` post URL is unknown (`None`), not a real
+                # empty page: it must contribute no URL-change signal.
+                _raw_url_after = bstate_after.get("url")
+                url_after = None if _raw_url_after is None else str(_raw_url_after)
+                # Title same口径 as URL: missing/`None` post title is
+                # unknown, never a real empty title to compare against pre.
+                _raw_title_after = bstate_after.get("title")
+                title_after = None if _raw_title_after is None else str(_raw_title_after)
                 needs_human = bool(nh)
                 needs_human_reason = str(nh_reason or "")
 
-                post_sigs = build_element_signatures(els_after)
-                pre_set = set(pre.signatures)
-                post_set = set(post_sigs)
-                added_summary = [s for s in post_sigs if s not in pre_set][:8]
-                removed_summary = [s for s in pre.signatures if s not in post_set][:8]
+                # `els_after is None` is the explicit unknown sentinel (light
+                # probe observed no structure): skip the signature/focus diff
+                # entirely so `changed` is decided by URL/title/frame/window
+                # signals, never by comparing against an unobserved empty set.
+                # The same skip applies when the pre-state itself was unknown.
+                structure_known = els_after is not None and bool(getattr(pre, "structure_known", True))
+                if structure_known:
+                    focused_after = extract_focused_summary(els_after)  # type: ignore[arg-type]
+                    post_sigs = build_element_signatures(els_after)  # type: ignore[arg-type]
+                    pre_set = set(pre.signatures)
+                    post_set = set(post_sigs)
+                    added_summary = [s for s in post_sigs if s not in pre_set][:8]
+                    removed_summary = [s for s in pre.signatures if s not in post_set][:8]
 
-                # Check for newly popped modal/dialog occlusion
-                for el in els_after:
-                    if el.role == "dialog" and f"dialog:{(el.name or '').strip()[:60]}" not in pre_set:
-                        warnings.append(f"Modal/dialog appeared: {el.name or 'unnamed dialog'}")
-                        break
+                    # Check for newly popped modal/dialog occlusion
+                    for el in els_after or []:  # type: ignore[union-attr]
+                        if el.role == "dialog" and f"dialog:{(el.name or '').strip()[:60]}" not in pre_set:
+                            warnings.append(f"Modal/dialog appeared: {el.name or 'unnamed dialog'}")
+                            break
+                else:
+                    focused_after = pre.focused
             except Exception as exc:
                 logger.debug("post_context_fn warning: %s", exc)
 
@@ -216,10 +253,21 @@ class VerifyEngine:
         ):
             warnings.append(f"Floating dialog/window gained focus: {awin_after}")
 
+        # URL delta is `None` (no signal) when either side is unknown, so
+        # unknown-vs-observed transitions never count as a change; two
+        # known URLs (including a real `""`) still compare by value.
+        url_delta: bool | None = None if (pre.url is None or url_after is None) else (url_after != pre.url)
+        # Title delta is `None` (no signal) when either side is unknown,
+        # mirroring the URL口径 above: unknown-vs-observed and
+        # observed-vs-unknown title transitions never count as a change,
+        # while two known titles (including a real `""`) compare by value.
+        title_delta: bool | None = (
+            None if (pre_title is None or title_after is None) else (title_after != pre_title)
+        )
         changed = bool(
             total_diff >= 0.0015
-            or url_after != pre.url
-            or title_after != pre.title
+            or url_delta is True
+            or title_delta is True
             or awin_after != pre.active_window
             or focused_after != pre.focused
             or added_summary
@@ -238,7 +286,7 @@ class VerifyEngine:
             settle_ms=settle_ms,
             url_before=pre.url,
             url_after=url_after,
-            title_before=pre.title,
+            title_before=pre_title,
             title_after=title_after,
             active_window_before=pre.active_window,
             active_window_after=awin_after,

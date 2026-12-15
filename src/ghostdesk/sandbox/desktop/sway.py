@@ -25,6 +25,21 @@ RESOLUTION_RE = re.compile(r"^(\d{3,4})x(\d{3,4})$")
 SWAY_SOCK_PID_RE = re.compile(r"sway-ipc\.\d+\.(\d+)\.sock$")
 
 
+def _escape_sway_criteria_value(value: str, field: str) -> str:
+    """Escape a value for a double-quoted Sway criteria string.
+
+    Backslashes must be escaped *before* quotes: with the reverse order
+    an input backslash would consume the quote escape we add (``\\``
+    parses back to a single backslash, leaving the following quote to
+    close the string early and turning the rest into a second command).
+    Newlines are rejected outright — they cannot be represented safely
+    in the one-line IPC command and would split it into a second command.
+    """
+    if "\n" in value or "\r" in value:
+        raise ValueError(f"Invalid {field}: newline not allowed in Sway criteria")
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def parse_png_dimensions(png_bytes: bytes) -> tuple[int, int]:
     """Fast O(1) PNG IHDR dimension parser with Pillow fallback."""
     if len(png_bytes) >= 24 and png_bytes[:8] == b"\x89PNG\r\n\x1a\n" and png_bytes[12:16] == b"IHDR":
@@ -67,9 +82,84 @@ def compute_content_rect_screen(
 class SwayController:
     """Async controller for Sway IPC window tree, window management, and `grim` screenshots."""
 
-    def __init__(self, default_output: str = "HEADLESS-1") -> None:
+    def __init__(
+        self,
+        default_output: str = "HEADLESS-1",
+        child_tracker: Any = None,
+    ) -> None:
         self.default_output = default_output
         self._cached_screen_size: tuple[int, int] = (1920, 1080)
+        # In-flight one-shot child registry: an optional daemon-injected
+        # tracker (shared with the input client) plus this controller's
+        # own pid set. Spawn points register on spawn and unregister once
+        # reaped so the daemon subreaper never steals swaymsg/grim exits.
+        self.child_tracker = child_tracker
+        self._inflight_child_pids: set[int] = set()
+
+    def _tracker_call(self, verb: str, proc: Any, pid: int | None) -> None:
+        tracker = getattr(self, "child_tracker", None)
+        if tracker is None:
+            return
+        if verb == "register":
+            names = ("register_proc", "register", "track")
+        else:
+            names = ("unregister_proc", "unregister", "untrack")
+        for name in names:
+            fn = getattr(tracker, name, None)
+            if callable(fn):
+                fn(proc)
+                return
+        # Set-like tracker fallback.
+        try:
+            if verb == "register" and pid is not None:
+                tracker.add(pid)  # type: ignore[attr-defined]
+            elif verb == "unregister" and pid is not None:
+                tracker.discard(pid)  # type: ignore[attr-defined]
+        except Exception:
+            pass
+
+    def _track_child_proc(self, proc: Any) -> None:
+        pid = getattr(proc, "pid", None)
+        try:
+            pid_int = int(pid) if pid is not None else None
+        except (TypeError, ValueError):
+            pid_int = None
+        if pid_int is not None:
+            inflight = getattr(self, "_inflight_child_pids", None)
+            if not isinstance(inflight, set):
+                inflight = set()
+                self._inflight_child_pids = inflight
+            inflight.add(pid_int)
+        self._tracker_call("register", proc, pid_int)
+
+    def _untrack_child_proc(self, proc: Any) -> None:
+        pid = getattr(proc, "pid", None)
+        try:
+            pid_int = int(pid) if pid is not None else None
+        except (TypeError, ValueError):
+            pid_int = None
+        if pid_int is not None:
+            inflight = getattr(self, "_inflight_child_pids", None)
+            if isinstance(inflight, set):
+                inflight.discard(pid_int)
+        self._tracker_call("unregister", proc, pid_int)
+
+    def tracked_child_pids(self) -> set[int]:
+        """Pids of this controller's in-flight one-shot children (reaper guard)."""
+        tracked = set(getattr(self, "_inflight_child_pids", set()) or set())
+        tracker = getattr(self, "child_tracker", None)
+        pids_fn = getattr(tracker, "pids", None)
+        if callable(pids_fn):
+            try:
+                tracked |= {int(v) for v in pids_fn()}
+            except Exception:
+                pass
+        elif isinstance(tracker, (set, frozenset, list, tuple)):
+            try:
+                tracked |= {int(v) for v in tracker}
+            except (TypeError, ValueError):
+                pass
+        return tracked
 
     @staticmethod
     def resolve_swaysock() -> str | None:
@@ -204,6 +294,25 @@ class SwayController:
         _ = xdg
         return env
 
+    @staticmethod
+    async def _reap_after_cancel(proc: Any) -> None:
+        """Cancellation回收 (与 atspi `_reap_after_cancel` 同口径): kill + await wait.
+
+       best-effort: kill失败/已退出均吞错, wait把子进程真回收掉不留孤儿/僵尸;
+        调用方须以 `asyncio.shield(...)` 包裹后原样 re-raise CancelledError。
+        """
+        if proc is None:
+            return
+        try:
+            if getattr(proc, "returncode", None) is None:
+                proc.kill()
+        except Exception:
+            pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
+
     async def _run_swaymsg(self, args: list[str], timeout: float = 6.0) -> tuple[int, str, str]:
         swaymsg_bin = shutil.which("swaymsg")
         if not swaymsg_bin:
@@ -214,6 +323,7 @@ class SwayController:
             cmd.extend(["-s", sock])
         cmd.extend(args)
         for attempt in range(2):
+            proc = None
             try:
                 proc = await asyncio.create_subprocess_exec(
                     *cmd,
@@ -221,12 +331,16 @@ class SwayController:
                     stderr=asyncio.subprocess.PIPE,
                     env=self._build_env(),
                 )
+                self._track_child_proc(proc)
                 out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
                 return (
                     proc.returncode or 0,
                     out_b.decode("utf-8", errors="replace"),
                     err_b.decode("utf-8", errors="replace"),
                 )
+            except asyncio.CancelledError:
+                await asyncio.shield(self._reap_after_cancel(proc))
+                raise
             except asyncio.TimeoutError:
                 try:
                     proc.kill()
@@ -239,6 +353,8 @@ class SwayController:
                 return (124, "", "swaymsg timed out")
             except Exception as exc:
                 return (1, "", str(exc))
+            finally:
+                self._untrack_child_proc(proc)
         return (124, "", "swaymsg timed out")
 
     async def get_outputs(self) -> list[dict[str, Any]]:
@@ -478,6 +594,14 @@ class SwayController:
                 "error": err.strip() if rc != 0 else "",
             }
 
+        # Reject newlines in criteria-bound fields before any matching or
+        # command construction, so no criteria/command string is ever
+        # built from them. ValueError matches this function's other
+        # validation (resolution/action), which the daemon maps to 400.
+        for _field, _val in (("app_id", app_id), ("title", title)):
+            if isinstance(_val, str) and ("\n" in _val or "\r" in _val):
+                raise ValueError(f"Invalid {_field}: newline not allowed in Sway criteria")
+
         con_id = await self._resolve_target_con_id(
             window_id=window_id, pid=pid, app_id=app_id, title=title
         )
@@ -486,10 +610,10 @@ class SwayController:
         elif pid is not None:
             criteria = f"[pid={int(pid)}]"
         elif app_id:
-            safe_app = app_id.replace('"', '\\"')
+            safe_app = _escape_sway_criteria_value(app_id, "app_id")
             criteria = f'[app_id="{safe_app}"]'
         elif title:
-            safe_title = title.replace('"', '\\"')
+            safe_title = _escape_sway_criteria_value(title, "title")
             criteria = f'[title="{safe_title}"]'
         else:
             criteria = ""
@@ -539,6 +663,7 @@ class SwayController:
             cmd.extend(["-t", "png", "-"])
 
             for attempt in range(4):
+                proc = None
                 try:
                     proc = await asyncio.create_subprocess_exec(
                         *cmd,
@@ -546,6 +671,7 @@ class SwayController:
                         stderr=asyncio.subprocess.PIPE,
                         env=self._build_env(),
                     )
+                    self._track_child_proc(proc)
                     png_bytes, err_b = await asyncio.wait_for(proc.communicate(), timeout=8.0)
                     if proc.returncode == 0 and png_bytes.startswith(b"\x89PNG"):
                         dims = parse_png_dimensions(png_bytes)
@@ -554,6 +680,9 @@ class SwayController:
                         return (png_bytes, dims)
                     err_msg = err_b.decode("utf-8", errors="replace").strip()
                     logger.debug("grim attempt %d returned rc=%s: %s", attempt + 1, proc.returncode, err_msg)
+                except asyncio.CancelledError:
+                    await asyncio.shield(self._reap_after_cancel(proc))
+                    raise
                 except asyncio.TimeoutError:
                     try:
                         proc.kill()
@@ -563,6 +692,8 @@ class SwayController:
                     logger.warning("grim screenshot timed out (attempt %d)", attempt + 1)
                 except Exception as exc:
                     logger.debug("grim execution failed (attempt %d): %s", attempt + 1, exc)
+                finally:
+                    self._untrack_child_proc(proc)
                 if attempt < 3:
                     await asyncio.sleep(0.04)
 
