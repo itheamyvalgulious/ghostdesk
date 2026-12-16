@@ -34,6 +34,7 @@ from urllib.parse import urlparse
 import uuid
 
 from ghostdesk.models import ElementSource, UIElement, sniff_file_mime as _sniff_file_mime
+from ghostdesk.sandbox.browser.auth_state import BrowserAuthMixin
 from ghostdesk.sandbox.browser.candidate_extractor import BrowserCandidateMixin
 from ghostdesk.sandbox.browser.cdp import PipeCDPClient
 # Split-out submodules: authoritative definitions live there; re-exported
@@ -212,6 +213,7 @@ class BrowserAdapter(
     BrowserCandidateMixin,
     BrowserEvalMixin,
     BrowserFinderMixin,
+    BrowserAuthMixin,
 ):
     """High-level browser perception, tab management, download tracking, and drift-checked grounding."""
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from collections.abc import Callable
 import json
 from pathlib import Path
 import re
@@ -19,6 +20,12 @@ from ..text_sanitize import MAX_STAGE_BYTES, resolve_confined_workspace_path
 from .config import GhostDeskConfig, SandboxEnvConfig
 from . import env_lock as _env_lock
 from . import oauth as _oauth
+from .mcp_cred_tools import (
+    handle_credential_apply,
+    handle_credential_list,
+    handle_credential_manage,
+    handle_credential_save,
+)
 from .profiles import ProfileManager
 from .reviewer import SafetyReviewer
 
@@ -26,6 +33,7 @@ from .reviewer import SafetyReviewer
 from .mcp_schemas import (
     CADENCE_SCHEMA,
     COORD_SPACE_SCHEMA,
+    ENV_MANAGEMENT_TOOLS,
     TOOLS,
     VERIFY_SCHEMA,
     _int_arg,
@@ -70,6 +78,7 @@ from .mcp_env_tools import (
     _profile_occupancy,
     _reload_cfg_before_mutation,
     _removable_env_workspace,
+    _resolve_env_by_lock_token,
     _try_reload_cfg,
     _verify_env_lock_atomically,
     handle_env_create,
@@ -87,18 +96,23 @@ PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 MCP_SERVER_INSTRUCTIONS = (
     "GhostDesk Computer Use MCP server.\n"
-    "1. Environment lock: Call `env_list` then `env_select(env, agent_name, purpose, start_if_down=true)` "
-    "to lock the environment (on HTTP `/mcp`, pass the returned Bearer token; `mcp-stdio` auto-switches). "
-    "Release with `env_unlock(lock_token)` or `env_stop` when done.\n"
+    "1. Environment lock & routing: Call `env_list` then `env_select(env, agent_name, purpose, start_if_down=true)` "
+    "to lock the environment and obtain a short `lock_token`. Pass `lock_token` as an argument in EVERY subsequent "
+    "operational tool call (`observe`, `click`, `browser_*`, etc.) to route directly to that environment — parallel "
+    "agents sharing one MCP connection stay isolated via their respective `lock_token`. "
+    "Release with `env_unlock(env, lock_token)` or `env_stop` when done.\n"
     "2. Perception & retrieval: Follow `Perceive -> Ground (@eN) -> Act -> Verify`. "
     "Use `observe(mode='markdown')` with `offset`/`max_chars` to read long pages/windows, "
     "`observe(mode='auto'|'browser'|'desktop', scope='main'|'viewport'|'document'|'desktop')` for `@eN` controls, "
     "and `ui_find(text=..., near_text=..., role=..., checked=...)` for whole-page/window search without scrolling.\n"
     "3. Actions & coordinates: `coord_space` defaults to `'screen'` (physical px); use `'norm1000'` (0-999) to be immune to screenshot scaling. "
     "`scroll` defaults to `unit='viewport'` (`amount=0.8`). Use `scroll_to` for `ref`/`selector`/`text`/`percent`, "
+    "`mouse_down` -> `mouse_move` -> `observe`/`screenshot` -> `mouse_move` -> `mouse_up` for staged drags without releasing, "
     "`batch_actions(verify='end')` for up to 80 steps with a single verify, `ui_action` for native AT-SPI (`invoke`/`set_value`), "
     "and `browser_eval` for direct isolated-world JS.\n"
-    "4. Error recovery: `503 env_offline` -> call `env_select(..., start_if_down=true)` once and retry. "
+    "4. Reusable browser credentials: Use `credential_list` to discover saved site logins, `credential_apply` to inject "
+    "into a locked env (without exposing raw cookies), and `credential_save` to salvage logins before `env_delete`.\n"
+    "5. Error recovery: `503 env_offline` -> call `env_select(..., lock_token=..., start_if_down=true)` once and retry. "
     "`504 action_timeout` -> daemon is still online; call `observe`/`screenshot` first and do NOT restart. "
     "`needs_human` -> wait for human takeover/handback on `/ui`, do NOT restart."
 )
@@ -128,7 +142,7 @@ async def _daemon_request(
             "env": env.name,
             "endpoint": path,
             "detail": _scrub_token_text(str(exc), env.daemon_token)[:300],
-            "hint": f"Call env_select(env={env.name}, agent_name=..., purpose=..., start_if_down=true) or run `ghostdesk up --env {env.name}` on the host, then retry.",
+            "hint": f"Call env_select(env={env.name}, agent_name=..., purpose=..., lock_token=<your_lock_token>, start_if_down=true) or run `ghostdesk up --env {env.name}` on the host, then retry.",
             "_http_error": 503,
         }
     except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
@@ -283,6 +297,7 @@ _SYNC_DESKTOP_LOCK_TOOLS = frozenset(
         "browser_open",
         "browser_nav",
         "browser_switch_tab",
+        "credential_apply",
         "app_launch",
         "terminal_exec",
         "window_focus",
@@ -293,6 +308,9 @@ _SYNC_DESKTOP_LOCK_TOOLS = frozenset(
         "scroll_to",
         "drag",
         "hover",
+        "mouse_down",
+        "mouse_up",
+        "mouse_move",
     }
 )
 
@@ -509,6 +527,10 @@ async def _dispatch_env_management_tool(
             purge_runtime=purge_env_runtime,
             remove_workspace=remove_env_workspace,
         )
+    if tool_name == "credential_list":
+        return await handle_credential_list(cfg, args)
+    if tool_name == "credential_manage":
+        return await handle_credential_manage(cfg, args)
     return None
 
 
@@ -572,6 +594,25 @@ async def _dispatch_session_and_hitl_tool(
                 {"error": _scrub_token_text(str(exc), *_sensitive_arg_values(args), env.daemon_token)},
                 is_error=True,
             )
+
+    if tool_name == "credential_save":
+        return await handle_credential_save(
+            cfg,
+            env,
+            args,
+            daemon_request_fn=_daemon_request,
+            daemon_client=daemon_client,
+        )
+
+    if tool_name == "credential_apply":
+        return await handle_credential_apply(
+            cfg,
+            env,
+            args,
+            reviewer=active_reviewer,
+            daemon_request_fn=_daemon_request,
+            daemon_client=daemon_client,
+        )
 
     if tool_name == "file_stage":
         ws_dir = env.workspace_dir or cfg.workspace_dir
@@ -821,6 +862,9 @@ async def _dispatch_interaction_tool(
         "scroll_to": "/act/scroll_to",
         "drag": "/act/drag",
         "hover": "/act/hover",
+        "mouse_down": "/act/mouse_down",
+        "mouse_up": "/act/mouse_up",
+        "mouse_move": "/act/mouse_move",
     }
     if tool_name in interaction_routes:
         req_timeout = 65.0
@@ -852,7 +896,20 @@ async def _dispatch_interaction_tool(
             review_op: str | None = None
             if "ui_action" in _step_kind_hints or sub_op in ("invoke", "set_value"):
                 review_op = "ui_action"
-            elif sub_op in ("click", "type", "press", "scroll", "scroll_to", "drag", "hover"):
+            elif sub_op in ("key_down", "key_up"):
+                review_op = "press"
+            elif sub_op in (
+                "click",
+                "type",
+                "press",
+                "scroll",
+                "scroll_to",
+                "drag",
+                "hover",
+                "mouse_down",
+                "mouse_up",
+                "mouse_move",
+            ):
                 review_op = sub_op
             if review_op is not None:
                 if review_op == "ui_action":
@@ -1022,68 +1079,50 @@ async def _dispatch_mcp_tool_inner(
     reviewer: SafetyReviewer | None = None,
     daemon_client: httpx.AsyncClient | None = None,
     client_id: str | None = None,
-) -> dict[str, Any]:
-    """Validate via `SafetyReviewer` and dispatch an MCP tool call for bound environment `env_name`."""
+    reviewer_for_env: Callable[[str], SafetyReviewer] | None = None,
+) -> tuple[dict[str, Any], SafetyReviewer | None]:
+    """Validate via `SafetyReviewer` and dispatch an MCP tool call."""
     args = dict(arguments or {})
-    env = cfg.get_env(env_name)
-    if env is None or not env.enabled:
-        if tool_name in (
-            "env_list",
-            "env_select",
-            "env_unlock",
-            "env_stop",
-            "env_create",
-            "env_delete",
-        ):
-            if tool_name in ("env_select", "env_create", "env_delete"):
-                reload_err = _reload_cfg_before_mutation(cfg)
-                if reload_err is not None:
-                    return _text_block({**reload_err, "env": env_name}, is_error=True)
-            else:
-                _try_reload_cfg(cfg)
-            env = cfg.get_env(env_name)
-        if env is None or not env.enabled:
-            if tool_name not in ("env_list", "env_select", "env_unlock"):
-                return _text_block({"error": f"Environment {env_name!r} is unavailable or disabled"}, is_error=True)
+    if tool_name in ENV_MANAGEMENT_TOOLS:
+        env_res = await _dispatch_env_management_tool(
+            cfg, env_name, tool_name, args, client_id=client_id
+        )
+        assert env_res is not None
+        return env_res, None
 
-    # --- Environment management tools (host-level, work across environments) ---
-    env_res = await _dispatch_env_management_tool(
-        cfg, env_name, tool_name, args, client_id=client_id
-    )
-    if env_res is not None:
-        return env_res
-
+    raw_lock_token = str(args.pop("lock_token", "") or "").strip()
+    env, lock_err = _resolve_env_by_lock_token(cfg, raw_lock_token, client_id=client_id)
+    if lock_err is not None:
+        return lock_err, None
     assert env is not None
 
-    # --- Unified exclusive-lock gate (all non-env-management tools) ---
-    cid = _caller_client_id(client_id)
-    lock_block = _env_lock_gate(cfg, env_name, cid)
-    if lock_block is not None:
-        return lock_block
-
-    active_reviewer = reviewer or SafetyReviewer(cfg)
+    active_reviewer = (
+        reviewer_for_env(env.name)
+        if reviewer_for_env is not None
+        else (reviewer or SafetyReviewer(cfg))
+    )
     verdict_block = await _review_and_handle_verdict(
         env, active_reviewer, tool_name, args, daemon_client=daemon_client
     )
     if verdict_block is not None:
-        return verdict_block
+        return verdict_block, active_reviewer
 
     res = await _dispatch_browser_and_desktop_tool(env, tool_name, args, daemon_client=daemon_client)
     if res is not None:
-        return res
+        return res, active_reviewer
     res = await _dispatch_session_and_hitl_tool(
         cfg, env, tool_name, args, active_reviewer, daemon_client=daemon_client, client_id=client_id
     )
     if res is not None:
-        return res
+        return res, active_reviewer
     res = await _dispatch_perception_tool(env, tool_name, args, active_reviewer, daemon_client=daemon_client)
     if res is not None:
-        return res
+        return res, active_reviewer
     res = await _dispatch_interaction_tool(env, tool_name, args, active_reviewer, daemon_client=daemon_client)
     if res is not None:
-        return res
+        return res, active_reviewer
 
-    return _text_block({"error": f"Unknown tool: {tool_name}"}, is_error=True)
+    return _text_block({"error": f"Unknown tool: {tool_name}"}, is_error=True), active_reviewer
 
 
 async def dispatch_mcp_tool(
@@ -1094,25 +1133,21 @@ async def dispatch_mcp_tool(
     reviewer: SafetyReviewer | None = None,
     daemon_client: httpx.AsyncClient | None = None,
     client_id: str | None = None,
+    reviewer_for_env: Callable[[str], SafetyReviewer] | None = None,
 ) -> dict[str, Any]:
-    """Dispatch one MCP tool call, then centrally sync the desktop lock.
-
-    Post-processing lives here (once) instead of per tool: when the daemon
-    result of an interactive tool signals a post-verify `needs_human`, the
-    reviewer lock state is updated immediately so the next block response
-    does not misreport `desktop_locked_by_previous_event=false`.
-    """
-    effective_reviewer = reviewer or SafetyReviewer(cfg)
-    result = await _dispatch_mcp_tool_inner(
+    """Dispatch one MCP tool call, then centrally sync the desktop lock."""
+    fallback_reviewer = reviewer or SafetyReviewer(cfg)
+    result, active_reviewer = await _dispatch_mcp_tool_inner(
         cfg,
         env_name=env_name,
         tool_name=tool_name,
         arguments=arguments,
-        reviewer=effective_reviewer,
+        reviewer=fallback_reviewer,
         daemon_client=daemon_client,
         client_id=client_id,
+        reviewer_for_env=reviewer_for_env,
     )
-    _sync_desktop_lock_from_result(effective_reviewer, tool_name, result)
+    _sync_desktop_lock_from_result(active_reviewer or fallback_reviewer, tool_name, result)
     return result
 
 
@@ -1128,6 +1163,7 @@ async def handle_jsonrpc_message(
     reviewer: SafetyReviewer,
     daemon_client: httpx.AsyncClient | None = None,
     client_id: str | None = None,
+    reviewer_for_env: Callable[[str], SafetyReviewer] | None = None,
 ) -> dict[str, Any] | None:
     """Process a single MCP JSON-RPC 2.0 request dict; returns `None` for notifications."""
     method = str(msg.get("method") or "")
@@ -1169,6 +1205,7 @@ async def handle_jsonrpc_message(
                 reviewer=reviewer,
                 daemon_client=daemon_client,
                 client_id=client_id,
+                reviewer_for_env=reviewer_for_env,
             )
         except Exception as exc:
             # Gateway/stdio error passthrough guard (R17): an escaping
@@ -1301,6 +1338,7 @@ async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "default") -> N
                 msg=msg,
                 reviewer=_reviewer_for(current_env),
                 daemon_client=daemon_client,
+                reviewer_for_env=_reviewer_for,
             )
             # A successful env_delete evicts the deleted env's reviewer so a
             # same-name recreate starts with clean lock/injection state
@@ -1317,10 +1355,6 @@ async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "default") -> N
                 if _tname in ("env_create", "env_select", "env_delete"):
                     for _rev in reviewers.values():
                         _rev.refresh_network_guard(cfg)
-            # Dynamic routing: a successful env_select/env_create(start|lock)
-            # rebinds subsequent requests; deleting the current env falls
-            # back to the configured default env.
-            current_env = _stdio_next_env_name(current_env, cfg, msg, resp)
             if resp is not None:
                 sys.stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
                 sys.stdout.flush()

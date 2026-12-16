@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import posixpath
 import re
 import socket
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 if TYPE_CHECKING:
     from .config import GhostDeskConfig
@@ -100,11 +101,15 @@ class NetworkGuard:
         allow_localhost_fixtures: bool = False,
         allowed_localhost_ports: list[int] | None = None,
         protected_internal_ports: tuple[int, ...] = (18080, 44780, 5900),
+        gateway_port: int | None = 18080,
+        allow_gateway_ui: bool = True,
     ) -> None:
         self.block_private_networks = block_private_networks
         self.allow_localhost_fixtures = allow_localhost_fixtures
         self.allowed_localhost_ports = set(allowed_localhost_ports or [])
         self.protected_internal_ports = set(protected_internal_ports)
+        self.gateway_port = gateway_port
+        self.allow_gateway_ui = allow_gateway_ui
 
     @classmethod
     def from_config(cls, cfg: GhostDeskConfig) -> NetworkGuard:
@@ -124,11 +129,18 @@ class NetworkGuard:
         for env in (getattr(cfg, "envs", None) or {}).values():
             _add(getattr(env, "daemon_port", None))
             _add(getattr(env, "vnc_port", None))
+        raw_gw_port = getattr(cfg, "gateway_port", 18080)
+        try:
+            gw_port = int(raw_gw_port) if raw_gw_port is not None else None
+        except (TypeError, ValueError):
+            gw_port = None
         return cls(
             block_private_networks=cfg.block_private_networks,
             allow_localhost_fixtures=cfg.allow_localhost_fixtures,
             allowed_localhost_ports=cfg.allowed_localhost_ports,
             protected_internal_ports=tuple(ports),
+            gateway_port=gw_port,
+            allow_gateway_ui=bool(getattr(cfg, "allow_gateway_ui", True)),
         )
 
     def _check_loopback_port(self, port: int | None) -> tuple[bool, str]:
@@ -265,7 +277,49 @@ class NetworkGuard:
         if port is None:
             port = 443 if scheme in ("https", "wss") else 80
 
+        if self._is_gateway_ui_url(host, port, parsed.path or "", scheme):
+            return True, "allowed_gateway_ui"
+
         return self.check_host_target(host, port=port, resolve_dns=resolve_dns)
+
+    def _is_gateway_ui_url(self, host: str, port: int | None, path: str, scheme: str) -> bool:
+        """Allow AI access strictly to authenticated GhostDesk WebUI paths on gateway_port."""
+        if not self.allow_gateway_ui or self.gateway_port is None or port != self.gateway_port:
+            return False
+
+        cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
+        if not cleaned:
+            return False
+
+        is_local_host = (
+            cleaned == "localhost"
+            or cleaned.endswith(".localhost")
+            or cleaned in CONTAINER_HOST_ALIASES
+        )
+        if not is_local_host:
+            ip_lit = _try_parse_ip_literal(cleaned)
+            if ip_lit is not None:
+                if isinstance(ip_lit, ipaddress.IPv6Address) and ip_lit.ipv4_mapped is not None:
+                    ip_lit = ip_lit.ipv4_mapped
+                is_local_host = ip_lit.is_loopback
+        if not is_local_host:
+            return False
+
+        decoded = unquote(str(path or ""))
+        if "\\" in decoded or "\x00" in decoded:
+            return False
+
+        norm_path = posixpath.normpath("/" + decoded.lstrip("/"))
+        if scheme in ("http", "https"):
+            return (
+                norm_path == "/ui"
+                or norm_path.startswith("/ui/")
+                or norm_path.startswith("/api/ui/")
+                or norm_path.startswith("/static/")
+            )
+        if scheme in ("ws", "wss"):
+            return norm_path in ("/ws/vnc", "/ws/events")
+        return False
 
     @staticmethod
     def render_firewall_script(backend: str = "nftables", allow_dns_port: int = 53) -> str:

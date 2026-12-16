@@ -200,6 +200,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_snap.add_argument("snapshot", nargs="?", default="", help="Snapshot name (or destination profile for clone)")
     p_snap.add_argument("--overwrite", action="store_true", help="Overwrite destination profile on clone")
 
+    # ghostdesk cred {list,save,apply,update,delete}
+    p_cred = sub.add_parser("cred", help="Manage cross-env reusable browser login credentials")
+    p_cred.add_argument("action", choices=("list", "save", "apply", "update", "delete"))
+    p_cred.add_argument("cred_id", nargs="?", default="", help="Credential ID (for apply/update/delete)")
+    p_cred.add_argument("--env", default="default", help="Target sandbox environment (for save/apply)")
+    p_cred.add_argument("--id", dest="cred_id_opt", default="", help="Credential ID (optional alternative to positional)")
+    p_cred.add_argument("--title", default=None, help="Human-readable credential title")
+    p_cred.add_argument("--site", default=None, help="Site URL")
+    p_cred.add_argument("--account", default=None, help="Account/username label")
+    p_cred.add_argument("--domains", default=None, help="Comma-separated domains")
+    p_cred.add_argument("--all-domains", action="store_true", help="Capture all domains in browser profile")
+    p_cred.add_argument("--no-local-storage", action="store_true", help="Skip localStorage extraction")
+    p_cred.add_argument("--include-session-storage", action="store_true", help="Also capture sessionStorage")
+    p_cred.add_argument("--tags", default=None, help="Comma-separated tags")
+    p_cred.add_argument("--notes", default=None, help="Notes")
+    p_cred.add_argument("--query", default="", help="Search query (for list)")
+    p_cred.add_argument("--tag", default="", help="Tag filter (for list)")
+    p_cred.add_argument("--url", default="", help="Override URL to open after apply")
+    p_cred.add_argument("--no-open", action="store_true", help="Do not navigate to site after apply")
+    p_cred.add_argument("--clear-existing", action="store_true", help="Clear existing matching cookies before apply")
+
     # ghostdesk doctor
     p_doc = sub.add_parser("doctor", help="Run comprehensive host & sandbox readiness diagnostics")
     p_doc.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
@@ -936,6 +957,197 @@ def _handle_snapshot(cfg: Any, args: argparse.Namespace, parser: argparse.Argume
     return 1
 
 
+def _handle_cred(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    import httpx
+    from ..domain_utils import extract_host
+    from . import credentials as _credentials
+    from .network_guard import NetworkGuard
+
+    action = str(args.action or "list").strip().lower()
+    cred_id = str(args.cred_id_opt or args.cred_id or "").strip()
+
+    if action == "list":
+        items = _credentials.list_credentials(
+            cfg,
+            query=(args.query or None),
+            site=args.site,
+            account=args.account,
+            tag=(args.tag or None),
+        )
+        _print_json({"ok": True, "count": len(items), "credentials": items})
+        return 0
+
+    if action == "update":
+        if not cred_id:
+            parser.error("cred update requires <cred_id>")
+        updated = _credentials.update_credential(
+            cfg,
+            cred_id,
+            title=args.title,
+            site=args.site,
+            account=args.account,
+            domains=args.domains,
+            tags=args.tags,
+            notes=args.notes,
+        )
+        if updated is None:
+            _print_json({"ok": False, "error": f"Credential {cred_id!r} not found"})
+            return 1
+        _print_json({"ok": True, "credential": updated})
+        return 0
+
+    if action == "delete":
+        if not cred_id:
+            parser.error("cred delete requires <cred_id>")
+        deleted = _credentials.delete_credential(cfg, cred_id)
+        _print_json({"ok": deleted, "deleted": deleted, "credential_id": cred_id})
+        return 0 if deleted else 1
+
+    target_env = cfg.get_env(args.env)
+    if target_env is None:
+        _print_json({"ok": False, "env": args.env, "error": "unknown_env"})
+        return 1
+
+    headers = {"X-GhostDesk-Token": target_env.daemon_token}
+    guard = NetworkGuard.from_config(cfg)
+
+    if action == "save":
+        if args.site:
+            ok, reason = guard.validate_url(args.site)
+            if not ok:
+                _print_json({"ok": False, "error": f"NetworkGuard blocked site: {reason}"})
+                return 1
+        export_body = {
+            "site": args.site,
+            "domains": args.domains,
+            "include_all_domains": bool(args.all_domains),
+            "include_local_storage": not bool(args.no_local_storage),
+            "include_session_storage": bool(args.include_session_storage),
+            "start_browser_if_stopped": True,
+        }
+        try:
+            resp = httpx.post(
+                f"{target_env.daemon_base_url}/ui/auth/export",
+                json=export_body,
+                headers=headers,
+                timeout=30.0,
+            )
+            res = resp.json()
+        except Exception as exc:
+            _print_json(
+                {
+                    "ok": False,
+                    "env": target_env.name,
+                    "error": _scrub_token_text(str(exc), target_env.daemon_token),
+                }
+            )
+            return 1
+        if resp.status_code >= 400 or not res.get("ok"):
+            _print_json(
+                {
+                    "ok": False,
+                    "env": target_env.name,
+                    "error": _scrub_token_text(res.get("error") or resp.text, target_env.daemon_token),
+                }
+            )
+            return 1
+        eff_site = str(args.site or res.get("site") or "").strip()
+        eff_domains = args.domains if args.domains is not None else res.get("domains")
+        raw_title = str(args.title or "").strip()
+        if not raw_title and not cred_id:
+            raw_title = (
+                str(res.get("active_title") or "").strip()
+                or extract_host(eff_site)
+                or (eff_domains[0] if isinstance(eff_domains, list) and eff_domains else "")
+                or "Browser Credential"
+            )
+        saved = _credentials.save_credential(
+            cfg,
+            title=raw_title or None,
+            site=eff_site or None,
+            payload=res["payload"],
+            account=args.account,
+            domains=eff_domains,
+            tags=args.tags,
+            notes=args.notes,
+            source_env=target_env.name,
+            credential_id=cred_id or None,
+        )
+        _print_json({"ok": True, "env": target_env.name, "credential": saved, "warnings": res.get("warnings") or []})
+        return 0
+
+    if action == "apply":
+        if not cred_id:
+            parser.error("cred apply requires <cred_id>")
+        loaded = _credentials.get_credential_with_payload(cfg, cred_id)
+        if loaded is None:
+            _print_json({"ok": False, "error": f"Credential {cred_id!r} not found"})
+            return 1
+        meta, payload = loaded
+        open_site = not bool(args.no_open)
+        explicit_url = str(args.url or "").strip() or None
+        target_url = explicit_url or str(meta.get("site") or "").strip()
+        if open_site and target_url:
+            ok, reason = guard.validate_url(target_url)
+            if not ok:
+                _print_json({"ok": False, "error": f"NetworkGuard blocked URL: {reason}"})
+                return 1
+        for entry in payload.get("origins") or []:
+            if isinstance(entry, dict) and entry.get("origin"):
+                ok, reason = guard.validate_url(str(entry["origin"]))
+                if not ok:
+                    _print_json({"ok": False, "error": f"NetworkGuard blocked origin: {reason}"})
+                    return 1
+        try:
+            resp = httpx.post(
+                f"{target_env.daemon_base_url}/ui/auth/import",
+                json={
+                    "payload": payload,
+                    "site": meta.get("site"),
+                    "url": explicit_url,
+                    "open_site": open_site,
+                    "clear_existing": bool(args.clear_existing),
+                    "wait_until": "settled",
+                },
+                headers=headers,
+                timeout=45.0,
+            )
+            res = resp.json()
+        except Exception as exc:
+            _print_json(
+                {
+                    "ok": False,
+                    "env": target_env.name,
+                    "error": _scrub_token_text(str(exc), target_env.daemon_token),
+                }
+            )
+            return 1
+        if resp.status_code >= 400 or not res.get("ok"):
+            _print_json(
+                {
+                    "ok": False,
+                    "env": target_env.name,
+                    "error": _scrub_token_text(res.get("error") or resp.text, target_env.daemon_token),
+                }
+            )
+            return 1
+        updated_meta = _credentials.mark_credential_used(cfg, cred_id) or meta
+        _print_json(
+            {
+                "ok": True,
+                "env": target_env.name,
+                "credential": updated_meta,
+                "cookies_applied": int(res.get("cookies_applied") or 0),
+                "cookies_failed": int(res.get("cookies_failed") or 0),
+                "storage_origins_applied": list(res.get("storage_origins_applied") or []),
+                "opened_url": res.get("opened_url"),
+                "warnings": list(res.get("warnings") or []),
+            }
+        )
+        return 0
+    return 1
+
+
 def _handle_doctor(cfg: Any, args: argparse.Namespace) -> int:
     drv = resolve_driver(cfg, override=args.driver) if args.driver else None
     report = run_system_doctor(cfg, env_name=args.env, driver=drv)
@@ -1024,6 +1236,7 @@ def main(argv: list[str] | None = None) -> int:
         "mcp-stdio": lambda: _handle_mcp_stdio(cfg, args),
         "profile": lambda: _handle_profile(cfg, args),
         "snapshot": lambda: _handle_snapshot(cfg, args, parser),
+        "cred": lambda: _handle_cred(cfg, args, parser),
         "doctor": lambda: _handle_doctor(cfg, args),
         "agent-run": lambda: _handle_agent_run(cfg, args, parser),
     }

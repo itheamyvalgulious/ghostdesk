@@ -12,12 +12,14 @@ import asyncio
 import inspect
 import logging
 import os
+from pathlib import Path
 import shlex
 import shutil
 from typing import Any
 
 from ghostdesk.proc_utils import await_proc_wait
 from ghostdesk.sandbox.desktop.sway import SwayController
+from ghostdesk.sandbox.subproc_log import close_subprocess_log, open_subprocess_log
 
 logger = logging.getLogger(__name__)
 
@@ -275,33 +277,38 @@ class DesktopAppLauncher:
         # it off the event loop alongside the (R20) spec build above.
         work_dir = await asyncio.to_thread(self._resolve_work_dir, cwd)
 
+        app_slug = Path(cmd_list[0]).name if cmd_list else "app"
+        log_fp, log_path = open_subprocess_log(f"app-{app_slug}")
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd_list,
-                cwd=work_dir,
-                env=proc_env,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-                start_new_session=True,
-            )
-        except PermissionError as exc:
-            if cmd_list and cmd_list[0].endswith(".sh") and os.path.isfile(cmd_list[0]):
-                cmd_list = ["/bin/sh", *cmd_list]
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd_list,
-                        cwd=work_dir,
-                        env=proc_env,
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except OSError as exc2:
-                    return {"ok": False, "error": f"Permission denied launching {cmd_list}: {exc2} (check if filesystem is mounted noexec, e.g. /dev/shm)"}
-            else:
-                return {"ok": False, "error": f"Permission denied launching {cmd_list[0]}: {exc} (note: /dev/shm is mounted noexec; place binaries under /tmp or workspace)"}
-        except OSError as exc:
-            return {"ok": False, "error": f"Failed to launch {cmd_list}: {exc}"}
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd_list,
+                    cwd=work_dir,
+                    env=proc_env,
+                    stdout=log_fp,
+                    stderr=log_fp,
+                    start_new_session=True,
+                )
+            except PermissionError as exc:
+                if cmd_list and cmd_list[0].endswith(".sh") and os.path.isfile(cmd_list[0]):
+                    cmd_list = ["/bin/sh", *cmd_list]
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd_list,
+                            cwd=work_dir,
+                            env=proc_env,
+                            stdout=log_fp,
+                            stderr=log_fp,
+                            start_new_session=True,
+                        )
+                    except OSError as exc2:
+                        return {"ok": False, "error": f"Permission denied launching {cmd_list}: {exc2} (check if filesystem is mounted noexec, e.g. /dev/shm)"}
+                else:
+                    return {"ok": False, "error": f"Permission denied launching {cmd_list[0]}: {exc} (note: /dev/shm is mounted noexec; place binaries under /tmp or workspace)"}
+            except OSError as exc:
+                return {"ok": False, "error": f"Failed to launch {cmd_list}: {exc}"}
+        finally:
+            close_subprocess_log(log_fp)
         self._spawned_procs.append(proc)
         _new_pid = getattr(proc, "pid", None)
         if _new_pid is not None and _new_pid not in self.spawned_pids:
@@ -319,6 +326,7 @@ class DesktopAppLauncher:
             "app_type": resolved_mode,
             "display": proc_env.get("DISPLAY"),
             "qt_qpa_platform": proc_env.get("QT_QPA_PLATFORM"),
+            "log_path": str(log_path) if log_path else None,
         }
 
     @staticmethod
@@ -351,17 +359,20 @@ class DesktopAppLauncher:
         )
         if wineserver_bin and self.spawned_wineprefixes:
             for wp in list(self.spawned_wineprefixes):
+                log_fp, _ = open_subprocess_log("wineserver")
                 try:
                     p = await asyncio.create_subprocess_exec(
                         wineserver_bin,
                         "-k",
                         env={**os.environ, "WINEPREFIX": wp},
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
+                        stdout=log_fp,
+                        stderr=log_fp,
                     )
                     await asyncio.wait_for(p.wait(), timeout=2.5)
                 except Exception:
                     pass
+                finally:
+                    close_subprocess_log(log_fp)
             self.spawned_wineprefixes.clear()
 
         tracked_procs = list(self._spawned_procs)

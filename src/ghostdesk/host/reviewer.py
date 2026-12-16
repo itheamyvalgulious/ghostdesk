@@ -392,38 +392,60 @@ class SafetyReviewer:
     def has_active_injection_alert(self) -> bool:
         return len(self._injection_flags) > 0
 
-    def _check_urls_and_ips_in_text(self, text: str) -> ReviewDecision | None:
-        for url in URL_EXTRACT_RE.findall(text):
+    def _scan_urls_and_ips_in_text(self, text: str) -> tuple[ReviewDecision | None, str]:
+        scrubbed_parts: list[str] = []
+        last_idx = 0
+        for match in URL_EXTRACT_RE.finditer(text):
+            url = match.group(0)
             ok, reason = self.network_guard.validate_url(url)
             if not ok:
-                return ReviewDecision(
-                    verdict="block",
-                    risk_level="critical",
-                    reason=f"Blocked network target {url!r}: {reason}",
-                    rule_id="network_guard_url",
-                    steering_prompt=(
-                        "Do not retry this target: loopback/private/control-plane destinations are blocked by design. "
-                        "For local fixtures, put files under /workspace and open file:///workspace/... instead; "
-                        "otherwise use a public http(s) URL."
+                return (
+                    ReviewDecision(
+                        verdict="block",
+                        risk_level="critical",
+                        reason=f"Blocked network target {url!r}: {reason}",
+                        rule_id="network_guard_url",
+                        steering_prompt=(
+                            "Do not retry this target: loopback/private/control-plane destinations are blocked by design. "
+                            "For local fixtures, put files under /workspace and open file:///workspace/... instead; "
+                            "otherwise use a public http(s) URL."
+                        ),
                     ),
+                    text,
                 )
-        for token in IPV4_TOKEN_RE.findall(text):
+            scrubbed_parts.append(text[last_idx : match.start()])
+            if reason == "allowed_gateway_ui":
+                scrubbed_parts.append(" ")
+            else:
+                scrubbed_parts.append(url)
+            last_idx = match.end()
+        scrubbed_parts.append(text[last_idx:])
+        scrubbed = "".join(scrubbed_parts)
+
+        for token in IPV4_TOKEN_RE.findall(scrubbed):
             ip_part, _, port_part = token.partition(":")
             port = int(port_part) if port_part.isdigit() else None
             ok, reason = self.network_guard.check_ip(ip_part, port=port)
             if not ok:
-                return ReviewDecision(
-                    verdict="block",
-                    risk_level="critical",
-                    reason=f"Blocked IP literal {token!r}: {reason}",
-                    rule_id="network_guard_ip",
-                    steering_prompt=(
-                        "Do not retry this target: loopback/private/control-plane destinations are blocked by design. "
-                        "For local fixtures, put files under /workspace and open file:///workspace/... instead; "
-                        "otherwise use a public http(s) URL."
+                return (
+                    ReviewDecision(
+                        verdict="block",
+                        risk_level="critical",
+                        reason=f"Blocked IP literal {token!r}: {reason}",
+                        rule_id="network_guard_ip",
+                        steering_prompt=(
+                            "Do not retry this target: loopback/private/control-plane destinations are blocked by design. "
+                            "For local fixtures, put files under /workspace and open file:///workspace/... instead; "
+                            "otherwise use a public http(s) URL."
+                        ),
                     ),
+                    scrubbed,
                 )
-        return None
+        return None, scrubbed
+
+    def _check_urls_and_ips_in_text(self, text: str) -> ReviewDecision | None:
+        decision, _scrubbed = self._scan_urls_and_ips_in_text(text)
+        return decision
 
     def _check_command_string(self, cmd_str: str, tool_name: str) -> ReviewDecision | None:
         for rule_id, pat in HOST_ESCAPE_PATTERNS:
@@ -435,13 +457,21 @@ class SafetyReviewer:
                     rule_id=rule_id,
                 )
 
-        net_block = self._check_urls_and_ips_in_text(cmd_str)
+        net_block, scrubbed = self._scan_urls_and_ips_in_text(cmd_str)
         if net_block is not None:
             return net_block
 
         if self.cfg.block_private_networks:
-            for alias in ("metadata.google.internal", "host.docker.internal", "host.containers.internal"):
-                if alias in cmd_str.lower():
+            if "metadata.google.internal" in cmd_str.lower():
+                return ReviewDecision(
+                    verdict="block",
+                    risk_level="critical",
+                    reason=f"Blocked metadata/host alias 'metadata.google.internal' in {tool_name}",
+                    rule_id="network_guard_host_alias",
+                )
+            scrubbed_lower = scrubbed.lower()
+            for alias in ("host.docker.internal", "host.containers.internal"):
+                if alias in scrubbed_lower:
                     return ReviewDecision(
                         verdict="block",
                         risk_level="critical",
@@ -631,6 +661,22 @@ class SafetyReviewer:
                         ),
                     )
 
+        if tool_name in ("credential_apply", "credential_save"):
+            cred_url = str(args.get("url") or args.get("site") or "").strip()
+            if cred_url:
+                ok, reason = self.network_guard.validate_url(cred_url)
+                if not ok:
+                    return ReviewDecision(
+                        verdict="block",
+                        risk_level="critical",
+                        reason=f"NetworkGuard blocked URL {cred_url!r}: {reason}",
+                        rule_id="network_guard_ssrf",
+                        steering_prompt=(
+                            "Do not retry this URL: GhostDesk gateway/daemon/VNC ports and other loopback/private "
+                            "targets are blocked by design. Use a public http(s) site URL."
+                        ),
+                    )
+
         if tool_name == "file_stage":
             filename = str(args.get("filename") or "")
             raw_path = str(args.get("path") or "")
@@ -674,7 +720,16 @@ class SafetyReviewer:
             return ReviewDecision(verdict="approve", risk_level="low", reason="reviewer_disabled")
 
         # Read-only perception tools are always safe to observe
-        if tool_name in ("observe", "screenshot", "crop_zoom", "window_list", "browser_tabs", "profile_list"):
+        if tool_name in (
+            "observe",
+            "screenshot",
+            "crop_zoom",
+            "window_list",
+            "browser_tabs",
+            "profile_list",
+            "credential_list",
+            "credential_manage",
+        ):
             return ReviewDecision(verdict="approve", risk_level="low", reason="read_only")
 
         # Check shell / app launch commands
@@ -694,7 +749,7 @@ class SafetyReviewer:
         # Check UI interaction targets (click, type with submit, press Enter,
         # and semantic `ui_action` invoke/set_value, whose text/value/ref
         # target can otherwise bypass the high/medium-stakes gates).
-        if tool_name in ("click", "type", "press", "ui_action"):
+        if tool_name in ("click", "type", "press", "ui_action", "mouse_down", "mouse_up"):
             label = self._resolve_target_label(args)
             if tool_name == "press":
                 keys = str(args.get("keys") or "")

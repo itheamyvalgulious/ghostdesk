@@ -15,7 +15,7 @@ import websockets
 
 from ..text_sanitize import resolved_within
 from . import oauth
-from .config import GhostDeskConfig, SandboxEnvConfig, load_config
+from .config import ENV_NAME_RE, GhostDeskConfig, SandboxEnvConfig, load_config
 from .mcp_format import _scrub_token_text
 from .mcp_tools import (
     PROTOCOL_VERSIONS,
@@ -85,46 +85,96 @@ def _ui_login_html(error_msg: str = "") -> str:
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>GhostDesk Web Desktop Console — 鉴权</title>
+  <title>GhostDesk — 控制台鉴权</title>
   <style>
+    :root {{
+      color-scheme: dark;
+    }}
+    * {{ box-sizing: border-box; }}
     body {{
       margin: 0; min-height: 100vh; display: grid; place-items: center;
-      background: #0b0f17; color: #e2e8f0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      background:
+        radial-gradient(920px 560px at 18% 12%, rgba(10, 132, 255, 0.16), transparent 62%),
+        radial-gradient(760px 520px at 84% 85%, rgba(191, 90, 242, 0.12), transparent 60%),
+        #111114;
+      color: #f5f5f7;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+      -webkit-font-smoothing: antialiased;
     }}
-    .card {{
-      width: min(440px, 92vw); background: #131a27; border: 1px solid #243047;
-      border-radius: 12px; padding: 28px; box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+    .window {{
+      width: min(460px, 92vw);
+      background: rgba(34, 34, 38, 0.78);
+      backdrop-filter: saturate(180%) blur(28px);
+      -webkit-backdrop-filter: saturate(180%) blur(28px);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 16px;
+      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+      overflow: hidden;
     }}
-    h1 {{ margin: 0 0 8px; font-size: 18px; color: #f8fafc; }}
-    p {{ margin: 0 0 16px; font-size: 13px; color: #94a3b8; line-height: 1.6; }}
-    code {{ background: #0b0f17; padding: 2px 6px; border-radius: 4px; color: #38bdf8; }}
+    .titlebar {{
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 12px 16px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      background: rgba(255, 255, 255, 0.03);
+    }}
+    .lights {{ display: flex; gap: 8px; align-items: center; }}
+    .dot {{ width: 12px; height: 12px; border-radius: 50%; }}
+    .dot.r {{ background: #ff5f57; border: 0.5px solid rgba(0,0,0,0.2); }}
+    .dot.y {{ background: #febc2e; border: 0.5px solid rgba(0,0,0,0.2); }}
+    .dot.g {{ background: #28c840; border: 0.5px solid rgba(0,0,0,0.2); }}
+    .titlebar-label {{ font-size: 12.5px; font-weight: 600; color: rgba(245, 245, 247, 0.78); letter-spacing: 0.2px; }}
+    .card {{ padding: 24px 26px 26px; }}
+    h1 {{ margin: 0 0 8px; font-size: 18px; font-weight: 600; letter-spacing: -0.2px; color: #f5f5f7; }}
+    p {{ margin: 0 0 18px; font-size: 13px; color: #a1a1a6; line-height: 1.6; }}
+    code {{
+      background: rgba(255, 255, 255, 0.08);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 2px 6px; border-radius: 6px; color: #64d2ff;
+      font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px;
+    }}
     .err {{
-      background: rgba(239,68,68,0.14); border: 1px solid rgba(239,68,68,0.4);
-      color: #fca5a5; padding: 10px 12px; border-radius: 8px; font-size: 13px; margin-bottom: 14px;
+      background: rgba(255, 69, 58, 0.16); border: 1px solid rgba(255, 69, 58, 0.42);
+      color: #ff9f98; padding: 10px 12px; border-radius: 10px; font-size: 12.5px; margin-bottom: 16px;
     }}
     form {{ display: flex; gap: 8px; }}
     input {{
-      flex: 1; background: #0b0f17; border: 1px solid #2d3b55; border-radius: 8px;
-      padding: 9px 12px; color: #f1f5f9; font-size: 13px; outline: none;
+      flex: 1; background: rgba(0, 0, 0, 0.28);
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 10px;
+      padding: 9px 12px; color: #f5f5f7; font-size: 13px; outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
     }}
-    input:focus {{ border-color: #38bdf8; }}
+    input:focus {{
+      border-color: #0a84ff;
+      box-shadow: 0 0 0 3px rgba(10, 132, 255, 0.30);
+    }}
     button {{
-      background: #0284c7; color: #fff; border: none; border-radius: 8px;
+      background: linear-gradient(180deg, #1b8eff 0%, #0a84ff 100%);
+      color: #fff; border: 1px solid rgba(255, 255, 255, 0.18);
+      border-radius: 10px;
       padding: 9px 16px; font-size: 13px; font-weight: 600; cursor: pointer;
+      box-shadow: 0 2px 8px rgba(10, 132, 255, 0.35);
     }}
-    button:hover {{ background: #0369a1; }}
+    button:hover {{ filter: brightness(1.08); }}
+    button:active {{ transform: scale(0.98); }}
   </style>
 </head>
 <body>
-  <div class="card">
-    <h1>GhostDesk 桌面控制台需鉴权访问</h1>
-    {err_block}
-    <p>请在宿主机终端执行 <code>ghostdesk ui</code> 获取一次性安全入口链接，或在下方粘贴一次性访问令牌：<br>Bootstrap 链接 600 秒内有效，仅用于引导，登录后 session cookie 有效 12 小时。</p>
-    <form method="get" action="/ui">
-      <input type="password" name="token" placeholder="粘贴一次性 Bootstrap Token..." required autofocus>
-      <button type="submit">进入桌面</button>
-    </form>
+  <div class="window">
+    <div class="titlebar">
+      <div class="lights"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>
+      <span class="titlebar-label">GhostDesk Console</span>
+      <span style="width:44px"></span>
+    </div>
+    <div class="card">
+      <h1>桌面控制台需鉴权访问</h1>
+      {err_block}
+      <p>请在宿主机终端执行 <code>ghostdesk ui</code> 获取一次性入口链接，或在下方粘贴访问令牌。<br>Bootstrap 链接 600 秒内有效；登录后 session cookie 有效 12 小时，可在控制台内自由切换环境。</p>
+      <form method="get" action="/ui">
+        <input type="password" name="token" placeholder="粘贴一次性 Bootstrap Token..." required autofocus>
+        <button type="submit">进入桌面</button>
+      </form>
+    </div>
   </div>
 </body>
 </html>"""
@@ -182,11 +232,16 @@ def _evict_reviewer_on_env_delete(
         app.state.reviewers.pop(deleted_env, None)
 
 
-async def _require_ui_env(request: Request) -> SandboxEnvConfig | None:
-    """Reload config off-loop and resolve the authenticated WebUI env."""
+async def _resolve_ui_env(request: Request) -> tuple[SandboxEnvConfig | None, JSONResponse | None]:
+    """Authenticate WebUI session and resolve per-request env (`?env=` / `X-GhostDesk-Env`).
+
+    Security invariant: the session's bound home env MUST still exist in config
+    before any `?env=` override is considered (deleted home env -> 401).
+    """
     if not await _reload_cfg_or_false(request.app):
-        return None
+        return None, _ui_unauthorized()
     c: GhostDeskConfig = request.app.state.cfg
+    session_env: SandboxEnvConfig | None = None
     for tok in (
         request.cookies.get(UI_SESSION_COOKIE, "").strip(),
         request.headers.get("X-GhostDesk-UI-Session", "").strip(),
@@ -196,8 +251,47 @@ async def _require_ui_env(request: Request) -> SandboxEnvConfig | None:
             if sess:
                 env = c.get_env(sess["env"])
                 if env is not None:
-                    return env
-    return None
+                    session_env = env
+                    break
+    if session_env is None:
+        return None, _ui_unauthorized()
+
+    req_env = (
+        request.query_params.get("env")
+        or request.headers.get("X-GhostDesk-Env")
+        or ""
+    ).strip()
+    if not req_env:
+        return session_env, None
+    if not ENV_NAME_RE.fullmatch(req_env):
+        return None, JSONResponse(
+            {"ok": False, "error": "unknown_env", "env": req_env},
+            status_code=404,
+        )
+    target = c.get_env(req_env)
+    if target is None or not target.enabled:
+        return None, JSONResponse(
+            {"ok": False, "error": "unknown_env", "env": req_env},
+            status_code=404,
+        )
+    return target, None
+
+
+async def _require_ui_env(request: Request) -> SandboxEnvConfig | None:
+    """Reload config off-loop and resolve the authenticated WebUI env."""
+    env, _err = await _resolve_ui_env(request)
+    return env
+
+
+def _resolve_ws_target_env(c: GhostDeskConfig, session_env: SandboxEnvConfig, req_env: str) -> SandboxEnvConfig | None:
+    if not req_env:
+        return session_env
+    if not ENV_NAME_RE.fullmatch(req_env):
+        return None
+    target = c.get_env(req_env)
+    if target is None or not target.enabled:
+        return None
+    return target
 
 
 async def _authenticate_ws(websocket: WebSocket) -> SandboxEnvConfig | None:
@@ -205,25 +299,28 @@ async def _authenticate_ws(websocket: WebSocket) -> SandboxEnvConfig | None:
     if not await _reload_cfg_or_false(websocket.app):
         return None
     c: GhostDeskConfig = websocket.app.state.cfg
+    req_env = (websocket.query_params.get("env") or "").strip()
     cookie_tok = (websocket.cookies.get(UI_SESSION_COOKIE) or "").strip()
     if cookie_tok:
         sess = oauth.verify_ui_session(c, cookie_tok)
         if sess:
-            env = c.get_env(sess["env"])
-            if env is not None:
-                return env
+            session_env = c.get_env(sess["env"])
+            if session_env is not None:
+                return _resolve_ws_target_env(c, session_env, req_env)
     q_tok = (websocket.query_params.get("token") or "").strip()
     if q_tok:
         sess = oauth.verify_ui_session(c, q_tok)
         if sess:
-            env = c.get_env(sess["env"])
-            if env is not None:
-                return env
+            session_env = c.get_env(sess["env"])
+            if session_env is not None:
+                return _resolve_ws_target_env(c, session_env, req_env)
         boot_env = oauth.peek_ui_bootstrap_token(c, q_tok)
         if boot_env and c.get_env(boot_env) is not None:
             consumed_env = oauth.consume_ui_bootstrap_token(c, q_tok)
             if consumed_env:
-                return c.get_env(consumed_env)
+                session_env = c.get_env(consumed_env)
+                if session_env is not None:
+                    return _resolve_ws_target_env(c, session_env, req_env)
     return None
 
 

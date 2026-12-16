@@ -64,11 +64,6 @@ async def mcp_post(request: Request) -> Response:
         if not bound_env_exempt:
             return _gw._mcp_unauthorized(request, "invalid_token")
 
-    env = c.get_env(env_name)
-    if env is None or not env.enabled:
-        if not bound_env_exempt:
-            return _gw._mcp_unauthorized(request, "invalid_token")
-
     if msg_peek is parse_failed:
         return JSONResponse(
             {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}},
@@ -88,6 +83,7 @@ async def mcp_post(request: Request) -> Response:
             reviewer,
             daemon_client=daemon_client,
             client_id=client_id,
+            reviewer_for_env=lambda target_env: _gw._get_reviewer(request.app, target_env),
         )
         _gw._evict_reviewer_on_env_delete(request.app, item, resp)
         params = item.get("params") if isinstance(item.get("params"), dict) else {}

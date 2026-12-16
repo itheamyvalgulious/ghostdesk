@@ -765,11 +765,20 @@ def diff_native_elements(
 
 
 def normalize_verify_mode(op_name: str | None, verify: Any = None) -> str:
-    """Resolve per-step verify mode; hover/scroll default to light (pure)."""
+    """Resolve per-step verify mode; hover/scroll and hold/move primitives default to light (pure)."""
     v = str(verify or "").strip().lower()
     if v in ("full", "light", "none"):
         return v
-    if str(op_name or "").strip().lower() in ("hover", "scroll", "scroll_to", "ui_action"):
+    if str(op_name or "").strip().lower() in (
+        "hover",
+        "scroll",
+        "scroll_to",
+        "ui_action",
+        "mouse_down",
+        "mouse_move",
+        "key_down",
+        "key_up",
+    ):
         return "light"
     return "full"
 

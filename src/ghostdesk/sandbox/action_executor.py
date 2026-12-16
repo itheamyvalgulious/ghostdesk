@@ -1000,12 +1000,33 @@ class ActionExecutor:
                     keys = str(args.get("keys") or "")
                     if not keys:
                         raise HTTPException(status_code=400, detail="press requires non-empty 'keys'")
-                    resolved_meta = {"keys": keys}
-                    act_detail = await self.daemon.input_client.press(
-                        keys=keys,
-                        hold_ms=args.get("hold_ms"),
-                        cadence=cadence,
-                    )
+                    key_state = str(args.get("state") or "tap").strip().lower()
+                    resolved_meta = {"keys": keys, "state": key_state}
+                    if key_state == "tap":
+                        act_detail = await self.daemon.input_client.press(
+                            keys=keys,
+                            hold_ms=args.get("hold_ms"),
+                            cadence=cadence,
+                        )
+                    elif key_state == "down":
+                        act_detail = await self.daemon.input_client.key_down(keys=keys, cadence=cadence)
+                    elif key_state == "up":
+                        act_detail = await self.daemon.input_client.key_up(keys=keys, cadence=cadence)
+                    else:
+                        raise HTTPException(
+                            status_code=400,
+                            detail=f"press state must be 'tap', 'down', or 'up', got {key_state!r}",
+                        )
+
+                elif op_name in ("key_down", "key_up"):
+                    keys = str(args.get("keys") or "")
+                    if not keys:
+                        raise HTTPException(status_code=400, detail=f"{op_name} requires non-empty 'keys'")
+                    resolved_meta = {"keys": keys, "state": "down" if op_name == "key_down" else "up"}
+                    if op_name == "key_down":
+                        act_detail = await self.daemon.input_client.key_down(keys=keys, cadence=cadence)
+                    else:
+                        act_detail = await self.daemon.input_client.key_up(keys=keys, cadence=cadence)
 
                 elif op_name == "scroll":
                     act_detail, resolved_meta = await self.daemon._get_scroll_engine().execute_scroll(
@@ -1061,6 +1082,141 @@ class ActionExecutor:
                         hold_ms=int(args.get("hold_ms") or 80),
                         cadence=cadence,
                     )
+
+                elif op_name == "mouse_down":
+                    btn = str(args.get("button") or "left").strip().lower()
+                    if btn not in ("left", "right", "middle"):
+                        raise HTTPException(status_code=400, detail=f"mouse_down invalid button {btn!r}")
+                    bbox, xy, el = await self.daemon._resolve_target(
+                        ref=args.get("ref"),
+                        text=args.get("text"),
+                        x=args.get("x"),
+                        y=args.get("y"),
+                        coord_space=str(args.get("coord_space") or "screen"),
+                        snapshot_id=args.get("snapshot_id"),
+                        cadence=cadence,
+                        role=args.get("role"),
+                        index=int(args.get("index") or 0),
+                        near_text=args.get("near_text"),
+                    )
+                    resolved_meta = {
+                        "ref": el.ref if el else args.get("ref"),
+                        "bbox_screen": bbox,
+                        "xy": list(xy) if xy else None,
+                        "button": btn,
+                    }
+                    act_detail = await self.daemon.input_client.mouse_down(
+                        bbox_screen=bbox,
+                        x=xy[0] if xy else None,
+                        y=xy[1] if xy else None,
+                        button=btn,
+                        modifiers=list(args.get("modifiers") or []),
+                        exact=bool(args.get("exact", False)),
+                        cadence=cadence,
+                    )
+
+                elif op_name == "mouse_up":
+                    btn = str(args.get("button") or "left").strip().lower()
+                    if btn not in ("left", "right", "middle", "all"):
+                        raise HTTPException(status_code=400, detail=f"mouse_up invalid button {btn!r}")
+                    space = str(args.get("coord_space") or "screen").strip().lower()
+                    bbox, xy, el = await self.daemon._resolve_target(
+                        ref=args.get("ref"),
+                        text=args.get("text"),
+                        x=args.get("x"),
+                        y=args.get("y"),
+                        coord_space=space,
+                        snapshot_id=args.get("snapshot_id"),
+                        cadence=cadence,
+                        role=args.get("role"),
+                        index=int(args.get("index") or 0),
+                        near_text=args.get("near_text"),
+                    )
+                    dx_val = args.get("dx")
+                    dy_val = args.get("dy")
+                    if bbox is None and xy is None and (dx_val is not None or dy_val is not None):
+                        dx_f = float(dx_val or 0.0)
+                        dy_f = float(dy_val or 0.0)
+                        if space in ("norm1000", "norm", "normalized", "permille"):
+                            dx_f = dx_f / 1000.0 * float(self.daemon.coords.screen_w)
+                            dy_f = dy_f / 1000.0 * float(self.daemon.coords.screen_h)
+                        elif space in ("auto", "vlm", "screenshot") and self.daemon.last_screenshot_scale_size:
+                            sw_s, sh_s = self.daemon.last_screenshot_scale_size
+                            if sw_s > 0 and sh_s > 0:
+                                dx_f = dx_f * (float(self.daemon.coords.screen_w) / float(sw_s))
+                                dy_f = dy_f * (float(self.daemon.coords.screen_h) / float(sh_s))
+                    else:
+                        dx_f = float(dx_val) if dx_val is not None else None
+                        dy_f = float(dy_val) if dy_val is not None else None
+                    resolved_meta = {
+                        "ref": el.ref if el else args.get("ref"),
+                        "bbox_screen": bbox,
+                        "xy": list(xy) if xy else None,
+                        "dx": dx_f,
+                        "dy": dy_f,
+                        "button": btn,
+                    }
+                    act_detail = await self.daemon.input_client.mouse_up(
+                        bbox_screen=bbox,
+                        x=xy[0] if xy else None,
+                        y=xy[1] if xy else None,
+                        dx=dx_f,
+                        dy=dy_f,
+                        button=btn,
+                        exact=args.get("exact"),
+                        cadence=cadence,
+                    )
+
+                elif op_name == "mouse_move":
+                    space = str(args.get("coord_space") or "screen").strip().lower()
+                    bbox, xy, el = await self.daemon._resolve_target(
+                        ref=args.get("ref"),
+                        text=args.get("text"),
+                        x=args.get("x"),
+                        y=args.get("y"),
+                        coord_space=space,
+                        snapshot_id=args.get("snapshot_id"),
+                        cadence=cadence,
+                        role=args.get("role"),
+                        index=int(args.get("index") or 0),
+                        near_text=args.get("near_text"),
+                    )
+                    dx_val = args.get("dx")
+                    dy_val = args.get("dy")
+                    dx_f: float | None = None
+                    dy_f: float | None = None
+                    if bbox is None and xy is None:
+                        if dx_val is None and dy_val is None:
+                            raise HTTPException(
+                                status_code=400,
+                                detail="mouse_move requires ref, text, (x, y), or (dx, dy)",
+                            )
+                        dx_f = float(dx_val or 0.0)
+                        dy_f = float(dy_val or 0.0)
+                        if space in ("norm1000", "norm", "normalized", "permille"):
+                            dx_f = dx_f / 1000.0 * float(self.daemon.coords.screen_w)
+                            dy_f = dy_f / 1000.0 * float(self.daemon.coords.screen_h)
+                        elif space in ("auto", "vlm", "screenshot") and self.daemon.last_screenshot_scale_size:
+                            sw_s, sh_s = self.daemon.last_screenshot_scale_size
+                            if sw_s > 0 and sh_s > 0:
+                                dx_f = dx_f * (float(self.daemon.coords.screen_w) / float(sw_s))
+                                dy_f = dy_f * (float(self.daemon.coords.screen_h) / float(sh_s))
+                    resolved_meta = {
+                        "ref": el.ref if el else args.get("ref"),
+                        "bbox_screen": bbox,
+                        "xy": list(xy) if xy else None,
+                        "dx": dx_f,
+                        "dy": dy_f,
+                    }
+                    act_detail = await self.daemon.input_client.mouse_move(
+                        bbox_screen=bbox,
+                        x=xy[0] if xy else None,
+                        y=xy[1] if xy else None,
+                        dx=dx_f,
+                        dy=dy_f,
+                        exact=args.get("exact"),
+                        cadence=cadence,
+                    )
                 else:
                     raise HTTPException(status_code=400, detail=f"Unknown action op {op_name!r}")
 
@@ -1085,7 +1241,19 @@ class ActionExecutor:
                 )
                 raise
 
-            marked_stale = op_name in ("click", "type", "press", "drag", "scroll", "scroll_to")
+            held_after = bool(getattr(self.daemon.input_client, "held_buttons", None))
+            marked_stale = op_name in (
+                "click",
+                "type",
+                "press",
+                "drag",
+                "scroll",
+                "scroll_to",
+                "mouse_down",
+                "mouse_up",
+                "key_down",
+                "key_up",
+            ) or (op_name == "mouse_move" and held_after)
             if marked_stale:
                 self.daemon._mark_snapshot_stale(op_name)
 
@@ -1108,10 +1276,11 @@ class ActionExecutor:
                 )
                 after_png = pre_state.raw_png if pre_state is not None else None
             else:
+                expect_chg = op_name != "hover" and not (op_name == "mouse_move" and not held_after)
                 verify_res, after_png = await self.daemon.verify_engine.verify_post_action(
                     pre_state,
                     post_context_fn=lambda vm=verify_mode: self.daemon._post_verify_context(pre_state, mode=vm),
-                    expect_change=(op_name != "hover"),
+                    expect_change=expect_chg,
                 )
             if after_png:
                 self.daemon.last_screenshot_bytes = after_png
@@ -1234,7 +1403,10 @@ class ActionExecutor:
             locked_out.update({"executed": 0, "verify_mode": batch_verify, "results": []})
             return locked_out
 
-        supported = ("click", "type", "press", "scroll", "scroll_to", "drag", "hover")
+        supported = (
+            "click", "type", "press", "scroll", "scroll_to", "drag", "hover",
+            "mouse_down", "mouse_up", "mouse_move", "key_down", "key_up",
+        )
         pre_batch_state = None
         batch_verify_capture_failed = False
         batch_verify_capture_error = ""
@@ -1424,7 +1596,10 @@ class ActionExecutor:
                 else:
                     res = await self.daemon.execute_action(op, step_payload)
                 results.append({"step": idx, "action": op, **res})
-                if res.get("ok") and op in ("click", "type", "press", "drag", "scroll", "scroll_to"):
+                if res.get("ok") and op in (
+                    "click", "type", "press", "drag", "scroll", "scroll_to",
+                    "mouse_down", "mouse_up", "mouse_move", "key_down", "key_up",
+                ):
                     self.daemon._mark_snapshot_stale(op)
                 if res.get("status") == "needs_human" or res.get("needs_human"):
                     batch_step_needs_human = True

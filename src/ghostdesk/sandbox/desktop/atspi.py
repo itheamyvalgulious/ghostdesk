@@ -30,6 +30,11 @@ from typing import Any
 
 from ghostdesk.models import ElementSource, UIElement
 from ghostdesk.proc_utils import await_proc_wait, proc_kill, reap_after_cancel
+from ghostdesk.sandbox.subproc_log import (
+    close_subprocess_log,
+    open_subprocess_log,
+    tail_subprocess_log,
+)
 from ghostdesk.sandbox.desktop.app_launcher import (
     KNOWN_QT_APPS,
     DesktopAppLauncher,
@@ -301,12 +306,13 @@ class AtspiCollector:
             # Exited but not yet reaped by us: reclaim before dropping the ref.
             await self._reap_worker(self._proc)
             self._proc = None
+        log_fp, _ = open_subprocess_log("atspi-worker")
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *self._spawn_cmd(),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=log_fp,
                 env=self._worker_env(),
                 limit=WORKER_STREAM_LIMIT_BYTES,
             )
@@ -314,6 +320,8 @@ class AtspiCollector:
             logger.debug("Failed to spawn resident AT-SPI worker: %s", exc)
             self._proc = None
             return None
+        finally:
+            close_subprocess_log(log_fp)
         return self._proc
 
     async def _kill_worker(self) -> None:
@@ -681,12 +689,13 @@ class AtspiCollector:
         timed_out = False
         bad_line_count = 0
         bad_line_preview = ""
+        log_fp, _ = open_subprocess_log("atspi-oneshot")
         try:
             proc = await asyncio.create_subprocess_exec(
                 *[str(c) for c in cmd],
                 stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=log_fp,
                 env=self._worker_env(),
                 limit=WORKER_STREAM_LIMIT_BYTES,
             )
@@ -698,6 +707,8 @@ class AtspiCollector:
             logger.debug("Failed to spawn AT-SPI one-shot worker: %s", exc)
             result["spawn_error"] = f"{type(exc).__name__}: {exc}"
             return result
+        finally:
+            close_subprocess_log(log_fp)
         result["pid"] = getattr(proc, "pid", None)
         # (R23) Register the freshly spawned one-shot child BEFORE any
         # reading happens (the daemon subreaper may scan the set the
@@ -793,6 +804,12 @@ class AtspiCollector:
                 else None
             )
             result["returncode"] = getattr(proc, "returncode", None)
+            if result["returncode"] not in (0, None) and not timed_out:
+                logger.warning(
+                    "AT-SPI one-shot worker exited rc=%s: %s",
+                    result["returncode"],
+                    tail_subprocess_log("atspi-oneshot", max_bytes=1024),
+                )
             return result
         finally:
             # (R23) Unregister on EVERY exit (incl. cancellation re-raise

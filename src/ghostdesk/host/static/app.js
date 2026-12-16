@@ -1,20 +1,33 @@
-/* GhostDesk Zero-Build Web Desktop Console (ES Module + noVNC RFB) */
+/* GhostDesk Zero-Build Web Desktop Console (ES Module + noVNC RFB + Per-Tab Env Switcher) */
 
 import RFB from './vendor/novnc/core/rfb.js';
 
-// Strip consumed one-time `?token=` from browser URL bar so reload uses HttpOnly cookie
-if (window.location.search.includes('token=')) {
+function resolveInitialEnv() {
+  const params = new URLSearchParams(window.location.search);
+  const qEnv = (params.get('env') || '').trim();
+  const metaEl = document.querySelector('meta[name="ghostdesk-env"]');
+  const metaEnv = metaEl ? (metaEl.getAttribute('content') || '').trim() : '';
+  return qEnv || metaEnv || '';
+}
+
+function syncUrlEnv(envName) {
   const url = new URL(window.location.href);
   url.searchParams.delete('token');
+  if (envName) {
+    url.searchParams.set('env', envName);
+  }
   const clean = url.pathname + (url.search ? url.search : '');
   window.history.replaceState({}, document.title, clean);
 }
 
+const initialEnv = resolveInitialEnv();
+syncUrlEnv(initialEnv);
+
 const SOURCE_COLORS = {
-  cdp_ax: '#38bdf8',
-  atspi: '#a78bfa',
-  ocr: '#fbbf24',
-  vision: '#34d399',
+  cdp_ax: '#64d2ff',
+  atspi: '#bf5af2',
+  ocr: '#ff9f0a',
+  vision: '#30d158',
 };
 
 const MODE_LABELS = {
@@ -25,6 +38,9 @@ const MODE_LABELS = {
 };
 
 const state = {
+  activeEnv: initialEnv || 'default',
+  environments: [],
+  envSwitchEpoch: 0,
   rfb: null,
   vncConnected: false,
   controlMode: 'standalone',
@@ -35,12 +51,20 @@ const state = {
   trajectory: [],
   eventsWs: null,
   reconnectTimer: null,
+  eventsReconnectTimer: null,
 };
 
 // DOM References
 const elTopbar = document.getElementById('topbar');
 const elBtnCollapse = document.getElementById('btn-collapse-bar');
+const elBtnTlCollapse = document.getElementById('btn-tl-collapse');
+const elBtnTlFullscreen = document.getElementById('btn-tl-fullscreen');
 const elBtnExpand = document.getElementById('btn-expand-bar');
+const elExpandEnvLabel = document.getElementById('expand-env-label');
+const elEnvDot = document.getElementById('env-dot');
+const elSelectEnv = document.getElementById('select-env');
+const elBtnEnvNewTab = document.getElementById('btn-env-new-tab');
+const elGpuBadge = document.getElementById('gpu-badge');
 const elConnDot = document.getElementById('vnc-conn-dot');
 const elStatusBadge = document.getElementById('status-badge');
 const elStatusText = document.getElementById('status-text');
@@ -63,6 +87,7 @@ const elBtnClipboard = document.getElementById('btn-clipboard');
 const elSelectResolution = document.getElementById('select-resolution');
 const elBtnScreenshot = document.getElementById('btn-screenshot');
 const elBtnFiles = document.getElementById('btn-files');
+const elBtnCredentials = document.getElementById('btn-credentials');
 const elBtnTraces = document.getElementById('btn-traces');
 
 const elStage = document.getElementById('stage-container');
@@ -77,6 +102,7 @@ const elToast = document.getElementById('toast');
 const elClipPopover = document.getElementById('clipboard-popover');
 const elClipTextarea = document.getElementById('clipboard-textarea');
 const elDrawerFiles = document.getElementById('drawer-files');
+const elDrawerCredentials = document.getElementById('drawer-credentials');
 const elDrawerTraces = document.getElementById('drawer-traces');
 
 let toastTimer = null;
@@ -87,13 +113,24 @@ function showToast(msg, durationMs = 2600) {
   toastTimer = setTimeout(() => elToast.classList.add('hidden'), durationMs);
 }
 
+function withEnv(path) {
+  if (!state.activeEnv) return path;
+  const sep = path.includes('?') ? '&' : '?';
+  return `${path}${sep}env=${encodeURIComponent(state.activeEnv)}`;
+}
+
 async function apiFetch(path, options = {}) {
+  const headers = {
+    'Content-Type': 'application/json',
+    ...(state.activeEnv ? { 'X-GhostDesk-Env': state.activeEnv } : {}),
+    ...(options.headers || {}),
+  };
   const opts = {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(options.headers || {}) },
     ...options,
+    headers,
   };
-  const resp = await fetch(path, opts);
+  const resp = await fetch(withEnv(path), opts);
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok || (data && data.ok === false)) {
     throw new Error(data.error || data.error_code || data.reason || `HTTP ${resp.status}`);
@@ -103,8 +140,199 @@ async function apiFetch(path, options = {}) {
 
 function wsUrl(pathname) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  return `${proto}//${window.location.host}${pathname}`;
+  return `${proto}//${window.location.host}${withEnv(pathname)}`;
 }
+
+/* ------------------------------------------------------------------
+ * 0. Per-Tab Environment Switcher & GPU Badge
+ * ------------------------------------------------------------------ */
+
+function updateTabEnvMetadata(envName) {
+  state.activeEnv = envName || 'default';
+  syncUrlEnv(state.activeEnv);
+  document.title = `GhostDesk — ${state.activeEnv}`;
+  if (elExpandEnvLabel) {
+    elExpandEnvLabel.textContent = state.activeEnv;
+  }
+}
+
+function updateGpuBadge(gpuInfo, gpuMode = '') {
+  if (!elGpuBadge) return;
+  const g = gpuInfo && typeof gpuInfo === 'object' ? gpuInfo : {};
+  const mode = String(g.gpu_mode || gpuMode || '').toLowerCase();
+  const renderer = String(g.gl_renderer || '').trim();
+  const driver = String(g.drm_driver || '').trim();
+  const dev = String(g.drm_device || '').trim();
+  const fds = g.sway_dri_fds;
+
+  if (mode === 'cpu') {
+    elGpuBadge.className = 'gpu-pill cpu';
+    elGpuBadge.textContent = 'CPU (pixman)';
+    elGpuBadge.title = '当前环境显式配置为 CPU 软件渲染 (GPU_MODE=cpu)';
+    return;
+  }
+  if (g.verified && g.hardware_gpu) {
+    elGpuBadge.className = 'gpu-pill hw';
+    const shortLabel = mode === 'nvidia' ? 'NVIDIA GPU' : mode === 'wsl2' ? 'WSL2 GPU' : 'Intel GPU';
+    elGpuBadge.textContent = shortLabel;
+    elGpuBadge.title = [
+      `渲染器: ${renderer || shortLabel}`,
+      driver ? `DRM驱动: ${driver}` : '',
+      dev ? `设备: ${dev}` : '',
+      Number.isFinite(fds) ? `Sway DRI FD: ${fds}` : '',
+    ].filter(Boolean).join(' | ');
+    return;
+  }
+  if (g.error || g.software_renderer) {
+    elGpuBadge.className = 'gpu-pill err';
+    elGpuBadge.textContent = 'GPU 异常';
+    elGpuBadge.title = g.error || `检测到软件渲染回退: ${renderer}`;
+    return;
+  }
+  elGpuBadge.className = 'gpu-pill unknown';
+  elGpuBadge.textContent = mode ? `${mode.toUpperCase()} GPU` : 'GPU —';
+  elGpuBadge.title = renderer || '等待容器 GPU 状态上报';
+}
+
+function renderEnvSelector() {
+  if (!elSelectEnv) return;
+  const list = Array.isArray(state.environments) && state.environments.length
+    ? state.environments
+    : [{ name: state.activeEnv, daemon_online: false }];
+
+  const seen = new Set();
+  elSelectEnv.replaceChildren();
+  for (const item of list) {
+    if (!item || !item.name || seen.has(item.name)) continue;
+    seen.add(item.name);
+    const opt = document.createElement('option');
+    opt.value = item.name;
+    const dot = item.daemon_online ? '●' : '○';
+    opt.textContent = `${dot} ${item.name}`;
+    opt.title = item.daemon_online
+      ? `${item.name} (在线 | ${item.gpu_mode || 'gpu'} | ${item.resolution || ''})`
+      : `${item.name} (离线)`;
+    elSelectEnv.appendChild(opt);
+  }
+  if (!seen.has(state.activeEnv)) {
+    const opt = document.createElement('option');
+    opt.value = state.activeEnv;
+    opt.textContent = `○ ${state.activeEnv}`;
+    elSelectEnv.appendChild(opt);
+  }
+  elSelectEnv.value = state.activeEnv;
+
+  const activeObj = list.find((e) => e.name === state.activeEnv);
+  if (elEnvDot) {
+    elEnvDot.className = `env-dot ${activeObj && activeObj.daemon_online ? 'online' : 'offline'}`;
+    elEnvDot.title = activeObj && activeObj.daemon_online
+      ? `环境 ${state.activeEnv} 在线 (daemon:${activeObj.daemon_port || ''} vnc:${activeObj.vnc_port || ''})`
+      : `环境 ${state.activeEnv} 当前离线或未启动`;
+  }
+  if (activeObj) {
+    updateGpuBadge(activeObj.gpu, activeObj.gpu_mode);
+  }
+}
+
+async function refreshEnvs() {
+  try {
+    const data = await apiFetch('/api/ui/envs');
+    if (Array.isArray(data.environments)) {
+      state.environments = data.environments;
+    }
+    if (data.active_env && !state.activeEnv) {
+      updateTabEnvMetadata(data.active_env);
+    }
+    renderEnvSelector();
+  } catch (_) {
+    renderEnvSelector();
+  }
+}
+
+async function loadActiveEnvState(epoch) {
+  try {
+    const st = await apiFetch('/api/ui/state');
+    if (epoch !== state.envSwitchEpoch) return;
+    if (st.env) {
+      updateTabEnvMetadata(st.env);
+    }
+    applyControlMode(st.control_mode || 'standalone', st.needs_human_reason || '');
+    if (Array.isArray(st.screen_size) && st.screen_size.length === 2) {
+      state.screenSize = st.screen_size;
+      const res = `${st.screen_size[0]}x${st.screen_size[1]}`;
+      if ([...elSelectResolution.options].some((o) => o.value === res)) {
+        elSelectResolution.value = res;
+      }
+    }
+    updateGpuBadge(st.gpu, st.gpu_mode);
+    if (elEnvDot) {
+      elEnvDot.className = `env-dot ${st.daemon_online ? 'online' : 'offline'}`;
+    }
+  } catch (_) {
+    if (epoch !== state.envSwitchEpoch) return;
+    applyControlMode('standalone');
+  }
+}
+
+async function switchEnv(nextEnv) {
+  const cleaned = String(nextEnv || '').trim();
+  if (!cleaned || cleaned === state.activeEnv) return;
+
+  state.envSwitchEpoch += 1;
+  const epoch = state.envSwitchEpoch;
+
+  clearTimeout(state.reconnectTimer);
+  clearTimeout(state.eventsReconnectTimer);
+  state.vncConnected = false;
+
+  if (state.rfb) {
+    try { state.rfb.disconnect(); } catch (_) {}
+    state.rfb = null;
+  }
+  if (state.eventsWs) {
+    try { state.eventsWs.close(); } catch (_) {}
+    state.eventsWs = null;
+  }
+
+  state.elements = [];
+  state.trajectory = [];
+  elOverlayBoxes.replaceChildren();
+  elOverlayTraj.replaceChildren();
+  if (elTraceVideo) {
+    elTraceVideo.pause?.();
+    elTraceVideo.removeAttribute('src');
+    elTraceVideo.load?.();
+  }
+
+  updateTabEnvMetadata(cleaned);
+  renderEnvSelector();
+
+  await loadActiveEnvState(epoch);
+  if (epoch !== state.envSwitchEpoch) return;
+
+  connectVnc(epoch);
+  connectEventsWs(epoch);
+  refreshEnvs();
+
+  if (!elDrawerFiles.classList.contains('hidden')) {
+    refreshFiles();
+  }
+  if (!elDrawerTraces.classList.contains('hidden')) {
+    refreshTraces();
+  }
+  showToast(`已切换当前标签页至环境：${cleaned}`);
+}
+
+elSelectEnv.addEventListener('change', () => {
+  switchEnv(elSelectEnv.value);
+});
+elSelectEnv.addEventListener('focus', () => {
+  refreshEnvs();
+});
+elBtnEnvNewTab.addEventListener('click', () => {
+  const targetUrl = `/ui?env=${encodeURIComponent(state.activeEnv)}`;
+  window.open(targetUrl, '_blank', 'noopener');
+});
 
 /* ------------------------------------------------------------------
  * 1. ActionLock Three-State / HITL Mode Enforcement & RFB.viewOnly
@@ -157,7 +385,6 @@ async function switchControlMode(targetMode, reason = '') {
     applyControlMode(res.control_mode || targetMode, reason);
     showToast(`已切换至：${MODE_LABELS[res.control_mode || targetMode]}`);
   } catch (err) {
-    // Still apply local viewOnly fallback if daemon is offline
     applyControlMode(targetMode, reason);
     showToast(`控制权本地切换 (${err.message})`);
   }
@@ -167,13 +394,14 @@ async function switchControlMode(targetMode, reason = '') {
  * 2. noVNC RFB Connection (`scaleViewport=true`, `resizeSession=false`)
  * ------------------------------------------------------------------ */
 
-function connectVnc() {
+function connectVnc(epoch = state.envSwitchEpoch) {
+  if (epoch !== state.envSwitchEpoch) return;
   if (state.rfb) {
     try { state.rfb.disconnect(); } catch (_) {}
     state.rfb = null;
   }
   elConnDot.className = 'conn-dot connecting';
-  elConnDot.title = '正在连接桌面 VNC...';
+  elConnDot.title = `正在连接 ${state.activeEnv} VNC...`;
 
   try {
     const rfb = new RFB(elVncScreen, wsUrl('/ws/vnc'), {
@@ -187,9 +415,13 @@ function connectVnc() {
     rfb.viewOnly = state.controlMode === 'ai_auto';
 
     rfb.addEventListener('connect', () => {
+      if (epoch !== state.envSwitchEpoch) {
+        try { rfb.disconnect(); } catch (_) {}
+        return;
+      }
       state.vncConnected = true;
       elConnDot.className = 'conn-dot online';
-      elConnDot.title = '桌面 VNC 已连接';
+      elConnDot.title = `${state.activeEnv} VNC 已连接`;
       rfb.scaleViewport = true;
       rfb.resizeSession = false;
       rfb.viewOnly = state.controlMode === 'ai_auto';
@@ -198,19 +430,21 @@ function connectVnc() {
     });
 
     rfb.addEventListener('disconnect', () => {
+      if (epoch !== state.envSwitchEpoch) return;
       state.vncConnected = false;
       elConnDot.className = 'conn-dot offline';
-      elConnDot.title = '桌面 VNC 已断开，3秒后重连...';
+      elConnDot.title = `${state.activeEnv} VNC 已断开，3秒后重连...`;
       clearTimeout(state.reconnectTimer);
-      state.reconnectTimer = setTimeout(connectVnc, 3000);
+      state.reconnectTimer = setTimeout(() => connectVnc(epoch), 3000);
     });
 
     state.rfb = rfb;
     observeCanvasGeometry();
   } catch (err) {
+    if (epoch !== state.envSwitchEpoch) return;
     elConnDot.className = 'conn-dot offline';
     clearTimeout(state.reconnectTimer);
-    state.reconnectTimer = setTimeout(connectVnc, 4000);
+    state.reconnectTimer = setTimeout(() => connectVnc(epoch), 4000);
   }
 }
 
@@ -265,7 +499,7 @@ function renderOverlay() {
     if (w <= 0 || h <= 0) continue;
 
     const src = elem.source || 'cdp_ax';
-    const color = SOURCE_COLORS[src] || '#38bdf8';
+    const color = SOURCE_COLORS[src] || '#64d2ff';
 
     const g = document.createElementNS(NS, 'g');
 
@@ -288,17 +522,17 @@ function renderOverlay() {
     tagBg.setAttribute('y', String(tagY));
     tagBg.setAttribute('width', String(tagW));
     tagBg.setAttribute('height', '18');
-    tagBg.setAttribute('rx', '3');
+    tagBg.setAttribute('rx', '4');
     tagBg.setAttribute('fill', color);
     tagBg.setAttribute('fill-opacity', '0.92');
 
     const text = document.createElementNS(NS, 'text');
     text.setAttribute('x', String(x + 4));
     text.setAttribute('y', String(tagY + 13));
-    text.setAttribute('fill', '#090d14');
+    text.setAttribute('fill', '#0a0a0d');
     text.setAttribute('font-size', '11');
     text.setAttribute('font-weight', '700');
-    text.setAttribute('font-family', 'ui-monospace, monospace');
+    text.setAttribute('font-family', 'ui-monospace, "SF Mono", monospace');
     text.textContent = labelStr.slice(0, 28);
 
     g.appendChild(rect);
@@ -322,7 +556,7 @@ function renderTrajectory() {
   const poly = document.createElementNS(NS, 'polyline');
   poly.setAttribute('points', pts);
   poly.setAttribute('fill', 'none');
-  poly.setAttribute('stroke', '#f43f5e');
+  poly.setAttribute('stroke', '#ff375f');
   poly.setAttribute('stroke-width', '2.5');
   poly.setAttribute('stroke-linecap', 'round');
   poly.setAttribute('stroke-linejoin', 'round');
@@ -336,7 +570,7 @@ function renderTrajectory() {
   dot.setAttribute('cx', String(lx));
   dot.setAttribute('cy', String(ly));
   dot.setAttribute('r', '6');
-  dot.setAttribute('fill', '#f43f5e');
+  dot.setAttribute('fill', '#ff375f');
   dot.setAttribute('stroke', '#ffffff');
   dot.setAttribute('stroke-width', '2');
 
@@ -365,7 +599,8 @@ async function fetchOverlaySnapshot() {
  * 4. Real-Time Events Stream (`/ws/events`)
  * ------------------------------------------------------------------ */
 
-function connectEventsWs() {
+function connectEventsWs(epoch = state.envSwitchEpoch) {
+  if (epoch !== state.envSwitchEpoch) return;
   if (state.eventsWs) {
     try { state.eventsWs.close(); } catch (_) {}
   }
@@ -373,6 +608,7 @@ function connectEventsWs() {
   state.eventsWs = ws;
 
   ws.addEventListener('message', (ev) => {
+    if (epoch !== state.envSwitchEpoch) return;
     let msg;
     try {
       msg = JSON.parse(ev.data);
@@ -380,7 +616,11 @@ function connectEventsWs() {
       return;
     }
     const type = msg.type || '';
-    if (type === 'state_changed' || type === 'needs_human') {
+    if (type === 'gateway_connected') {
+      if (elEnvDot) elEnvDot.className = 'env-dot online';
+    } else if (type === 'daemon_status') {
+      if (elEnvDot) elEnvDot.className = `env-dot ${msg.daemon_online ? 'online' : 'offline'}`;
+    } else if (type === 'state_changed' || type === 'needs_human') {
       applyControlMode(
         msg.control_mode || (type === 'needs_human' ? 'needs_human' : state.controlMode),
         msg.reason || msg.needs_human_reason || ''
@@ -408,31 +648,46 @@ function connectEventsWs() {
   });
 
   ws.addEventListener('close', (ev) => {
+    if (epoch !== state.envSwitchEpoch) return;
     if (ev && ev.code === 4401) {
       elConnDot.className = 'conn-dot offline';
       elConnDot.title = '桌面控制台鉴权已失效，请重新运行 ghostdesk ui 登录';
       showToast('会话鉴权已失效（4401），请刷新并使用 ghostdesk ui 重新登录', 6000);
       return;
     }
-    setTimeout(connectEventsWs, 3500);
+    clearTimeout(state.eventsReconnectTimer);
+    state.eventsReconnectTimer = setTimeout(() => connectEventsWs(epoch), 3500);
   });
 }
 
 /* ------------------------------------------------------------------
- * 5. Toolbar Actions (Chinese Direct Input, Clipboard, Chrome, Files, Traces)
+ * 5. Toolbar Actions (Window Chrome, Chinese Direct Input, Clipboard, Chrome, Files, Traces)
  * ------------------------------------------------------------------ */
 
-elBtnCollapse.addEventListener('click', () => {
+function collapseTopbar() {
   elTopbar.classList.add('hidden');
   elBtnExpand.classList.remove('hidden');
   setTimeout(syncOverlayGeometry, 50);
-});
-
-elBtnExpand.addEventListener('click', () => {
+}
+function expandTopbar() {
   elTopbar.classList.remove('hidden');
   elBtnExpand.classList.add('hidden');
   setTimeout(syncOverlayGeometry, 50);
-});
+}
+
+elBtnCollapse.addEventListener('click', collapseTopbar);
+if (elBtnTlCollapse) elBtnTlCollapse.addEventListener('click', collapseTopbar);
+elBtnExpand.addEventListener('click', expandTopbar);
+
+if (elBtnTlFullscreen) {
+  elBtnTlFullscreen.addEventListener('click', () => {
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  });
+}
 
 elBtnTakeover.addEventListener('click', () => {
   if (state.controlMode === 'human_takeover' || state.controlMode === 'needs_human') {
@@ -465,9 +720,6 @@ elChineseForm.addEventListener('submit', async (ev) => {
         strategy: 'auto',
       }),
     });
-    // Business-field check on top of apiFetch's HTTP-ok check: a 200
-    // carrying ok:false / needs_human (lock period) must not clear the
-    // input box or claim success -- keep the text for a retry.
     if (!res || res.ok === false || res.needs_human === true || res.error_code === 'needs_human' || res.error_code === 'desktop_locked') {
       throw new Error(
         (res && (res.error || res.error_code)) || '中文输入未注入；接管期间请用 noVNC 键盘直接输入'
@@ -476,8 +728,6 @@ elChineseForm.addEventListener('submit', async (ev) => {
     elChineseInput.value = '';
     showToast('中文已无损注入当前焦点控件');
   } catch (err) {
-    // Failure (incl. needs_human during takeover): do NOT clear the
-    // input box; surface the guidance so the user can type via noVNC.
     showToast(`中文输入失败: ${err.message}`);
   }
 });
@@ -574,7 +824,6 @@ elSelectResolution.addEventListener('change', async () => {
       method: 'POST',
       body: JSON.stringify({ resolution }),
     });
-    // Business-field check: a 200 with ok:false is still a failure.
     if (!res || res.ok === false) {
       throw new Error((res && (res.error || res.error_code)) || '分辨率切换未生效');
     }
@@ -583,7 +832,6 @@ elSelectResolution.addEventListener('change', async () => {
     setTimeout(syncOverlayGeometry, 250);
     showToast(`容器物理分辨率已切换为 ${resolution}`);
   } catch (err) {
-    // Revert the select to the still-active resolution on failure.
     if ([...elSelectResolution.options].some((o) => o.value === previousResolution)) {
       elSelectResolution.value = previousResolution;
     }
@@ -595,8 +843,8 @@ elSelectResolution.addEventListener('change', async () => {
 elBtnScreenshot.addEventListener('click', () => {
   const a = document.createElement('a');
   const somFlag = state.overlayEnabled ? '1' : '0';
-  a.href = `/api/ui/screenshot?som=${somFlag}&t=${Date.now()}`;
-  a.download = `ghostdesk-${Date.now()}.png`;
+  a.href = withEnv(`/api/ui/screenshot?som=${somFlag}&t=${Date.now()}`);
+  a.download = `ghostdesk-${state.activeEnv}-${Date.now()}.png`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -638,7 +886,7 @@ function renderFileList(containerEl, files, box) {
     actions.className = 'file-item-actions';
 
     const dlLink = document.createElement('a');
-    dlLink.href = `/api/ui/files?box=${encodeURIComponent(box)}&download=${encodeURIComponent(f.name)}`;
+    dlLink.href = withEnv(`/api/ui/files?box=${encodeURIComponent(box)}&download=${encodeURIComponent(f.name)}`);
     dlLink.textContent = '下载';
     dlLink.setAttribute('download', f.name);
 
@@ -710,6 +958,7 @@ async function uploadFilesToWorkspace(fileList) {
 elBtnFiles.addEventListener('click', () => {
   const opening = elDrawerFiles.classList.contains('hidden');
   elDrawerTraces.classList.add('hidden');
+  if (elDrawerCredentials) elDrawerCredentials.classList.add('hidden');
   elDrawerFiles.classList.toggle('hidden', !opening);
   if (opening) refreshFiles();
 });
@@ -771,7 +1020,7 @@ async function refreshTraces() {
       const latest = typeof recs[recs.length - 1] === 'string' ? recs[recs.length - 1] : recs[recs.length - 1].name;
       if (latest) {
         elRecSelect.value = latest;
-        elTraceVideo.src = `/api/ui/recordings/${encodeURIComponent(latest)}`;
+        elTraceVideo.src = withEnv(`/api/ui/recordings/${encodeURIComponent(latest)}`);
       }
     }
 
@@ -834,7 +1083,7 @@ async function refreshTraces() {
         playBtn.textContent = `▶ 回放 ${tr.recording}`;
         playBtn.addEventListener('click', () => {
           elRecSelect.value = tr.recording;
-          elTraceVideo.src = `/api/ui/recordings/${encodeURIComponent(tr.recording)}`;
+          elTraceVideo.src = withEnv(`/api/ui/recordings/${encodeURIComponent(tr.recording)}`);
           elTraceVideo.play().catch(() => {});
         });
         card.appendChild(playBtn);
@@ -849,7 +1098,7 @@ async function refreshTraces() {
 elRecSelect.addEventListener('change', () => {
   const val = elRecSelect.value;
   if (val) {
-    elTraceVideo.src = `/api/ui/recordings/${encodeURIComponent(val)}`;
+    elTraceVideo.src = withEnv(`/api/ui/recordings/${encodeURIComponent(val)}`);
     elTraceVideo.play().catch(() => {});
   }
 });
@@ -857,6 +1106,7 @@ elRecSelect.addEventListener('change', () => {
 elBtnTraces.addEventListener('click', () => {
   const opening = elDrawerTraces.classList.contains('hidden');
   elDrawerFiles.classList.add('hidden');
+  if (elDrawerCredentials) elDrawerCredentials.classList.add('hidden');
   elDrawerTraces.classList.toggle('hidden', !opening);
   if (opening) refreshTraces();
 });
@@ -866,25 +1116,279 @@ document.getElementById('btn-close-traces').addEventListener('click', () => {
 document.getElementById('btn-refresh-traces').addEventListener('click', refreshTraces);
 
 /* ------------------------------------------------------------------
+ * 7b. Credential Vault Drawer (Cross-Env Login Reuse)
+ * ------------------------------------------------------------------ */
+
+const elCredForm = document.getElementById('cred-save-form');
+const elCredTitle = document.getElementById('cred-title');
+const elCredAccount = document.getElementById('cred-account');
+const elCredSite = document.getElementById('cred-site');
+const elCredNotes = document.getElementById('cred-notes');
+const elCredIncludeLs = document.getElementById('cred-include-ls');
+const elCredSearch = document.getElementById('cred-search');
+const elCredList = document.getElementById('cred-list');
+
+const CRED_STATUS_LABELS = {
+  valid: '有效',
+  expiring_soon: '即将过期',
+  expired: '已过期',
+  session_only: '仅会话',
+  empty: '空',
+};
+
+function formatCredTime(ts) {
+  if (!ts) return '—';
+  try {
+    return new Date(Number(ts) * 1000).toLocaleString('zh-CN', { hour12: false });
+  } catch {
+    return '—';
+  }
+}
+
+function renderCredentialList(items) {
+  if (!elCredList) return;
+  elCredList.replaceChildren();
+  if (!items || items.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'trace-detail';
+    empty.textContent = '暂无已保存凭证，可在登录成功后点击上方“抢救保存”。';
+    elCredList.appendChild(empty);
+    return;
+  }
+  for (const item of items) {
+    const card = document.createElement('div');
+    card.className = 'cred-card';
+
+    const top = document.createElement('div');
+    top.className = 'cred-card-top';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'cred-title';
+    titleEl.textContent = item.title || item.site || item.id;
+
+    const statusKey = item.expiry_status || 'valid';
+    const badge = document.createElement('span');
+    badge.className = `cred-badge cred-${statusKey}`;
+    badge.textContent = CRED_STATUS_LABELS[statusKey] || statusKey;
+
+    top.appendChild(titleEl);
+    top.appendChild(badge);
+    card.appendChild(top);
+
+    const meta = document.createElement('div');
+    meta.className = 'cred-meta';
+    const parts = [];
+    if (item.site) parts.push(`网站: ${item.site}`);
+    if (item.account) parts.push(`用户: ${item.account}`);
+    if (Array.isArray(item.domains) && item.domains.length) {
+      parts.push(`域名: ${item.domains.join(', ')}`);
+    }
+    parts.push(`Cookie: ${item.cookie_count || 0} | Storage: ${item.storage_origin_count || 0}`);
+    parts.push(`抓取: ${formatCredTime(item.captured_at)} (来源 ${item.source_env || '—'})`);
+    if (item.last_used_at) {
+      parts.push(`上次注入: ${formatCredTime(item.last_used_at)} (共 ${item.use_count || 0} 次)`);
+    }
+    if (item.notes) parts.push(`备注: ${item.notes}`);
+    meta.textContent = parts.join('\n');
+    card.appendChild(meta);
+
+    const actions = document.createElement('div');
+    actions.className = 'cred-actions';
+
+    const applyBtn = document.createElement('button');
+    applyBtn.type = 'button';
+    applyBtn.className = 'btn btn-primary btn-sm';
+    applyBtn.textContent = '注入当前环境';
+    applyBtn.addEventListener('click', async () => {
+      applyBtn.disabled = true;
+      try {
+        const res = await apiFetch(`/api/ui/credentials/${encodeURIComponent(item.id)}/apply`, {
+          method: 'POST',
+          body: JSON.stringify({ open_site: true }),
+        });
+        showToast(`已注入 ${res.cookies_applied || 0} 条 Cookie 到 ${state.activeEnv}`);
+        refreshCredentials();
+      } catch (err) {
+        showToast(`注入失败: ${err.message}`);
+      } finally {
+        applyBtn.disabled = false;
+      }
+    });
+
+    const refreshItemBtn = document.createElement('button');
+    refreshItemBtn.type = 'button';
+    refreshItemBtn.className = 'btn btn-sm';
+    refreshItemBtn.textContent = '刷新覆盖';
+    refreshItemBtn.title = '用当前环境的登录态覆盖此凭证';
+    refreshItemBtn.addEventListener('click', async () => {
+      try {
+        await apiFetch('/api/ui/credentials/save', {
+          method: 'POST',
+          body: JSON.stringify({
+            credential_id: item.id,
+            include_local_storage: Boolean(elCredIncludeLs?.checked ?? true),
+          }),
+        });
+        showToast(`已用当前环境刷新凭证: ${item.title}`);
+        refreshCredentials();
+      } catch (err) {
+        showToast(`刷新失败: ${err.message}`);
+      }
+    });
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn btn-sm';
+    editBtn.textContent = '编辑';
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn btn-sm btn-danger-ghost';
+    delBtn.textContent = '删除';
+    delBtn.addEventListener('click', async () => {
+      try {
+        await apiFetch(`/api/ui/credentials/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+        showToast(`已删除凭证: ${item.title}`);
+        refreshCredentials();
+      } catch (err) {
+        showToast(`删除失败: ${err.message}`);
+      }
+    });
+
+    actions.appendChild(applyBtn);
+    actions.appendChild(refreshItemBtn);
+    actions.appendChild(editBtn);
+    actions.appendChild(delBtn);
+    card.appendChild(actions);
+
+    const editBox = document.createElement('div');
+    editBox.className = 'cred-edit-box hidden';
+
+    const inTitle = document.createElement('input');
+    inTitle.type = 'text';
+    inTitle.placeholder = '标题';
+    inTitle.value = item.title || '';
+
+    const inAccount = document.createElement('input');
+    inAccount.type = 'text';
+    inAccount.placeholder = '用户/账号';
+    inAccount.value = item.account || '';
+
+    const inSite = document.createElement('input');
+    inSite.type = 'text';
+    inSite.placeholder = '网站 URL';
+    inSite.value = item.site || '';
+
+    const inNotes = document.createElement('input');
+    inNotes.type = 'text';
+    inNotes.placeholder = '备注';
+    inNotes.value = item.notes || '';
+
+    const saveEditBtn = document.createElement('button');
+    saveEditBtn.type = 'button';
+    saveEditBtn.className = 'btn btn-primary btn-sm';
+    saveEditBtn.textContent = '保存修改';
+    saveEditBtn.addEventListener('click', async () => {
+      try {
+        await apiFetch(`/api/ui/credentials/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            title: inTitle.value,
+            account: inAccount.value,
+            site: inSite.value,
+            notes: inNotes.value,
+          }),
+        });
+        showToast('凭证元信息已更新');
+        refreshCredentials();
+      } catch (err) {
+        showToast(`更新失败: ${err.message}`);
+      }
+    });
+
+    editBox.appendChild(inTitle);
+    editBox.appendChild(inAccount);
+    editBox.appendChild(inSite);
+    editBox.appendChild(inNotes);
+    editBox.appendChild(saveEditBtn);
+    card.appendChild(editBox);
+
+    editBtn.addEventListener('click', () => {
+      editBox.classList.toggle('hidden');
+    });
+
+    elCredList.appendChild(card);
+  }
+}
+
+async function refreshCredentials() {
+  try {
+    const q = (elCredSearch?.value || '').trim();
+    const qs = q ? `?query=${encodeURIComponent(q)}` : '';
+    const data = await apiFetch(`/api/ui/credentials${qs}`);
+    renderCredentialList(data.credentials || []);
+  } catch (err) {
+    showToast(`加载凭证库失败: ${err.message}`);
+  }
+}
+
+if (elBtnCredentials) {
+  elBtnCredentials.addEventListener('click', () => {
+    const opening = elDrawerCredentials.classList.contains('hidden');
+    elDrawerFiles.classList.add('hidden');
+    elDrawerTraces.classList.add('hidden');
+    elDrawerCredentials.classList.toggle('hidden', !opening);
+    if (opening) refreshCredentials();
+  });
+}
+document.getElementById('btn-close-credentials')?.addEventListener('click', () => {
+  elDrawerCredentials?.classList.add('hidden');
+});
+document.getElementById('btn-refresh-credentials')?.addEventListener('click', refreshCredentials);
+elCredSearch?.addEventListener('input', () => {
+  refreshCredentials();
+});
+elCredForm?.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const btn = document.getElementById('btn-cred-save');
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {
+      title: elCredTitle?.value.trim() || undefined,
+      account: elCredAccount?.value.trim() || '',
+      site: elCredSite?.value.trim() || undefined,
+      notes: elCredNotes?.value.trim() || '',
+      include_local_storage: Boolean(elCredIncludeLs?.checked ?? true),
+    };
+    const res = await apiFetch('/api/ui/credentials/save', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    const cred = res.credential || {};
+    showToast(`已抢救凭证「${cred.title || cred.id}」(${cred.cookie_count || 0} 条 Cookie)`);
+    if (elCredTitle) elCredTitle.value = '';
+    if (elCredAccount) elCredAccount.value = '';
+    if (elCredSite) elCredSite.value = '';
+    if (elCredNotes) elCredNotes.value = '';
+    refreshCredentials();
+  } catch (err) {
+    showToast(`抢救凭证失败: ${err.message}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+});
+
+/* ------------------------------------------------------------------
  * 8. Bootstrap Initialization
  * ------------------------------------------------------------------ */
 
 async function initConsole() {
-  try {
-    const st = await apiFetch('/api/ui/state');
-    applyControlMode(st.control_mode || 'standalone', st.needs_human_reason || '');
-    if (Array.isArray(st.screen_size) && st.screen_size.length === 2) {
-      state.screenSize = st.screen_size;
-      const res = `${st.screen_size[0]}x${st.screen_size[1]}`;
-      if ([...elSelectResolution.options].some((o) => o.value === res)) {
-        elSelectResolution.value = res;
-      }
-    }
-  } catch (_) {
-    applyControlMode('standalone');
-  }
-  connectVnc();
-  connectEventsWs();
+  const epoch = state.envSwitchEpoch;
+  updateTabEnvMetadata(state.activeEnv);
+  await Promise.all([loadActiveEnvState(epoch), refreshEnvs()]);
+  connectVnc(epoch);
+  connectEventsWs(epoch);
+  setInterval(refreshEnvs, 30000);
 }
 
 initConsole();

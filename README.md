@@ -11,15 +11,15 @@
 - **结构化优先 + 视觉兜底统一 `@eN` 闭环**：统一遵循 `Perceive → Ground (@eN) → Act → Verify`，签发 1k–3k token 紧凑 `@e1..@eN` 快照：
   - **Browser L0 / L0z**：`--remote-debugging-pipe` 原生客户端（零 TCP 9222 端口监听、永不发送 `Runtime.enable` / `Debugger.enable`），支持 Shadow DOM、多 Tab、iframe 与下载魔数嗅探，或切换 `zero_cdp` 零调试标志模式。
   - **Desktop L1 → L4**：`swaymsg` 窗口树 → 常驻 AT-SPI worker（1.5s 硬超时 SIGKILL 自愈，含 Wayland 相对坐标修正）→ pHash 缓存 RapidOCR（PP-OCRv4 mobile）→ Set-of-Mark 叠加、`crop_zoom` 局部高分放大与 `batch_actions` 低延迟宏动作序列。
-- **OAuth 2.1 Streamable HTTP MCP & Web Desktop Console**：同一 FastAPI 网关托管 OAuth 2.1（PKCE `authorization_code`、`client_credentials`、`refresh_token`、环境硬绑定）、`POST /mcp`（Streamable HTTP）与 `/ui`（零构建 noVNC ES Module、AI/人类三态控制权仲裁、`needs_human` 高亮接管、SVG `@eN` 实时感知叠加层、中文直输条、双向文件抽屉、步级 Trace 与 `wf-recorder` 60s 环形 MP4 回放），同时支持 `ghostdesk mcp-stdio` 与内置 OpenAI 兼容多模态代理执行器 `ghostdesk agent-run`。MCP 内置环境管理：`env_list` 列出容器、端口与在线状态（按调用方 `allowed_envs` 过滤，并带排他锁信息），`env_create` 新建独立环境（自动分配端口、独立 Profile/workspace，可选立即启动），`env_select` 上排他锁后换发目标环境的短期 Bearer token 实现无状态切换，另有 `env_unlock` / `env_stop`（默认释放锁）/ `env_delete`，`lock_token` 仅在 `env_select`/`env_create` 时返回一次（库内仅存哈希）。
+- **OAuth 2.1 Streamable HTTP MCP & Web Desktop Console**：同一 FastAPI 网关托管 OAuth 2.1（PKCE `authorization_code`、`client_credentials`、`refresh_token`）、`POST /mcp`（Streamable HTTP）与 `/ui`（零构建 noVNC ES Module、AI/人类三态控制权仲裁、`needs_human` 高亮接管、SVG `@eN` 实时感知叠加层、中文直输条、双向文件抽屉、步级 Trace 与 `wf-recorder` 60s 环形 MP4 回放），同时支持 `ghostdesk mcp-stdio` 与内置 OpenAI 兼容多模态代理执行器 `ghostdesk agent-run`。OAuth Bearer 仅作连接级鉴权；MCP 内置环境管理：`env_list` 列出容器、端口与在线状态（按调用方 `allowed_envs` 过滤，并带排他锁信息），`env_create` 新建独立环境（自动分配端口、独立 Profile/workspace，可选立即启动与预上锁），`env_select` 上排他锁后签发 10 位短 `lock_token`（库内仅存哈希，可凭它续期），操作类工具每次调用必须携带 `lock_token` 直接路由到对应环境——多并行 subagent 共用同一条 MCP Bearer 连接也可凭各自 `lock_token` 隔离操作；另有 `env_unlock` / `env_stop`（默认释放锁）/ `env_delete`。
 - **安全隔离与持久化 Profile**：fail-closed `SafetyReviewer` 高危动作拦截、不可信屏幕文本边界隔离、宿主机 RFC1918/链路本地网段出网屏蔽，以及 Profile 原子快照、克隆与一键回滚。
 
 ## 环境治理、观测与双轨执行
 
 ### 环境治理与排他锁
 
-- `env_list` / `env_create` / `env_select` / `env_unlock` / `env_stop` / `env_delete`：`env_select` 必填 `agent_name`+`purpose` 并返回一次性明文 `lock_token`（库内仅存哈希，可凭它续期）；`env_stop` 默认释放锁（`release_lock=false` 可保留所有权，锁定时仅持锁者可停）；宿主机 CLI `ghostdesk env stop <env>` 与之不同：无 `--force` 时默认保留锁（运维保护，容器停但不放锁，需由持锁者以 MCP `env_unlock` 释放、或宿主机再次以 `--force` 强制释放），加 `--force` 才在停容器后强制释放锁；`env_delete` 须 `confirm == env`、禁止删默认环境，停容器并清理 config/Quadlet/锁/OAuth token 及 `state_dir/envs/<name>` 下的 workspace，**保留 profile 与 `.snapshots`**。
-- `allowed_envs` 只控制 MCP 客户端可见范围；除 env 管理工具外，所有工具（包括 `profile_list`/`session_snapshot`/`file_stage`/`request_human`）必须先经 `env_select` 持锁，未持锁回 `env_not_locked`、他人持锁回 `env_locked`+`locked_by`。`/ui` 人类通道不受锁阻塞。
+- `env_list` / `env_create` / `env_select` / `env_unlock` / `env_stop` / `env_delete`：`env_select` 必填 `agent_name`+`purpose` 并返回 10 位短 `lock_token`（库内仅存哈希，可凭它续期并用于后续每次操作类工具路由）；`env_stop` 默认释放锁（`release_lock=false` 可保留所有权，锁定时仅持锁者可停）；宿主机 CLI `ghostdesk env stop <env>` 与之不同：无 `--force` 时默认保留锁（运维保护，容器停但不放锁，需由持锁者以 MCP `env_unlock` 释放、或宿主机再次以 `--force` 强制释放），加 `--force` 才在停容器后强制释放锁；`env_delete` 须 `confirm == env`、禁止删默认环境，停容器并清理 config/Quadlet/锁/OAuth token 及 `state_dir/envs/<name>` 下的 workspace，**保留 profile 与 `.snapshots`**。
+- `allowed_envs` 控制 MCP 客户端可见及可锁定的环境范围（支持 `["*"]` 全环境）；除 `ENV_MANAGEMENT_TOOLS`（`env_*`）外，所有操作类工具（包括 `profile_list`/`session_snapshot`/`file_stage`/`request_human`）均必填并携带 `lock_token`：未传回 `lock_token_required`、无效或已过期回 `invalid_lock_token`、跨客户端盗用回 `lock_not_owned`、尝试抢占已被他人锁定的环境调 `env_select` 回 `env_locked`+`locked_by`。`/ui` 人类通道不受锁阻塞。
 
 ### 统一观测与检索
 
@@ -36,7 +36,7 @@
 
 ### 错误语义：503 vs 504
 
-- `503 env_offline`：连不上 daemon（连接错误），按提示 `env_select(start_if_down=true)` 拉起后重试原调用一次，不要对失败调用死循环重试。
+- `503 env_offline`：连不上 daemon（连接错误），按提示携带已持有的 `lock_token` 调用 `env_select(..., lock_token=..., start_if_down=true)` 拉起后重试原调用一次，不要对失败调用死循环重试。
 - `504 action_timeout`：daemon 仍在线、长操作可能仍在执行——先 `observe`/`screenshot` 核查现状，**不要重启环境**，确认无变化后再重试。
 
 ## 快速开始

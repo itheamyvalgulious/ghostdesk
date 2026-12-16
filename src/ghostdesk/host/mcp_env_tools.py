@@ -125,6 +125,62 @@ def _env_lock_gate(
     return None
 
 
+def _resolve_env_by_lock_token(
+    cfg: GhostDeskConfig,
+    lock_token: str,
+    *,
+    client_id: str | None = None,
+) -> tuple[SandboxEnvConfig | None, dict[str, Any] | None]:
+    """Resolve and authorize target environment directly from `lock_token`."""
+    cid = _caller_client_id(client_id)
+    tok = str(lock_token or "").strip()
+    if not tok:
+        return None, _text_block(
+            {
+                "error": "lock_token_required",
+                "hint": (
+                    "Call env_select(env=..., agent_name=..., purpose=...) first and pass "
+                    "the returned lock_token in every tool call."
+                ),
+            },
+            is_error=True,
+        )
+    row = _env_lock.get_lock_by_token(cfg, tok)
+    if row is None:
+        return None, _text_block(
+            {
+                "error": "invalid_lock_token",
+                "hint": "Lock token is invalid or expired; call env_select(...) to acquire a fresh lock_token.",
+            },
+            is_error=True,
+        )
+    target_name = str(row["env"])
+    if _env_lock.is_claim(row):
+        return None, _env_locked_block(target_name, row)
+    if str(row["client_id"]) != cid:
+        return None, _text_block(
+            {
+                "error": "lock_not_owned",
+                "hint": "This lock_token belongs to another MCP client.",
+            },
+            is_error=True,
+        )
+    denied = _env_access_denied_block(cfg, client_id, target_name)
+    if denied is not None:
+        return None, denied
+
+    target = cfg.get_env(target_name)
+    if target is None or not target.enabled:
+        _try_reload_cfg(cfg)
+        target = cfg.get_env(target_name)
+    if target is None or not target.enabled:
+        return None, _text_block(
+            {"error": f"Environment {target_name!r} is unavailable or disabled"},
+            is_error=True,
+        )
+    return target, None
+
+
 def _lock_payload(lock_res: dict[str, Any]) -> dict[str, Any]:
     return {
         "lock_token": lock_res.get("lock_token"),
@@ -822,7 +878,7 @@ async def handle_env_create(
                     )
                 )
     result["next_step"] = (
-        f"Call env_select with env={target.name!r}, agent_name, and purpose to get a token scoped to it."
+        f"Pass the returned lock_token on tool calls (or call env_select with env={target.name!r}, agent_name, and purpose to acquire/renew a lock_token)."
     )
     return _text_block(result, is_error=start and not result.get("started", True))
 
@@ -1049,29 +1105,14 @@ async def handle_env_select(
 
     if client_id is None:
         _oauth.ensure_local_client(cfg, client_id=cid, env_name=env_name)
-    ttl = _int_arg(args, "ttl", _oauth.TOKEN_TTL)
-    ttl = max(60, min(ttl, 86400))
-    issued = _oauth.issue_env_token(cfg, cid, target_name, ttl=ttl)
-    if issued is None:
-        # Do not strand a freshly acquired lock when the client cannot receive a token.
-        if not lock_res.get("renewed"):
-            _env_lock.release(
-                cfg, target_name, lock_token=str(lock_res.get("lock_token") or ""), client_id=cid
-            )
-        return _text_block({"error": f"MCP client {cid!r} is unknown or disabled"}, is_error=True)
-    token, expires_in = issued
     return _text_block(
         {
             "ok": True,
             "env": target_name,
-            "previous_env": env_name,
             "started_now": started_now,
             "start_result": start_result,
-            "access_token": token,
-            "token_type": "Bearer",
-            "expires_in": expires_in,
             **_lock_payload(lock_res),
-            "usage": "Send subsequent /mcp requests with this Bearer token to operate on the selected environment.",
+            "usage": "Pass lock_token in every subsequent tool call to operate on this environment.",
         }
     )
 

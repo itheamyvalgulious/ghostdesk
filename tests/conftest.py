@@ -40,6 +40,7 @@ from ghostdesk.host import oauth  # noqa: E402
 from ghostdesk.host.config import GhostDeskConfig  # noqa: E402
 from ghostdesk.host.container import LocalProcessDriver  # noqa: E402
 from ghostdesk.host.gateway import create_gateway_app  # noqa: E402
+from ghostdesk.host.mcp_schemas import ENV_MANAGEMENT_TOOLS  # noqa: E402
 
 
 def pick_free_port() -> int:
@@ -483,9 +484,16 @@ class GhostDeskLiveHarness:
         token: str | None = None,
         timeout: float = 45.0,
     ) -> dict[str, Any]:
+        call_args = dict(arguments or {})
+        if (
+            tool_name not in ENV_MANAGEMENT_TOOLS
+            and self.lock_token
+            and "lock_token" not in call_args
+        ):
+            call_args["lock_token"] = self.lock_token
         resp = self.mcp_rpc(
             "tools/call",
-            {"name": tool_name, "arguments": arguments or {}},
+            {"name": tool_name, "arguments": call_args},
             token=token,
             timeout=timeout,
         )
@@ -636,7 +644,6 @@ def ghostdesk_live(
             },
         )
         assert selected.get("lock_token"), f"env_select failed to lock default env: {selected}"
-        harness.access_token = str(selected["access_token"])
         harness.lock_token = str(selected["lock_token"])
 
         yield harness

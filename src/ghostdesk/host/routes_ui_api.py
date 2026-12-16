@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import mimetypes
 from pathlib import Path
 import secrets
@@ -36,6 +37,29 @@ def _failure_body(res: dict[str, Any], token: str, **extra: Any) -> dict[str, An
 # ------------------------------------------------------------------
 
 
+def _render_ui_index(index_path: Path, env_name: str) -> str:
+    raw = index_path.read_text(encoding="utf-8")
+    escaped = html.escape(env_name, quote=True)
+    placeholder = '<meta name="ghostdesk-env" content="">'
+    tag = f'<meta name="ghostdesk-env" content="{escaped}">'
+    if placeholder in raw:
+        return raw.replace(placeholder, tag, 1)
+    if "</head>" in raw:
+        return raw.replace("</head>", f"  {tag}\n</head>", 1)
+    return raw
+
+
+def _ordered_env_names(cfg: Any) -> list[str]:
+    names = sorted(
+        name for name, e in getattr(cfg, "envs", {}).items() if getattr(e, "enabled", True)
+    )
+    default_env = str(getattr(cfg, "default_env", "default") or "default")
+    if default_env in names:
+        names.remove(default_env)
+        names.insert(0, default_env)
+    return names
+
+
 @router.get("/ui")
 async def ui_entry(request: Request) -> Response:
     """Authenticate bootstrap token / cookie and serve Web Desktop Console."""
@@ -60,14 +84,23 @@ async def ui_entry(request: Request) -> Response:
         if env_name is not None:
             consumed_env = _gw.oauth.consume_ui_bootstrap_token(c, q_tok)
             if consumed_env is None:
-                if await _gw._require_ui_env(request) is None:
+                existing_env, _err = await _gw._resolve_ui_env(request)
+                if existing_env is None:
                     return HTMLResponse(
                         _gw._ui_login_html("一次性令牌无效或已被使用，请重新运行 ghostdesk ui 生成新链接。"),
                         status_code=401,
                     )
-                return HTMLResponse(index_path.read_text(encoding="utf-8"), status_code=200)
+                return HTMLResponse(
+                    _render_ui_index(index_path, existing_env.name),
+                    status_code=200,
+                    headers={"X-GhostDesk-Env": existing_env.name},
+                )
             sess_tok, ttl = _gw.oauth.create_ui_session(c, env_name=consumed_env)
-            resp = HTMLResponse(index_path.read_text(encoding="utf-8"), status_code=200)
+            resp = HTMLResponse(
+                _render_ui_index(index_path, consumed_env),
+                status_code=200,
+                headers={"X-GhostDesk-Env": consumed_env},
+            )
             resp.set_cookie(
                 key=_gw.UI_SESSION_COOKIE,
                 value=sess_tok,
@@ -79,16 +112,53 @@ async def ui_entry(request: Request) -> Response:
             )
             return resp
 
-        if await _gw._require_ui_env(request) is None:
+        existing_env, _err = await _gw._resolve_ui_env(request)
+        if existing_env is None:
             return HTMLResponse(
                 _gw._ui_login_html("一次性令牌无效或已被使用，请重新运行 ghostdesk ui 生成新链接。"),
                 status_code=401,
             )
+        return HTMLResponse(
+            _render_ui_index(index_path, existing_env.name),
+            status_code=200,
+            headers={"X-GhostDesk-Env": existing_env.name},
+        )
 
-    if await _gw._require_ui_env(request) is None:
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        if err_resp is not None and err_resp.status_code == 404:
+            # Valid session, stale/deleted `?env=` in URL: fall back to session's home env on page load
+            fallback_env = await _gw._require_ui_env(
+                request
+            ) if not (request.query_params.get("env") or "").strip() else None
+            if fallback_env is None:
+                # Re-resolve without `?env=` by checking session cookie directly
+                for tok in (
+                    request.cookies.get(_gw.UI_SESSION_COOKIE, "").strip(),
+                    request.headers.get("X-GhostDesk-UI-Session", "").strip(),
+                ):
+                    if tok:
+                        sess = _gw.oauth.verify_ui_session(c, tok)
+                        if sess:
+                            fallback_env = c.get_env(sess["env"])
+                            if fallback_env is not None:
+                                break
+            if fallback_env is not None:
+                return HTMLResponse(
+                    _render_ui_index(index_path, fallback_env.name),
+                    status_code=200,
+                    headers={
+                        "X-GhostDesk-Env": fallback_env.name,
+                        "X-GhostDesk-Env-Fallback": "1",
+                    },
+                )
         return HTMLResponse(_gw._ui_login_html(), status_code=401)
 
-    return HTMLResponse(index_path.read_text(encoding="utf-8"), status_code=200)
+    return HTMLResponse(
+        _render_ui_index(index_path, env.name),
+        status_code=200,
+        headers={"X-GhostDesk-Env": env.name},
+    )
 
 
 @router.post("/api/ui/logout")
@@ -268,7 +338,9 @@ async def ws_events_relay(websocket: WebSocket) -> None:
                     ws_cm = _gw.websockets.connect(upstream_url, extra_headers=headers)
 
                 async with ws_cm as upstream:
-                    await websocket.send_json({"type": "gateway_connected", "daemon_online": True})
+                    await websocket.send_json(
+                        {"type": "gateway_connected", "daemon_online": True, "env": env.name}
+                    )
 
                     async def upstream_to_browser() -> None:
                         async for raw_msg in upstream:
@@ -304,6 +376,7 @@ async def ws_events_relay(websocket: WebSocket) -> None:
                     {
                         "type": "daemon_status",
                         "daemon_online": False,
+                        "env": env.name,
                         "detail": _scrub_token_text(str(exc), env.daemon_token)[:200],
                     }
                 )
@@ -324,31 +397,99 @@ async def ws_events_relay(websocket: WebSocket) -> None:
 # ------------------------------------------------------------------
 
 
-@router.get("/api/ui/state")
-async def api_ui_state(request: Request) -> Response:
-    """Return current daemon state for the active WebUI session."""
+@router.get("/api/ui/envs")
+async def api_ui_envs(request: Request) -> Response:
+    """List all configured sandbox environments with live health & GPU status."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
+
+    cfg = request.app.state.cfg
+    daemon_client = _gw._get_daemon_client(request.app)
+    ordered_names = _ordered_env_names(cfg)
+
+    async def _probe_env(name: str) -> dict[str, Any]:
+        target = cfg.get_env(name)
+        assert target is not None
+        entry: dict[str, Any] = {
+            "name": target.name,
+            "profile": target.profile,
+            "gpu_mode": target.gpu_mode,
+            "resolution": target.resolution,
+            "daemon_port": target.daemon_port,
+            "vnc_port": target.vnc_port,
+            "daemon_online": False,
+            "control_mode": "standalone",
+            "chrome_running": False,
+            "gpu": {},
+        }
+        try:
+            hz = await _gw._daemon_request(
+                target, "GET", "/healthz", timeout=1.5, client=daemon_client
+            )
+            if isinstance(hz, dict) and "_http_error" not in hz and hz.get("ok") is not False:
+                entry["daemon_online"] = True
+                entry["control_mode"] = hz.get("control_mode") or "standalone"
+                entry["chrome_running"] = bool(hz.get("chrome_running"))
+                if isinstance(hz.get("screen_size"), list) and len(hz["screen_size"]) == 2:
+                    entry["resolution"] = f"{hz['screen_size'][0]}x{hz['screen_size'][1]}"
+                if isinstance(hz.get("gpu"), dict):
+                    entry["gpu"] = hz["gpu"]
+        except Exception:
+            pass
+        return entry
+
+    items = await asyncio.gather(*(_probe_env(n) for n in ordered_names))
+    return JSONResponse(
+        {
+            "ok": True,
+            "active_env": env.name,
+            "default_env": cfg.default_env,
+            "environments": list(items),
+        }
+    )
+
+
+@router.get("/api/ui/state")
+async def api_ui_state(request: Request) -> Response:
+    """Return current daemon state for the active WebUI session/tab env."""
+    from . import gateway as _gw
+
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        assert err_resp is not None
+        return err_resp
+    cfg = request.app.state.cfg
+    base_meta = {
+        "env": env.name,
+        "profile": env.profile,
+        "gpu_mode": env.gpu_mode,
+        "daemon_port": env.daemon_port,
+        "vnc_port": env.vnc_port,
+        "available_envs": _ordered_env_names(cfg),
+    }
     daemon_client = _gw._get_daemon_client(request.app)
     try:
         st = await _gw._daemon_request(env, "GET", "/state", timeout=3.0, client=daemon_client)
         if "_http_error" in st:
             return JSONResponse(
                 {
+                    **base_meta,
                     "daemon_online": False,
                     "control_mode": "standalone",
-                    "screen_size": [1920, 1080],
+                    "screen_size": [int(x) for x in env.resolution.split("x")],
                     "resolution": env.resolution,
                     "error": _scrub_token_text(str(st.get("error") or ""), env.daemon_token),
                 }
             )
-        return JSONResponse({"daemon_online": True, **st})
+        return JSONResponse({"daemon_online": True, **st, **base_meta})
     except Exception as exc:
         return JSONResponse(
             {
+                **base_meta,
                 "daemon_online": False,
                 "control_mode": "standalone",
                 "screen_size": [int(x) for x in env.resolution.split("x")],
@@ -363,9 +504,10 @@ async def api_ui_control(request: Request) -> Response:
     """Switch sandbox control mode (`human_takeover`, `ai_auto`, `standalone`, `needs_human`)."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     body = await request.json()
     raw_mode = str(body.get("mode") or "standalone").strip()
     mode_aliases = {
@@ -412,9 +554,10 @@ async def api_ui_chinese_input(request: Request) -> Response:
     """Inject UTF-8 / CJK text into the active desktop via daemon `/ui/type`."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     body = await request.json()
     text = str(body.get("text") or "")
     if not text:
@@ -472,9 +615,10 @@ async def api_ui_clipboard_get(request: Request) -> Response:
     """Read current sandbox clipboard text."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     daemon_client = _gw._get_daemon_client(request.app)
     try:
         res = await _gw._daemon_request(
@@ -494,9 +638,10 @@ async def api_ui_clipboard_set(request: Request) -> Response:
     """Write sandbox clipboard text via daemon `/ui/clipboard` (works during takeover)."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     body = await request.json()
     daemon_client = _gw._get_daemon_client(request.app)
     try:
@@ -522,9 +667,10 @@ async def api_ui_resolution(request: Request) -> Response:
     """Resize Sway output via daemon `/ui/resolution` and persist preset on success."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     body = await request.json()
     res_str = str(body.get("resolution") or "").strip()
     if res_str not in _gw.VALID_RESOLUTION_PRESETS:
@@ -598,9 +744,10 @@ async def api_ui_chrome(request: Request) -> Response:
     """Start, stop, restart, or toggle sandbox Chrome via daemon `/ui/chrome`."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     body = await request.json() if (await request.body()) else {}
     action = str(body.get("action") or "toggle").strip().lower()
     if action not in ("toggle", "start", "stop", "restart"):
@@ -650,9 +797,10 @@ async def api_ui_terminal(request: Request) -> Response:
     """Launch a Wayland terminal inside the sandbox via daemon `/ui/terminal`."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     daemon_client = _gw._get_daemon_client(request.app)
     try:
         res = await _gw._daemon_request(
@@ -677,9 +825,10 @@ async def api_ui_observe_overlay(request: Request) -> Response:
     """Fetch current SoM element bounding boxes for the WebUI overlay."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     body = await request.json() if (await request.body()) else {}
     daemon_client = _gw._get_daemon_client(request.app)
     try:
@@ -718,9 +867,10 @@ async def api_ui_screenshot(request: Request) -> Response:
     """Capture a desktop screenshot (raw PNG download or JSON metadata)."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     som = request.query_params.get("som", "0") in ("1", "true", "yes")
     fmt = request.query_params.get("format", "png")
     daemon_client = _gw._get_daemon_client(request.app)
@@ -755,9 +905,10 @@ async def api_ui_files_get(request: Request) -> Response:
     """List staged upload/download files or stream a requested file safely."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     c = request.app.state.cfg
     download_name = (request.query_params.get("download") or "").strip()
     box = (request.query_params.get("box") or "downloads").strip()
@@ -815,9 +966,10 @@ async def api_ui_files_upload(request: Request) -> Response:
     """Upload a base64-encoded file into the workspace staging directory."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     c = request.app.state.cfg
     body = await request.json()
     filename = Path(str(body.get("filename") or "")).name
@@ -858,9 +1010,10 @@ async def api_ui_files_delete(request: Request) -> Response:
     """Delete a staged upload/download file from the workspace."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     c = request.app.state.cfg
     filename = Path(str(request.query_params.get("filename") or "")).name
     box = str(request.query_params.get("box") or "uploads").strip()
@@ -880,9 +1033,10 @@ async def api_ui_traces(request: Request) -> Response:
     """Fetch lightweight trace metadata (without inline thumbnails) and MP4 list."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     daemon_client = _gw._get_daemon_client(request.app)
     try:
         res = await _gw._daemon_request(
@@ -904,9 +1058,10 @@ async def api_ui_recording(name: str, request: Request) -> Response:
     """Serve an MP4 failure recording from workspace or proxy it from daemon."""
     from . import gateway as _gw
 
-    env = await _gw._require_ui_env(request)
+    env, err_resp = await _gw._resolve_ui_env(request)
     if env is None:
-        return _gw._ui_unauthorized()
+        assert err_resp is not None
+        return err_resp
     safe_name = Path(name).name
     if not safe_name or ".." in safe_name:
         return JSONResponse({"ok": False, "error": "invalid recording name"}, status_code=400)
@@ -935,3 +1090,238 @@ async def api_ui_recording(name: str, request: Request) -> Response:
         return JSONResponse(
             {"ok": False, "error": _scrub_token_text(str(exc), env.daemon_token)}, status_code=502
         )
+
+
+# ------------------------------------------------------------------
+# Browser Credential Vault (`/api/ui/credentials*`)
+# ------------------------------------------------------------------
+
+
+@router.get("/api/ui/credentials")
+async def api_ui_credentials_list(request: Request) -> Response:
+    """List saved reusable browser credentials (metadata only; never returns raw tokens)."""
+    from . import credentials as _credentials
+    from . import gateway as _gw
+
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        assert err_resp is not None
+        return err_resp
+    qp = request.query_params
+    try:
+        items = _credentials.list_credentials(
+            request.app.state.cfg,
+            query=qp.get("query") or None,
+            site=qp.get("site") or None,
+            domain=qp.get("domain") or None,
+            account=qp.get("account") or None,
+            tag=qp.get("tag") or None,
+            limit=int(qp.get("limit") or 100),
+        )
+        return JSONResponse({"ok": True, "env": env.name, "credentials": items})
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+
+@router.post("/api/ui/credentials/save")
+async def api_ui_credentials_save(request: Request) -> Response:
+    """Salvage login state from the active WebUI env's Chrome and save into the host vault."""
+    from ..domain_utils import extract_host
+    from . import credentials as _credentials
+    from . import gateway as _gw
+
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        assert err_resp is not None
+        return err_resp
+    body = await request.json() if (await request.body()) else {}
+    cfg = request.app.state.cfg
+    reviewer = _gw._get_reviewer(request.app, env.name)
+
+    explicit_site = str(body.get("site") or "").strip()
+    if explicit_site:
+        ok, reason = reviewer.network_guard.validate_url(explicit_site)
+        if not ok:
+            return JSONResponse({"ok": False, "error": f"NetworkGuard blocked site: {reason}"}, status_code=403)
+
+    daemon_client = _gw._get_daemon_client(request.app)
+    export_body = {
+        "site": body.get("site"),
+        "domains": body.get("domains"),
+        "include_all_domains": bool(body.get("include_all_domains", False)),
+        "include_local_storage": bool(body.get("include_local_storage", True)),
+        "include_session_storage": bool(body.get("include_session_storage", False)),
+        "start_browser_if_stopped": bool(body.get("start_browser_if_stopped", True)),
+    }
+    try:
+        res = await _gw._daemon_request(
+            env, "POST", "/ui/auth/export", export_body, timeout=30.0, client=daemon_client
+        )
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "error": _scrub_token_text(str(exc), env.daemon_token)}, status_code=502
+        )
+
+    if "_http_error" in res or not res.get("ok"):
+        return JSONResponse(_failure_body(res, env.daemon_token), status_code=_failure_status(res))
+
+    payload = res.get("payload")
+    if not isinstance(payload, dict):
+        return JSONResponse({"ok": False, "error": "Daemon returned invalid credential payload"}, status_code=502)
+
+    eff_site = str(body.get("site") or res.get("site") or "").strip()
+    eff_domains = body.get("domains") if body.get("domains") is not None else res.get("domains")
+    raw_title = str(body.get("title") or "").strip()
+    if not raw_title and not body.get("credential_id"):
+        raw_title = (
+            str(res.get("active_title") or "").strip()
+            or extract_host(eff_site)
+            or (eff_domains[0] if isinstance(eff_domains, list) and eff_domains else "")
+            or "Browser Credential"
+        )
+
+    try:
+        saved = _credentials.save_credential(
+            cfg,
+            title=raw_title or None,
+            site=eff_site or None,
+            payload=payload,
+            account=body.get("account") if "account" in body else None,
+            domains=eff_domains,
+            tags=body.get("tags") if "tags" in body else None,
+            notes=body.get("notes") if "notes" in body else None,
+            source_env=env.name,
+            credential_id=body.get("credential_id"),
+        )
+    except KeyError as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    return JSONResponse({"ok": True, "env": env.name, "credential": saved, "warnings": list(res.get("warnings") or [])})
+
+
+@router.post("/api/ui/credentials/{cred_id}/apply")
+async def api_ui_credentials_apply(cred_id: str, request: Request) -> Response:
+    """Inject a saved credential into the active WebUI env's Chrome and optionally open the site."""
+    from . import credentials as _credentials
+    from . import gateway as _gw
+
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        assert err_resp is not None
+        return err_resp
+    body = await request.json() if (await request.body()) else {}
+    cfg = request.app.state.cfg
+    loaded = _credentials.get_credential_with_payload(cfg, cred_id)
+    if loaded is None:
+        return JSONResponse({"ok": False, "error": f"Credential {cred_id!r} not found"}, status_code=404)
+    meta, payload = loaded
+
+    reviewer = _gw._get_reviewer(request.app, env.name)
+    open_site = bool(body.get("open_site", True))
+    clear_existing = bool(body.get("clear_existing", False))
+    wait_until = str(body.get("wait_until") or "settled").strip() or "settled"
+    explicit_url = str(body.get("url") or "").strip() or None
+    target_url = explicit_url or str(meta.get("site") or "").strip()
+
+    if open_site and target_url:
+        ok, reason = reviewer.network_guard.validate_url(target_url)
+        if not ok:
+            return JSONResponse({"ok": False, "error": f"NetworkGuard blocked URL: {reason}"}, status_code=403)
+    for entry in payload.get("origins") or []:
+        if not isinstance(entry, dict):
+            continue
+        origin = str(entry.get("origin") or "").strip()
+        if origin:
+            ok, reason = reviewer.network_guard.validate_url(origin)
+            if not ok:
+                return JSONResponse(
+                    {"ok": False, "error": f"NetworkGuard blocked origin {origin!r}: {reason}"},
+                    status_code=403,
+                )
+
+    daemon_client = _gw._get_daemon_client(request.app)
+    try:
+        res = await _gw._daemon_request(
+            env,
+            "POST",
+            "/ui/auth/import",
+            {
+                "payload": payload,
+                "site": meta.get("site"),
+                "url": explicit_url,
+                "open_site": open_site,
+                "clear_existing": clear_existing,
+                "wait_until": wait_until,
+            },
+            timeout=45.0,
+            client=daemon_client,
+        )
+    except Exception as exc:
+        return JSONResponse(
+            {"ok": False, "error": _scrub_token_text(str(exc), env.daemon_token)}, status_code=502
+        )
+
+    if "_http_error" in res or not res.get("ok"):
+        return JSONResponse(_failure_body(res, env.daemon_token), status_code=_failure_status(res))
+
+    updated_meta = _credentials.mark_credential_used(cfg, cred_id) or meta
+    return JSONResponse(
+        {
+            "ok": True,
+            "env": env.name,
+            "credential": updated_meta,
+            "cookies_applied": int(res.get("cookies_applied") or 0),
+            "cookies_failed": int(res.get("cookies_failed") or 0),
+            "storage_origins_applied": list(res.get("storage_origins_applied") or []),
+            "opened_url": res.get("opened_url"),
+            "browser_state": res.get("browser_state") or {},
+            "warnings": list(res.get("warnings") or []),
+        }
+    )
+
+
+@router.patch("/api/ui/credentials/{cred_id}")
+async def api_ui_credentials_update(cred_id: str, request: Request) -> Response:
+    """Update metadata (`title`, `site`, `account`, `domains`, `tags`, `notes`) of a saved credential."""
+    from . import credentials as _credentials
+    from . import gateway as _gw
+
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        assert err_resp is not None
+        return err_resp
+    body = await request.json() if (await request.body()) else {}
+    try:
+        updated = _credentials.update_credential(
+            request.app.state.cfg,
+            cred_id,
+            title=body.get("title") if "title" in body else None,
+            site=body.get("site") if "site" in body else None,
+            account=body.get("account") if "account" in body else None,
+            domains=body.get("domains") if "domains" in body else None,
+            tags=body.get("tags") if "tags" in body else None,
+            notes=body.get("notes") if "notes" in body else None,
+        )
+    except Exception as exc:
+        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+    if updated is None:
+        return JSONResponse({"ok": False, "error": f"Credential {cred_id!r} not found"}, status_code=404)
+    return JSONResponse({"ok": True, "credential": updated})
+
+
+@router.delete("/api/ui/credentials/{cred_id}")
+async def api_ui_credentials_delete(cred_id: str, request: Request) -> Response:
+    """Delete a saved credential from the host vault."""
+    from . import credentials as _credentials
+    from . import gateway as _gw
+
+    env, err_resp = await _gw._resolve_ui_env(request)
+    if env is None:
+        assert err_resp is not None
+        return err_resp
+    deleted = _credentials.delete_credential(request.app.state.cfg, cred_id)
+    if not deleted:
+        return JSONResponse({"ok": False, "error": f"Credential {cred_id!r} not found"}, status_code=404)
+    return JSONResponse({"ok": True, "deleted": True, "credential_id": cred_id})

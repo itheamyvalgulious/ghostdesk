@@ -22,7 +22,15 @@ from .config import GhostDeskConfig
 DEFAULT_LOCK_TTL = 3600
 MAX_LOCK_TTL = 86400
 
+_LOCK_TOKEN_ALPHABET = "abcdefghjkmnpqrstuvwxyz23456789"
+_LOCK_TOKEN_LENGTH = 10
+
 _PUBLIC_FIELDS = ("agent_name", "purpose", "acquired_at", "expires_at")
+
+
+def _generate_short_token() -> str:
+    """Generate a compact, unambiguous alphanumeric lock/claim token."""
+    return "".join(secrets.choice(_LOCK_TOKEN_ALPHABET) for _ in range(_LOCK_TOKEN_LENGTH))
 
 
 _SCHEMA_INITED: set[str] = set()
@@ -66,6 +74,9 @@ def _init_schema(conn: sqlite3.Connection) -> None:
                     STOP_CLAIM_PURPOSE,
                 ),
             )
+        c.execute(
+            "CREATE INDEX IF NOT EXISTS idx_env_locks_token_hash ON env_locks(lock_token_hash)"
+        )
 
     run_wal_and_immediate(conn, _migrate)
 
@@ -163,7 +174,7 @@ def acquire(
                     ),
                 }
 
-            token = secrets.token_urlsafe(32)
+            token = _generate_short_token()
             expires_at = now + ttl
             conn.execute(
                 "INSERT INTO env_locks "
@@ -282,6 +293,41 @@ def get_lock(cfg: GhostDeskConfig, env: str) -> dict[str, Any] | None:
                 # Re-read under the write lock: a concurrent acquire may have already
                 # taken over the expired slot.
                 row = conn.execute("SELECT * FROM env_locks WHERE env=?", (env,)).fetchone()
+                conn.execute("COMMIT")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            return dict(row) if row is not None else None
+        return dict(row)
+    finally:
+        conn.close()
+
+
+def get_lock_by_token(cfg: GhostDeskConfig, lock_token: str) -> dict[str, Any] | None:
+    """Resolve an unexpired lock row directly by plaintext `lock_token` (SHA-256 hash lookup)."""
+    raw_tok = str(lock_token or "").strip()
+    if not raw_tok:
+        return None
+    tok_hash = hash_token(raw_tok)
+    now = time.time()
+    conn = _connect(cfg)
+    try:
+        row = conn.execute(
+            "SELECT * FROM env_locks WHERE lock_token_hash=?", (tok_hash,)
+        ).fetchone()
+        if row is None:
+            return None
+        if float(row["expires_at"]) <= now:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    "DELETE FROM env_locks WHERE env=? AND expires_at <= ?",
+                    (row["env"], now),
+                )
+                row = conn.execute(
+                    "SELECT * FROM env_locks WHERE lock_token_hash=?", (tok_hash,)
+                ).fetchone()
                 conn.execute("COMMIT")
             except Exception:
                 if conn.in_transaction:
@@ -496,7 +542,7 @@ def begin_delete(
             conn.execute("DELETE FROM env_locks WHERE expires_at <= ?", (now,))
             row = conn.execute("SELECT * FROM env_locks WHERE env=?", (env,)).fetchone()
             if row is None:
-                token = secrets.token_urlsafe(32)
+                token = _generate_short_token()
                 expires_at = now + DELETE_CLAIM_TTL
                 conn.execute(
                     "INSERT INTO env_locks "
@@ -558,7 +604,7 @@ def begin_delete(
                             f"or run `ghostdesk env unlock {env} --force` as host operator."
                         ),
                     }
-                token = secrets.token_urlsafe(32)
+                token = _generate_short_token()
                 expires_at = now + DELETE_CLAIM_TTL
                 conn.execute(
                     "UPDATE env_locks SET agent_name=?, purpose=?, lock_token_hash=?, expires_at=?, is_claim=1 WHERE env=?",

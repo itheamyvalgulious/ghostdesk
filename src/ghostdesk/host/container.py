@@ -1091,12 +1091,24 @@ class LocalProcessDriver(RuntimeDriver):
         log_dir.mkdir(parents=True, exist_ok=True)
 
         effective_gpu = env.gpu_mode
+        missing_gpu_dev = ""
         if effective_gpu == "intel" and not Path("/dev/dri/renderD128").exists():
-            effective_gpu = "cpu"
+            missing_gpu_dev = "/dev/dri/renderD128"
         elif effective_gpu == "nvidia" and not Path("/dev/dri/renderD129").exists():
-            effective_gpu = "cpu"
+            missing_gpu_dev = "/dev/dri/renderD129"
         elif effective_gpu == "wsl2" and not Path("/dev/dxg").exists():
-            effective_gpu = "cpu"
+            missing_gpu_dev = "/dev/dxg"
+        if missing_gpu_dev:
+            return {
+                "ok": False,
+                "driver": self.driver_name,
+                "gpu_mode": effective_gpu,
+                "error": "gpu_device_missing",
+                "detail": (
+                    f"GPU_MODE={effective_gpu} requires {missing_gpu_dev}; refusing silent fallback to CPU. "
+                    "Pass --gpu cpu explicitly to force software rendering."
+                ),
+            }
 
         wlr_sock = xdg_dir / "wlr-inputd.sock"
         sandbox_env = build_sandbox_env(

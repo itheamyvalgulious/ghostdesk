@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import os
 import shutil
 import time
 from typing import Any
 
 from ghostdesk.sandbox.desktop.sway import SwayController
+from ghostdesk.sandbox.subproc_log import (
+    close_subprocess_log,
+    open_subprocess_log,
+    tail_subprocess_log,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class WayvncManager:
@@ -45,6 +53,7 @@ class WayvncManager:
         self._anon_count: int = 0
         self._idle_task: asyncio.Task[None] | None = None
         self._lock = asyncio.Lock()
+        self.log_path: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -95,16 +104,30 @@ class WayvncManager:
                     env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
 
                     # Do not pass `--socket=` (added in wayvnc 0.7; rejected by Debian 12 wayvnc 0.5)
-                    self._proc = await asyncio.create_subprocess_exec(
-                        wayvnc_bin,
-                        self.host,
-                        str(self.port),
-                        stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
-                        env=env,
-                    )
+                    log_fp, log_path = open_subprocess_log("wayvnc")
+                    self.log_path = str(log_path) if log_path else None
+                    try:
+                        self._proc = await asyncio.create_subprocess_exec(
+                            wayvnc_bin,
+                            self.host,
+                            str(self.port),
+                            stdout=log_fp,
+                            stderr=log_fp,
+                            env=env,
+                        )
+                    finally:
+                        close_subprocess_log(log_fp)
                     started_now = True
                     await self._wait_tcp_ready(timeout=3.0)
+                    if not self.is_running:
+                        rc = self._proc.returncode if self._proc is not None else None
+                        tail = tail_subprocess_log("wayvnc", max_bytes=1024)
+                        logger.warning(
+                            "wayvnc failed to stay up (rc=%s, log=%s): %s",
+                            rc,
+                            self.log_path,
+                            tail or "<empty>",
+                        )
 
             return {
                 "ok": self.is_running,
@@ -113,6 +136,7 @@ class WayvncManager:
                 "running": self.is_running,
                 "started": started_now,
                 "active_clients": self.active_viewer_count,
+                "log_path": self.log_path,
             }
 
     async def release(self, client_id: str | None = None) -> dict[str, Any]:

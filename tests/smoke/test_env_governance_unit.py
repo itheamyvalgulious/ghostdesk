@@ -325,7 +325,7 @@ def test_second_agent_gets_env_locked_without_starting_container(
     first = _el_select(cfg, agent_a, agent_name="agent-A", purpose="run A")
     assert first["ok"] is True
     assert first["lock_token"]
-    assert first["access_token"]
+    assert "access_token" not in first
     assert first["lock"]["agent_name"] == "agent-A"
     assert set(first["lock"]) == {"agent_name", "purpose", "acquired_at", "expires_at"}
 
@@ -431,7 +431,7 @@ def test_unlocked_non_management_tool_returns_env_not_locked(
     agent_a = _el_client(cfg)
 
     blocked = _el_payload(_el_call(cfg, "default", "observe", {"mode": "auto"}, agent_a))
-    assert blocked["error"] == "env_not_locked"
+    assert blocked["error"] == "lock_token_required"
     assert "env_select" in blocked["hint"]
 
     # Env-management tools stay reachable without a lock.
@@ -442,11 +442,19 @@ def test_foreign_lock_blocks_non_management_tool(el_live_env: tuple[GhostDeskCon
     cfg, _ = el_live_env
     agent_a = _el_client(cfg)
     agent_b = _el_client(cfg)
-    _el_select(cfg, agent_a, agent_name="agent-A")
+    sel_a = _el_select(cfg, agent_a, agent_name="agent-A")
 
-    blocked = _el_payload(_el_call(cfg, "default", "profile_list", {}, agent_b))
-    assert blocked["error"] == "env_locked"
-    assert blocked["locked_by"]["agent_name"] == "agent-A"
+    no_tok = _el_payload(_el_call(cfg, "default", "profile_list", {}, agent_b))
+    assert no_tok["error"] == "lock_token_required"
+
+    hijack = _el_payload(
+        _el_call(cfg, "default", "profile_list", {"lock_token": sel_a["lock_token"]}, agent_b)
+    )
+    assert hijack["error"] == "lock_not_owned"
+
+    blocked_sel = _el_select(cfg, agent_b, agent_name="agent-B")
+    assert blocked_sel["error"] == "env_locked"
+    assert blocked_sel["locked_by"]["agent_name"] == "agent-A"
 
 def test_env_stop_default_releases_lock_and_can_keep_it(
     el_live_env: tuple[GhostDeskConfig, _el_FakeDriver],
@@ -1074,7 +1082,7 @@ def test_database_stores_only_lock_token_hash(el_live_env: tuple[GhostDeskConfig
     assert row[0] != lock_token
     raw_db = Path(cfg.oauth_db_path).read_bytes()
     assert lock_token.encode("utf-8") not in raw_db
-    assert selected["access_token"].encode("utf-8") not in raw_db
+    assert "access_token" not in selected
 
 def test_read_timeout_maps_to_504_action_timeout() -> None:
     env = container.SandboxEnvConfig(name="env-x", daemon_token="t")
@@ -1116,7 +1124,7 @@ def test_agent_runner_locks_before_run_and_unlocks_after() -> None:
     assert select_args["env"] == "default"
     assert select_args["agent_name"] == "runner-agent"
     assert "finish the task" in select_args["purpose"]
-    assert runner.mcp.access_token == "env-token"
+    assert runner._active_lock_token == "runner-lock-token"
 
     asyncio.run(runner._release_env_lock())
     unlock_name, unlock_args = stub.calls[-1]
@@ -1725,8 +1733,9 @@ def test_agent_runner_expired_token_reengages_target_env(tmp_path: Path) -> None
     runner.mcp.token_expires_at = 0.0
 
     token = asyncio.run(runner.mcp._ensure_token())
-    assert token == "target-token"
-    assert order == ["authenticate", "env_select"]
+    assert token == "home-token"
+    assert runner._active_lock_token == "old-lock"
+    assert order == ["authenticate"]
 
 def test_agent_runner_fresh_check_reengages_with_stub_client() -> None:
     runner = GhostDeskAgentRunner(
@@ -1774,9 +1783,9 @@ def test_agent_runner_fresh_check_reengages_with_stub_client() -> None:
     runner.mcp = stub  # type: ignore[assignment]
     runner._active_lock_token = "old-lock"
     asyncio.run(runner._ensure_target_token_fresh())
-    assert stub.access_token == "target-token"
-    assert ("env_select", stub.calls[1][1]) in stub.calls
-    assert stub.calls[1][1].get("lock_token") == "old-lock"
+    assert stub.access_token == "home-token"
+    assert runner._active_lock_token == "old-lock"
+    assert stub.calls[0][0] == "authenticate"
 
 def test_agent_runner_reauth_env_mismatch_raises_no_drift(tmp_path: Path) -> None:
     runner = GhostDeskAgentRunner(
@@ -1818,7 +1827,7 @@ def test_agent_runner_reauth_env_mismatch_raises_no_drift(tmp_path: Path) -> Non
     runner.mcp.access_token = "expired"
     runner.mcp.token_expires_at = 0.0
     with pytest.raises(RuntimeError, match="refusing silent env drift"):
-        asyncio.run(runner.mcp._ensure_token())
+        asyncio.run(runner._engage_env_lock("task purpose"))
 
 def test_chrome_restore_passthrough_no_js_eval_env_var(tmp_path: Path, monkeypatch) -> None:
     _r2_clean_ghostdesk_env(monkeypatch)
@@ -2808,6 +2817,14 @@ class _r7_FakeStdin:
             }
         ) + "\n"
 
+    def _token_from_resp1(self) -> str:
+        for raw in self.out.buf.splitlines():
+            msg = json.loads(raw)
+            if msg.get("id") == 1:
+                payload = json.loads(msg["result"]["content"][0]["text"])
+                return str(payload.get("lock_token") or "")
+        return ""
+
     def readline(self) -> str:
         if self.stage == 0:
             self.stage = 1
@@ -2817,16 +2834,12 @@ class _r7_FakeStdin:
             )
         if self.stage == 1:
             self.stage = 2
-            return self._line(2, "screenshot", {})
+            token = self._token_from_resp1()
+            assert token, self.out.buf
+            return self._line(2, "screenshot", {"lock_token": token})
         if self.stage == 2:
             self.stage = 3
-            token = ""
-            for raw in self.out.buf.splitlines():
-                msg = json.loads(raw)
-                if msg.get("id") != 1:
-                    continue
-                payload = json.loads(msg["result"]["content"][0]["text"])
-                token = str(payload.get("lock_token") or "")
+            token = self._token_from_resp1()
             assert token, self.out.buf
             return self._line(
                 3, "env_delete",
@@ -2834,7 +2847,8 @@ class _r7_FakeStdin:
             )
         if self.stage == 3:
             self.stage = 4
-            return self._line(4, "screenshot", {})
+            token = self._token_from_resp1()
+            return self._line(4, "screenshot", {"lock_token": token})
         return ""
 
 def test_env_stop_unlocked_claim_blocks_select_during_down_then_clears(
@@ -2994,12 +3008,10 @@ def test_stdio_loop_select_routes_screenshot_and_delete_falls_back(
     assert responses[1]["result"]["isError"] is False
     delete_payload = json.loads(responses[2]["result"]["content"][0]["text"])
     assert delete_payload["ok"] is True and delete_payload["deleted"] is True
-    # After deleting the current env, routing fell back to the default env:
-    # the next screenshot is gated there (default is unlocked) and its
-    # payload names the default env, without touching any daemon.
+    # After deleting env2, its lock_token was released so reusing it fails
+    # with invalid_lock_token without touching any daemon.
     fallback_payload = json.loads(responses[3]["result"]["content"][0]["text"])
-    assert fallback_payload["error"] == "env_not_locked"
-    assert fallback_payload["env"] == "default"
+    assert fallback_payload["error"] == "invalid_lock_token"
     assert daemon_envs == ["env2"]
 
 def test_top_gate_env_create_bound_env_reloads_external_env(
@@ -3299,7 +3311,7 @@ def test_dispatch_observe_uses_daemon_compact_table(
 ) -> None:
     cfg, _ = r10_live_env
     agent = _r10_client(cfg)
-    _r10_select(cfg, agent)
+    selected = _r10_select(cfg, agent)
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
         assert path == "/observe"
@@ -3308,7 +3320,9 @@ def test_dispatch_observe_uses_daemon_compact_table(
         )
 
     monkeypatch.setattr(mcp_tools_mod, "_daemon_request", _fake_daemon)
-    result = _r10_call(cfg, "default", "observe", {"mode": "browser"}, agent)
+    result = _r10_call(
+        cfg, "default", "observe", {"mode": "browser", "lock_token": selected["lock_token"]}, agent
+    )
     text = result["content"][0]["text"]
     assert "## Grouped" in text
     assert "|SCROLL| scroll_y=42" in text
@@ -3325,7 +3339,9 @@ def test_real_lock_with_claim_display_names_is_not_claim(
     assert row is not None and row["is_claim"] == 0
 
     # Gate recognises the caller as holder (non-management tool passes gate).
-    listed = _r10_payload(_r10_call(cfg, "default", "profile_list", {}, agent))
+    listed = _r10_payload(
+        _r10_call(cfg, "default", "profile_list", {"lock_token": selected["lock_token"]}, agent)
+    )
     assert "profiles" in listed
 
     # env_stop(release_lock=false) keeps the real lock (does not delete it).
@@ -3341,7 +3357,9 @@ def test_real_lock_with_claim_display_names_is_not_claim(
     assert stopped["ok"] is True and stopped["lock_released"] is False
     row = env_lock.get_lock(cfg, "default")
     assert row is not None and row["is_claim"] == 0
-    listed = _r10_payload(_r10_call(cfg, "default", "profile_list", {}, agent))
+    listed = _r10_payload(
+        _r10_call(cfg, "default", "profile_list", {"lock_token": selected["lock_token"]}, agent)
+    )
     assert "profiles" in listed
 
 def test_claim_row_blocks_same_client_non_management_tools(
@@ -3354,7 +3372,9 @@ def test_claim_row_blocks_same_client_non_management_tools(
     row = env_lock.get_lock(cfg, "default")
     assert row is not None and row["is_claim"] == 1
 
-    blocked = _r10_payload(_r10_call(cfg, "default", "profile_list", {}, agent))
+    blocked = _r10_payload(
+        _r10_call(cfg, "default", "profile_list", {"lock_token": begun["claim_token"]}, agent)
+    )
     assert blocked["error"] == "env_locked"
 
 def test_legacy_claim_rows_migrated_and_backfilled(tmp_path: Path) -> None:
@@ -3427,8 +3447,7 @@ def test_verify_lock_holder_matches_legacy_atomic_path(
 def test_agent_runner_unlock_reauth_renews_with_old_token_then_clears() -> None:
     runner, stub = _r10_runner_with_stub()
     asyncio.run(runner._release_env_lock())
-    select_calls = [args for name, args in stub.calls if name == "env_select"]
-    assert select_calls and select_calls[0].get("lock_token") == "old-lock-token"
+    assert stub.access_token == "home-token"
     unlock_calls = [args for name, args in stub.calls if name == "env_unlock"]
     assert unlock_calls == [{"env": "default", "lock_token": "old-lock-token"}]
     assert runner._active_lock_token == ""
@@ -3750,23 +3769,23 @@ def test_explicit_zero_args_preserved_through_dispatch(
 
     # observe/ui_find results are wrapped text (not bare JSON): assert on
     # the payloads captured at the fake daemon boundary instead.
-    _r12_call(cfg, "default", "observe", {"mode": "markdown", "max_elements": 0, "text_max_chars": 0, "text_offset": 0}, agent)
+    _r12_call(cfg, "default", "observe", {"mode": "markdown", "max_elements": 0, "text_max_chars": 0, "text_offset": 0, "lock_token": selected["lock_token"]}, agent)
     assert captured["/observe"]["max_elements"] == 0
     assert captured["/observe"]["text_max_chars"] == 0
     assert captured["/observe"]["text_offset"] == 0
 
-    _r12_call(cfg, "default", "ui_find", {"limit": 0, "offset": 0}, agent)
+    _r12_call(cfg, "default", "ui_find", {"limit": 0, "offset": 0, "lock_token": selected["lock_token"]}, agent)
     assert captured["/ui_find"]["limit"] == 0
     assert captured["/ui_find"]["offset"] == 0
 
-    _r12_call(cfg, "default", "screenshot", {"max_width": 0}, agent)
+    _r12_call(cfg, "default", "screenshot", {"max_width": 0, "lock_token": selected["lock_token"]}, agent)
     assert captured["/screenshot"]["max_width"] == 0
 
-    _r12_call(cfg, "default", "ui_action", {"action": "invoke", "index": 0}, agent)
+    _r12_call(cfg, "default", "ui_action", {"action": "invoke", "index": 0, "lock_token": selected["lock_token"]}, agent)
     assert captured["/ui_action"]["index"] == 0
 
     # Absent values still default exactly as before.
-    _r12_call(cfg, "default", "ui_find", {}, agent)
+    _r12_call(cfg, "default", "ui_find", {"lock_token": selected["lock_token"]}, agent)
     assert captured["/ui_find"]["limit"] == 20
     assert captured["/ui_find"]["offset"] == 0
 
@@ -4171,7 +4190,7 @@ def test_batch_flat_and_benign_steps_do_not_regress(
     _r14_clean_ghostdesk_env(monkeypatch)
     cfg = _r14_cfg(tmp_path)
     agent = _r14_client(cfg)
-    _r14_select(cfg, agent)
+    selected = _r14_select(cfg, agent)
     paths: list[str] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -4185,7 +4204,7 @@ def test_batch_flat_and_benign_steps_do_not_regress(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "invoke", "text": "Pay now"}]},
+            {"steps": [{"action": "invoke", "text": "Pay now"}], "lock_token": selected["lock_token"]},
             agent,
         )
     )
@@ -4204,7 +4223,8 @@ def test_batch_flat_and_benign_steps_do_not_regress(
                         "action": "ui_action",
                         "ui_action": {"action": "invoke", "text": "Save"},
                     }
-                ]
+                ],
+                "lock_token": selected["lock_token"],
             },
             agent,
         )
@@ -4218,7 +4238,7 @@ def test_batch_flat_and_benign_steps_do_not_regress(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}]},
+            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}], "lock_token": selected["lock_token"]},
             agent,
         )
     )
@@ -4795,9 +4815,12 @@ def test_profile_list_restricted_client_sees_only_own_profiles(
     orphan.mkdir(parents=True)
     (orphan / "Cookies").write_text("victim-cookie-jar", encoding="utf-8")
     restricted = _r15_client(cfg, bound="sandbox-a", allowed=["sandbox-a"])
-    assert _r15_select(cfg, restricted, "sandbox-a")["ok"] is True
+    sel = _r15_select(cfg, restricted, "sandbox-a")
+    assert sel["ok"] is True
 
-    out = _r15_payload(_r15_call(cfg, "sandbox-a", "profile_list", {}, restricted))
+    out = _r15_payload(
+        _r15_call(cfg, "sandbox-a", "profile_list", {"lock_token": sel["lock_token"]}, restricted)
+    )
     names = [p["name"] for p in out["profiles"]]
     assert "sandbox-a" in names
     assert "victim-prof" not in names
@@ -4880,7 +4903,7 @@ def test_batch_actions_timeout_s_passed_through_to_daemon(
     _r15_clean_ghostdesk_env(monkeypatch)
     cfg = _r15_cfg(tmp_path)
     agent = _r15_client(cfg)
-    _r15_select(cfg, agent)
+    sel = _r15_select(cfg, agent)
     captured: dict[str, Any] = {}
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -4897,6 +4920,7 @@ def test_batch_actions_timeout_s_passed_through_to_daemon(
             {
                 "steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}],
                 "timeout_s": 12.5,
+                "lock_token": sel["lock_token"],
             },
             agent,
         )
@@ -5031,11 +5055,12 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
     restricted = _r16_client(cfg, bound="sandbox-a", allowed=["sandbox-a"])
     selected = _r16_select(cfg, restricted, "sandbox-a")
     assert selected["ok"] is True
+    tok = selected["lock_token"]
 
     # list on the default profile: forbidden, no occupant leak.
     listed = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "list", "profile_name": "default"}, restricted)
+              {"action": "list", "profile_name": "default", "lock_token": tok}, restricted)
     )
     assert listed["error"] == "profile_forbidden"
     assert listed["profile"] == "default"
@@ -5047,7 +5072,7 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
     daemon_calls.clear()
     rolled = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "rollback", "profile_name": "default", "snapshot_name": "good"},
+              {"action": "rollback", "profile_name": "default", "snapshot_name": "good", "lock_token": tok},
               restricted)
     )
     assert rolled["error"] == "profile_forbidden"
@@ -5057,7 +5082,7 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
     # create/delete/clone-source on default: all forbidden, nothing made.
     created = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "create", "profile_name": "default", "snapshot_name": "pwned"},
+              {"action": "create", "profile_name": "default", "snapshot_name": "pwned", "lock_token": tok},
               restricted)
     )
     assert created["error"] == "profile_forbidden"
@@ -5065,7 +5090,7 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
 
     deleted = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "delete", "profile_name": "default", "snapshot_name": "good"},
+              {"action": "delete", "profile_name": "default", "snapshot_name": "good", "lock_token": tok},
               restricted)
     )
     assert deleted["error"] == "profile_forbidden"
@@ -5073,7 +5098,7 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
 
     cloned = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "clone", "profile_name": "default", "target_profile_name": "pwn-clone"},
+              {"action": "clone", "profile_name": "default", "target_profile_name": "pwn-clone", "lock_token": tok},
               restricted)
     )
     assert cloned["error"] == "profile_forbidden"
@@ -5082,7 +5107,7 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
     # Clone INTO a foreign existing profile is also refused.
     clone_into = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "clone", "profile_name": "sandbox-a", "target_profile_name": "default"},
+              {"action": "clone", "profile_name": "sandbox-a", "target_profile_name": "default", "lock_token": tok},
               restricted)
     )
     assert clone_into["error"] == "profile_forbidden"
@@ -5092,7 +5117,7 @@ def test_session_snapshot_restricted_client_blocked_on_foreign_profile(
     for prof in ("victim-prof", "ghost-prof"):
         out = _r16_payload(
             _r16_call(cfg, "sandbox-a", "session_snapshot",
-                  {"action": "list", "profile_name": prof}, restricted)
+                  {"action": "list", "profile_name": prof, "lock_token": tok}, restricted)
         )
         assert out["error"] == "profile_forbidden", (prof, out)
         assert out["profile"] == prof
@@ -5106,16 +5131,17 @@ def test_session_snapshot_restricted_client_own_profile_allowed(
     restricted = _r16_client(cfg, bound="sandbox-a", allowed=["sandbox-a"])
     selected = _r16_select(cfg, restricted, "sandbox-a")
     assert selected["ok"] is True
+    tok = selected["lock_token"]
 
     listed = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "list", "profile_name": "sandbox-a"}, restricted)
+              {"action": "list", "profile_name": "sandbox-a", "lock_token": tok}, restricted)
     )
     assert [s["snapshot"] for s in listed["snapshots"]] == ["own1"]
 
     created = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "create", "profile_name": "sandbox-a", "snapshot_name": "own2"},
+              {"action": "create", "profile_name": "sandbox-a", "snapshot_name": "own2", "lock_token": tok},
               restricted)
     )
     assert created["snapshot"] == "own2"
@@ -5123,7 +5149,7 @@ def test_session_snapshot_restricted_client_own_profile_allowed(
     (cfg.profiles_dir / "sandbox-a" / "keep.txt").write_text("tampered", encoding="utf-8")
     rolled = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "rollback", "profile_name": "sandbox-a", "snapshot_name": "own1"},
+              {"action": "rollback", "profile_name": "sandbox-a", "snapshot_name": "own1", "lock_token": tok},
               restricted)
     )
     assert rolled["ok"] is True
@@ -5132,7 +5158,7 @@ def test_session_snapshot_restricted_client_own_profile_allowed(
     # Clone to a fresh destination name still works for the owner.
     cloned = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "clone", "profile_name": "sandbox-a", "target_profile_name": "own-clone"},
+              {"action": "clone", "profile_name": "sandbox-a", "target_profile_name": "own-clone", "lock_token": tok},
               restricted)
     )
     assert cloned["ok"] is True
@@ -5149,7 +5175,7 @@ def test_session_snapshot_stdio_exempt_and_synthetic_default_allowed(
     assert selected["ok"] is True
     listed = _r16_payload(
         _r16_call(cfg, "sandbox-a", "session_snapshot",
-              {"action": "list", "profile_name": "default"}, None)
+              {"action": "list", "profile_name": "default", "lock_token": selected["lock_token"]}, None)
     )
     assert [s["snapshot"] for s in listed["snapshots"]] == ["good"]
     assert _r16_unlock(cfg, None, "sandbox-a", selected["lock_token"])["ok"] is True
@@ -5178,7 +5204,7 @@ def test_session_snapshot_stdio_exempt_and_synthetic_default_allowed(
     assert sel2["ok"] is True
     listed2 = _r16_payload(
         _r16_call(cfg2, "sandbox-a", "session_snapshot",
-              {"action": "list", "profile_name": "mainprof"}, granted)
+              {"action": "list", "profile_name": "mainprof", "lock_token": sel2["lock_token"]}, granted)
     )
     assert [s["snapshot"] for s in listed2["snapshots"]] == ["m1"]
     assert _r16_unlock(cfg2, granted, "sandbox-a", sel2["lock_token"])["ok"] is True
@@ -6170,7 +6196,7 @@ def test_batch_actions_explicit_timeout_s_http_timeout_aligned(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "wait", "ms": 1}], "timeout_s": 600},
+            {"steps": [{"action": "wait", "ms": 1}], "timeout_s": 600, "lock_token": acquired["lock_token"]},
             client,
         )
     )
@@ -6183,7 +6209,7 @@ def test_batch_actions_explicit_timeout_s_http_timeout_aligned(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "wait", "ms": 1}]},
+            {"steps": [{"action": "wait", "ms": 1}], "lock_token": acquired["lock_token"]},
             client,
         )
     )
@@ -6217,10 +6243,22 @@ def test_bound_env_deleted_env_list_and_env_select_reachable(
         )
     )
     assert selected["ok"] is True and selected["env"] == "default"
+    assert selected["lock_token"]
 
-    # Non-exempt tools stay gated on the dead bound env.
+    # Non-management tools without lock_token return lock_token_required, while
+    # selecting the deleted env itself returns env_not_found.
     blocked = _r19_payload(_r19_call(cfg, "alpha", "observe", {}, client))
-    assert "unavailable" in str(blocked.get("error") or "")
+    assert blocked.get("error") == "lock_token_required"
+    dead_sel = _r19_payload(
+        _r19_call(
+            cfg,
+            "alpha",
+            "env_select",
+            {"env": "alpha", "agent_name": "agent-A", "purpose": "dead"},
+            client,
+        )
+    )
+    assert dead_sel.get("error") == "env_not_found"
 
 def test_gateway_bound_env_deleted_env_list_via_http(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, r19_fake_driver: _r19_FakeDriver
@@ -6249,13 +6287,27 @@ def test_gateway_bound_env_deleted_env_list_via_http(
         text = resp.json()["result"]["content"][0]["text"]
         listed = json.loads(text)
         assert "default" in [e["name"] for e in listed["environments"]]
-        # A non-exempt tool on the dead bound env still 401s at gateway.
+        # Connection-level Bearer stays valid for discovery even when bound env
+        # was deleted; operational tools still fail closed without lock_token.
         resp2 = http.post(
             "/mcp",
             json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
             headers={"Authorization": f"Bearer {token}"},
         )
-        assert resp2.status_code == 401, resp2.text
+        assert resp2.status_code == 200, resp2.text
+        resp3 = http.post(
+            "/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "observe", "arguments": {}},
+            },
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert resp3.status_code == 200, resp3.text
+        obs_payload = json.loads(resp3.json()["result"]["content"][0]["text"])
+        assert obs_payload["error"] == "lock_token_required"
 
 def test_cli_env_stop_refusal_force_and_claim_retry(
     tmp_path: Path,
@@ -6870,7 +6922,7 @@ def test_crop_zoom_scroll_to_passthrough(
             cfg,
             "default",
             "crop_zoom",
-            {"ref": "@e1", "snapshot_id": "snap-9", "fresh": False},
+            {"ref": "@e1", "snapshot_id": "snap-9", "fresh": False, "lock_token": acquired["lock_token"]},
             client,
         )
     )
@@ -6884,7 +6936,7 @@ def test_crop_zoom_scroll_to_passthrough(
             cfg,
             "default",
             "scroll_to",
-            {"percent": 0.5, "window_id": 7, "snapshot_id": "snap-9"},
+            {"percent": 0.5, "window_id": 7, "snapshot_id": "snap-9", "lock_token": acquired["lock_token"]},
             client,
         )
     )

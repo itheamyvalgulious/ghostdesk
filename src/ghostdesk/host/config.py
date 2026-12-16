@@ -304,6 +304,7 @@ class GhostDeskConfig:
     block_private_networks: bool = True
     allow_localhost_fixtures: bool = False
     allowed_localhost_ports: list[int] = field(default_factory=list)
+    allow_gateway_ui: bool = True
 
     default_env: str = "default"
     default_profile: str = "default"
@@ -449,6 +450,10 @@ class GhostDeskConfig:
     @property
     def oauth_db_path(self) -> Path:
         return self.state_dir / "oauth.db"
+
+    @property
+    def credentials_db_path(self) -> Path:
+        return self.state_dir / "credentials.db"
 
     @property
     def uploads_dir(self) -> Path:
@@ -965,6 +970,7 @@ class GhostDeskConfig:
             "allowed_localhost_ports = ["
             + ", ".join(str(int(p)) for p in (self.allowed_localhost_ports or []))
             + "]",
+            f"allow_gateway_ui = {_b(self.allow_gateway_ui)}",
             f"default_env = {_q(self.default_env)}",
             f"default_profile = {_q(self.default_profile)}",
             f"image_name = {_q(self.image_name)}",
@@ -1171,6 +1177,7 @@ def _load_config_and_raw(
         "GHOSTDESK_REVIEWER_ENABLED": "reviewer_enabled",
         "GHOSTDESK_BLOCK_PRIVATE_NETWORKS": "block_private_networks",
         "GHOSTDESK_ALLOW_LOCALHOST_FIXTURES": "allow_localhost_fixtures",
+        "GHOSTDESK_ALLOW_GATEWAY_UI": "allow_gateway_ui",
     }
     for env_key, attr in bool_env_map.items():
         if env_key in os.environ:

@@ -474,7 +474,6 @@
         "init_module",
         "ioperm",
         "iopl",
-        "kcmp",
         "kexec_file_load",
         "kexec_load",
         "keyctl",
@@ -521,6 +520,20 @@
       ],
       "action": "SCMP_ACT_ERRNO",
       "errnoRet": 1
+    },
+    {
+      "comment": "Allow kcmp(KCMP_FILE=0) only for Mesa/GBM/Vulkan DRM fd deduplication",
+      "names": [
+        "kcmp"
+      ],
+      "action": "SCMP_ACT_ALLOW",
+      "args": [
+        {
+          "index": 2,
+          "value": 0,
+          "op": "SCMP_CMP_EQ"
+        }
+      ]
     }
   ]
 }

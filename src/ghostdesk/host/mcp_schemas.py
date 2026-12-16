@@ -162,7 +162,7 @@ TOOLS: list[dict[str, Any]] = [
     # --- Visual Inspection ---
     {
         "name": "screenshot",
-        "description": "Capture lossless PNG screenshot of full desktop or region (always returns an MCP image/png block; call with {} for full screen, optional Set-of-Mark overlay).",
+        "description": "Capture lossless PNG screenshot of full desktop or region (always returns an MCP image/png block; omit `region` for full screen, optional Set-of-Mark overlay; pass `lock_token`).",
         "inputSchema": _schema(
             {
                 "region": {
@@ -259,11 +259,21 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "press",
-        "description": "Press keyboard key or chord (e.g. 'Enter', 'Escape', 'Tab', 'Ctrl+L', 'Ctrl+Shift+T') with humanized dwell timing.",
+        "description": (
+            "Press keyboard key or chord (e.g. 'Enter', 'Escape', 'Tab', 'Ctrl+L', 'Ctrl+Shift+T'). "
+            "Use `state='tap'` (default) for a full press+release, `state='down'` to hold a key/modifier, "
+            "or `state='up'` to release (supports `keys='all'`)."
+        ),
         "inputSchema": _schema(
             {
-                "keys": {"type": "string", "description": "Key name or chord such as 'Ctrl+V' or 'Enter'."},
-                "hold_ms": {"type": "integer", "description": "Optional explicit key hold duration in ms."},
+                "keys": {"type": "string", "description": "Key name or chord such as 'Ctrl+V' or 'Enter' (or 'all' when state='up')."},
+                "state": {
+                    "type": "string",
+                    "enum": ["tap", "down", "up"],
+                    "default": "tap",
+                    "description": "Key action state: 'tap' (default), 'down' (press and hold), or 'up' (release).",
+                },
+                "hold_ms": {"type": "integer", "description": "Optional explicit key hold duration in ms (when state='tap')."},
                 "cadence": CADENCE_SCHEMA,
                 "verify": VERIFY_SCHEMA,
             },
@@ -375,13 +385,91 @@ TOOLS: list[dict[str, Any]] = [
         ),
     },
     {
+        "name": "mouse_down",
+        "description": (
+            "Move pointer (optional: if ref/text/(x,y) is omitted, presses at current cursor position) "
+            "and press & HOLD a mouse button without releasing. Pair with `mouse_move` + `observe`/`screenshot` "
+            "+ `mouse_up` for staged drags (drag -> inspect without releasing -> drag further -> release)."
+        ),
+        "inputSchema": _schema(
+            {
+                "ref": {"type": "string", "description": "Optional @eN target to move to before pressing."},
+                "text": {"type": "string", "description": "Optional visible text target to move to before pressing."},
+                "role": {"type": "string"},
+                "index": {"type": "integer"},
+                "near_text": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "exact": {"type": "boolean", "description": "Move to exact bbox center instead of Gaussian safe-zone (default: false)."},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right", "middle"], "default": "left"},
+                "modifiers": {"type": "array", "items": {"type": "string"}},
+                "coord_space": COORD_SPACE_SCHEMA,
+                "cadence": CADENCE_SCHEMA,
+                "verify": VERIFY_SCHEMA,
+            }
+        ),
+    },
+    {
+        "name": "mouse_move",
+        "description": (
+            "Move pointer along a humanized trajectory to `ref`/`text`/`(x, y)` or by relative delta `(dx, dy)` "
+            "WITHOUT changing held mouse button state. When a button is held (`mouse_down`), overshoot is automatically "
+            "disabled so staged drags never snap back past the target."
+        ),
+        "inputSchema": _schema(
+            {
+                "ref": {"type": "string"},
+                "text": {"type": "string"},
+                "role": {"type": "string"},
+                "index": {"type": "integer"},
+                "near_text": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "exact": {"type": "boolean", "description": "Exact landing (defaults to true for explicit (x,y)/(dx,dy), false for bbox)."},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "dx": {"type": "number", "description": "Relative horizontal offset from current cursor position."},
+                "dy": {"type": "number", "description": "Relative vertical offset from current cursor position."},
+                "coord_space": COORD_SPACE_SCHEMA,
+                "cadence": CADENCE_SCHEMA,
+                "verify": VERIFY_SCHEMA,
+            }
+        ),
+    },
+    {
+        "name": "mouse_up",
+        "description": (
+            "Optionally finish moving to `ref`/`text`/`(x, y)`/`(dx, dy)` while held, then release mouse `button` "
+            "(`left`, `right`, `middle`, or `all` to release every held button)."
+        ),
+        "inputSchema": _schema(
+            {
+                "ref": {"type": "string"},
+                "text": {"type": "string"},
+                "role": {"type": "string"},
+                "index": {"type": "integer"},
+                "near_text": {"type": "string"},
+                "snapshot_id": {"type": "string"},
+                "exact": {"type": "boolean"},
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "dx": {"type": "number"},
+                "dy": {"type": "number"},
+                "button": {"type": "string", "enum": ["left", "right", "middle", "all"], "default": "left"},
+                "coord_space": COORD_SPACE_SCHEMA,
+                "cadence": CADENCE_SCHEMA,
+                "verify": VERIFY_SCHEMA,
+            }
+        ),
+    },
+    {
         "name": "batch_actions",
-        "description": "Execute a low-latency sequence of humanized UI or real-time game actions (`click`, `drag`, `press`, `type`, `scroll`, `scroll_to`, `hover`, `wait`, embedded `ui_action`, up to 80 steps) in one burst, optionally returning a fresh screenshot. Scroll steps accept `amount`/`dx`/`dy` plus `unit` (`axis`|`notch`|`px`|`viewport`), same semantics as the `scroll` tool; `scroll_to` steps accept `ref`/`selector`/`text`/`percent` (plus `role`/`index`/`near_text`), same semantics as the `scroll_to` tool. Embedded `ui_action` steps name the tool (`tool`/`name`/`op`='ui_action') with semantic `action`='invoke'|'set_value' (a bare `invoke`/`set_value` action kind is also recognised) plus the `ui_action` tool's parameters. `verify='end'` (default) runs the whole batch unverified then verifies once at the end; 'each' verifies per step; 'none' skips verification.",
+        "description": "Execute a low-latency sequence of humanized UI or real-time game actions (`click`, `drag`, `mouse_down`, `mouse_move`, `mouse_up`, `press`, `key_down`, `key_up`, `type`, `scroll`, `scroll_to`, `hover`, `wait`, embedded `ui_action`, up to 80 steps) in one burst, optionally returning a fresh screenshot. Scroll steps accept `amount`/`dx`/`dy` plus `unit` (`axis`|`notch`|`px`|`viewport`), same semantics as the `scroll` tool; `scroll_to` steps accept `ref`/`selector`/`text`/`percent` (plus `role`/`index`/`near_text`), same semantics as the `scroll_to` tool. Embedded `ui_action` steps name the tool (`tool`/`name`/`op`='ui_action') with semantic `action`='invoke'|'set_value' (a bare `invoke`/`set_value` action kind is also recognised) plus the `ui_action` tool's parameters. `verify='end'` (default) runs the whole batch unverified then verifies once at the end; 'each' verifies per step; 'none' skips verification.",
         "inputSchema": _schema(
             {
                 "steps": {
                     "type": "array",
-                    "description": "Ordered list of action objects, each with `action` ('click'|'drag'|'press'|'type'|'scroll'|'scroll_to'|'hover'|'wait'|'ui_action') plus that action's parameters (or `ms` for 'wait'). 'scroll_to' steps take `ref`/`selector`/`text`/`percent` (+`role`/`index`/`near_text`). 'ui_action' steps instead carry `tool`/`name`/`op`='ui_action' with semantic `action`='invoke'|'set_value' plus `ref`/`text` (+`index`/`role`/`near_text`/`window_id`/`snapshot_id`/`action_name`/`value`); a bare `invoke`/`set_value` action kind is likewise recognised as `ui_action`.",
+                    "description": "Ordered list of action objects, each with `action` ('click'|'drag'|'mouse_down'|'mouse_move'|'mouse_up'|'press'|'key_down'|'key_up'|'type'|'scroll'|'scroll_to'|'hover'|'wait'|'ui_action') plus that action's parameters (or `ms` for 'wait'). 'scroll_to' steps take `ref`/`selector`/`text`/`percent` (+`role`/`index`/`near_text`). 'ui_action' steps instead carry `tool`/`name`/`op`='ui_action' with semantic `action`='invoke'|'set_value' plus `ref`/`text` (+`index`/`role`/`near_text`/`window_id`/`snapshot_id`/`action_name`/`value`); a bare `invoke`/`set_value` action kind is likewise recognised as `ui_action`.",
                     "items": {"type": "object"},
                 },
                 "cadence": CADENCE_SCHEMA,
@@ -451,8 +539,9 @@ TOOLS: list[dict[str, Any]] = [
         "name": "browser_open",
         "description": (
             "Launch/navigate real headed Google Chrome Stable (`stealth_cdp` pipe or `zero_cdp`) to `url`. "
-            "NetworkGuard blocks private/loopback targets by design: GhostDesk control ports (gateway/daemon/VNC) "
-            "are never reachable from here, and file:// is allowed only under /workspace — serve local fixtures "
+            "NetworkGuard blocks private/loopback targets by design: daemon/VNC ports and gateway `/oauth/*` or "
+            "`/mcp` paths are blocked, while GhostDesk `/ui` Web Console URLs on `gateway_port` are allowed when "
+            "`allow_gateway_ui=True`, and file:// is allowed only under /workspace — serve local fixtures "
             "from /workspace (file_stage box=workspace) instead of /tmp or localhost debug ports."
         ),
         "inputSchema": _schema(
@@ -672,7 +761,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Create a new isolated sandbox environment (separate container, Chrome profile, workspace, auto-assigned daemon/VNC ports) "
             "and optionally start it now. Pass `agent_name` + `purpose` together to take the exclusive lock before startup and receive "
-            "a one-time `lock_token`. "
+            "a one-time `lock_token` (pass this `lock_token` directly to subsequent operational tool calls without needing to call `env_select`). "
             "On an already-existing env the caller must be within its `allowed_envs` (no auto-grant)."
         ),
         "inputSchema": _schema(
@@ -699,12 +788,13 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "env_select",
         "description": (
-            "Take (or renew) the exclusive lock on `env`, optionally start it if down, and issue a new short-lived Bearer token "
-            "scoped to it (on HTTP `/mcp`, call `/mcp` again with that token; `mcp-stdio` automatically switches to the selected env). "
-            "`agent_name` + `purpose` are REQUIRED: another agent holding the lock "
-            "returns error='env_locked' with `locked_by` and the container is NOT started. Renew by passing the original `lock_token` "
-            "(`lock_ttl` seconds, max 86400). Every non-env-management tool requires this lock. If any tool returns error='env_offline', "
-            "call this once with start_if_down=true and then retry the original call — do not retry-loop the failing call."
+            "Take (or renew) the exclusive lock on `env`, optionally start it if down, and return a short "
+            "`lock_token`. Pass this `lock_token` as an argument in EVERY subsequent operational tool call "
+            "to route directly to `env` and prove exclusive ownership (multiple parallel agents can share one MCP connection). "
+            "`agent_name` + `purpose` are REQUIRED: another agent holding the lock returns error='env_locked' "
+            "with `locked_by` and the container is NOT started. Renew by passing the original `lock_token` "
+            "(`lock_ttl` seconds, max 86400). If any tool returns error='env_offline', call this once with "
+            "start_if_down=true (with your `lock_token`) and then retry the original call."
         ),
         "inputSchema": _schema(
             {
@@ -716,7 +806,6 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "integer",
                     "description": "Lock lifetime in seconds after acquiring/renewing (default 3600, max 86400).",
                 },
-                "ttl": {"type": "integer", "description": "Bearer token lifetime in seconds (default 3600)."},
                 "start_if_down": {"type": "boolean", "description": "Start the environment when its daemon is unreachable (default: false)."},
             },
             ["env", "agent_name", "purpose"],
@@ -803,4 +892,119 @@ TOOLS: list[dict[str, Any]] = [
             ["action"],
         ),
     },
+    # --- Browser Credential Vault (cross-env reusable login state) ---
+    {
+        "name": "credential_list",
+        "description": (
+            "List saved reusable browser login credentials from the host vault (titles, sites, domains, accounts, "
+            "captured/updated/last-used timestamps, expiry status, tags). Never exposes raw cookie or token values. "
+            "Can be called before env_create/env_select (no lock_token required)."
+        ),
+        "inputSchema": _schema(
+            {
+                "query": {"type": "string", "description": "Case-insensitive search across title, site, account, notes, domains, tags."},
+                "site": {"type": "string", "description": "Filter by site URL or base domain."},
+                "domain": {"type": "string", "description": "Filter by domain match."},
+                "account": {"type": "string", "description": "Filter by account/username substring."},
+                "tag": {"type": "string", "description": "Filter by exact tag."},
+                "limit": {"type": "integer", "description": "Max entries to return (default 100, max 500)."},
+            }
+        ),
+    },
+    {
+        "name": "credential_manage",
+        "description": (
+            "Inspect metadata (`get`), edit metadata (`update`: title/site/account/domains/tags/notes), or `delete` "
+            "a saved browser credential in the host vault. Never exposes raw cookie/token values (no lock_token required)."
+        ),
+        "inputSchema": _schema(
+            {
+                "action": {"type": "string", "enum": ["get", "update", "delete"]},
+                "credential_id": {"type": "string", "description": "Target credential ID (e.g. 'cred_...')."},
+                "title": {"type": "string", "description": "Updated human-readable title (for action='update')."},
+                "site": {"type": "string", "description": "Updated primary site URL (for action='update')."},
+                "account": {"type": "string", "description": "Updated account/username label (for action='update')."},
+                "domains": {"type": "array", "items": {"type": "string"}, "description": "Updated domain allowlist (for action='update')."},
+                "tags": {"type": "array", "items": {"type": "string"}, "description": "Updated tags (for action='update')."},
+                "notes": {"type": "string", "description": "Updated notes (for action='update')."},
+            },
+            ["action", "credential_id"],
+        ),
+    },
+    {
+        "name": "credential_save",
+        "description": (
+            "Salvage browser login state (cookies incl. HttpOnly + matching open-tab localStorage) from the locked "
+            "environment's Chrome into the host Credential Vault so it survives `env_delete` and can be reused by "
+            "any other environment. Raw secrets stay on the host and are never returned to the agent."
+        ),
+        "inputSchema": _schema(
+            {
+                "title": {"type": "string", "description": "Human-readable label (defaults to active page title / host)."},
+                "site": {"type": "string", "description": "Site URL (defaults to active browser tab URL)."},
+                "account": {"type": "string", "description": "Account/username label for disambiguation."},
+                "domains": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Domains to capture (defaults to base domain of `site`).",
+                },
+                "include_all_domains": {"type": "boolean", "description": "Capture all cookies in the browser profile instead of scoping to `domains` (default: false)."},
+                "include_local_storage": {"type": "boolean", "description": "Capture localStorage from matching open tabs (default: true)."},
+                "include_session_storage": {"type": "boolean", "description": "Also capture sessionStorage from matching open tabs (default: false)."},
+                "start_browser_if_stopped": {"type": "boolean", "description": "Start Chrome in stealth_cdp if stopped to read its profile cookies (default: true)."},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "notes": {"type": "string"},
+                "credential_id": {"type": "string", "description": "Optional existing credential_id to refresh in place."},
+            }
+        ),
+    },
+    {
+        "name": "credential_apply",
+        "description": (
+            "Inject a saved credential from the host Credential Vault directly into the locked environment's Chrome "
+            "(cookies + origin localStorage) and optionally open the target site, without exposing raw secrets to the agent."
+        ),
+        "inputSchema": _schema(
+            {
+                "credential_id": {"type": "string", "description": "Saved credential ID from credential_list."},
+                "open_site": {"type": "boolean", "description": "Navigate to `url` or saved `site` after injecting (default: true)."},
+                "url": {"type": "string", "description": "Optional override URL to open after injecting."},
+                "clear_existing": {"type": "boolean", "description": "Delete existing cookies for matching domains before injecting (default: false)."},
+                "wait_until": {"type": "string", "enum": ["settled", "domcontentloaded", "none"], "default": "settled"},
+            },
+            ["credential_id"],
+        ),
+    },
 ]
+
+ENV_MANAGEMENT_TOOLS = frozenset(
+    {
+        "env_list",
+        "env_create",
+        "env_select",
+        "env_unlock",
+        "env_stop",
+        "env_delete",
+        "credential_list",
+        "credential_manage",
+    }
+)
+
+LOCK_TOKEN_SCHEMA: dict[str, Any] = {
+    "type": "string",
+    "description": (
+        "Short lock_token returned by env_select (or env_create with agent_name+purpose). "
+        "Required on every operational tool call: routes directly to that locked environment "
+        "and proves exclusive ownership."
+    ),
+}
+
+for _tool_def in TOOLS:
+    if _tool_def["name"] in ENV_MANAGEMENT_TOOLS:
+        continue
+    _schema_obj = _tool_def["inputSchema"]
+    _props = _schema_obj.setdefault("properties", {})
+    _props["lock_token"] = LOCK_TOKEN_SCHEMA
+    _req = _schema_obj.setdefault("required", [])
+    if "lock_token" not in _req:
+        _req.append("lock_token")

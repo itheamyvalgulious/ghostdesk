@@ -185,37 +185,96 @@ export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=sway
 export MOZ_ENABLE_WAYLAND=1
 
-# 2. Configure GPU_MODE for headless wlroots / Mesa / EGL
+# 2. Configure GPU_MODE for headless wlroots / Mesa / EGL (hardware GPU default, NO software fallback)
+export GHOSTDESK_LOG_DIR="${GHOSTDESK_LOG_DIR:-${XDG_RUNTIME_DIR}/logs}"
+mkdir -p "${GHOSTDESK_LOG_DIR}"
+
 export GPU_MODE="${GPU_MODE:-intel}"
 export WLR_BACKENDS=headless
 export WLR_LIBINPUT_NO_DEVICES=1
+_GPU_PROBE_PY="${GHOSTDESK_GPU_PROBE_PYTHON:-/opt/ghostdesk-venv/bin/python}"
+
+_ghostdesk_pin_vulkan_icds() {
+  local _joined="" _p
+  for _p in "$@"; do
+    if [ -f "${_p}" ]; then
+      _joined="${_joined:+${_joined}:}${_p}"
+    fi
+  done
+  if [ -n "${_joined}" ]; then
+    export VK_ICD_FILENAMES="${VK_ICD_FILENAMES:-${_joined}}"
+    export VK_DRIVER_FILES="${VK_DRIVER_FILES:-${_joined}}"
+  fi
+}
+
+_ghostdesk_reject_software_overrides() {
+  if [ "${WLR_RENDERER:-}" = "pixman" ]; then
+    echo "[ghostdesk-entrypoint] FATAL: WLR_RENDERER=pixman is incompatible with GPU_MODE=${GPU_MODE} (no software fallback); set GPU_MODE=cpu explicitly to force software rendering" >&2
+    exit 1
+  fi
+  case "${GALLIUM_DRIVER:-}" in
+    llvmpipe|softpipe|swrast)
+      echo "[ghostdesk-entrypoint] FATAL: GALLIUM_DRIVER=${GALLIUM_DRIVER} is incompatible with GPU_MODE=${GPU_MODE} (no software fallback); set GPU_MODE=cpu explicitly" >&2
+      exit 1
+      ;;
+  esac
+}
 
 case "${GPU_MODE}" in
   intel)
+    unset LIBGL_ALWAYS_SOFTWARE || true
+    _ghostdesk_reject_software_overrides
     export WLR_RENDERER="${WLR_RENDERER:-gles2}"
     export WLR_RENDER_DRM_DEVICE="${WLR_RENDER_DRM_DEVICE:-/dev/dri/renderD128}"
-    if [ ! -e "${WLR_RENDER_DRM_DEVICE}" ]; then
-      echo "[ghostdesk-entrypoint] WARNING: ${WLR_RENDER_DRM_DEVICE} not present; falling back to pixman software renderer" >&2
-      unset WLR_RENDER_DRM_DEVICE || true
-      export WLR_RENDERER=pixman
-      export LIBGL_ALWAYS_SOFTWARE=1
+    if [ ! -c "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -r "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -w "${WLR_RENDER_DRM_DEVICE}" ]; then
+      echo "[ghostdesk-entrypoint] FATAL: GPU_MODE=intel requires accessible DRM render device '${WLR_RENDER_DRM_DEVICE}' (refusing software fallback)." >&2
+      echo "[ghostdesk-entrypoint] Diagnostic: id=$(id) dri=$(ls -la /dev/dri 2>&1 || true)" >&2
+      echo "[ghostdesk-entrypoint] Fix: pass --device /dev/dri/renderD128 and --group-add=keep-groups, or explicitly set GPU_MODE=cpu" >&2
+      exit 1
+    fi
+    _ghostdesk_pin_vulkan_icds \
+      /usr/share/vulkan/icd.d/intel_icd.*.json \
+      /usr/share/vulkan/icd.d/intel_icd.json \
+      /usr/share/vulkan/icd.d/intel_hasvk_icd.*.json \
+      /usr/share/vulkan/icd.d/intel_hasvk_icd.json
+    if [ -x "${_GPU_PROBE_PY}" ] && [ "${GHOSTDESK_SKIP_GPU_PROBE:-0}" != "1" ]; then
+      if ! _preflight_out="$("${_GPU_PROBE_PY}" -m ghostdesk.sandbox.gpu_probe --stage preflight --gpu-mode "${GPU_MODE}" --drm-device "${WLR_RENDER_DRM_DEVICE}" 2>&1)"; then
+        echo "[ghostdesk-entrypoint] FATAL: Intel GPU preflight probe failed (refusing software fallback): ${_preflight_out}" >&2
+        exit 1
+      fi
     fi
     ;;
   nvidia)
+    unset LIBGL_ALWAYS_SOFTWARE || true
+    _ghostdesk_reject_software_overrides
     export WLR_RENDERER="${WLR_RENDERER:-gles2}"
     export WLR_RENDER_DRM_DEVICE="${WLR_RENDER_DRM_DEVICE:-/dev/dri/renderD129}"
-    if [ ! -e "${WLR_RENDER_DRM_DEVICE}" ]; then
-      echo "[ghostdesk-entrypoint] WARNING: ${WLR_RENDER_DRM_DEVICE} not present; falling back to pixman software renderer" >&2
-      unset WLR_RENDER_DRM_DEVICE || true
-      export WLR_RENDERER=pixman
-      export LIBGL_ALWAYS_SOFTWARE=1
+    if [ ! -c "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -r "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -w "${WLR_RENDER_DRM_DEVICE}" ]; then
+      echo "[ghostdesk-entrypoint] FATAL: GPU_MODE=nvidia requires accessible DRM render device '${WLR_RENDER_DRM_DEVICE}' (refusing software fallback)." >&2
+      echo "[ghostdesk-entrypoint] Diagnostic: id=$(id) dri=$(ls -la /dev/dri 2>&1 || true)" >&2
+      exit 1
+    fi
+    _ghostdesk_pin_vulkan_icds \
+      /etc/vulkan/icd.d/nvidia_icd*.json \
+      /usr/share/vulkan/icd.d/nvidia_icd*.json
+    if [ -x "${_GPU_PROBE_PY}" ] && [ "${GHOSTDESK_SKIP_GPU_PROBE:-0}" != "1" ]; then
+      if ! _preflight_out="$("${_GPU_PROBE_PY}" -m ghostdesk.sandbox.gpu_probe --stage preflight --gpu-mode "${GPU_MODE}" --drm-device "${WLR_RENDER_DRM_DEVICE}" 2>&1)"; then
+        echo "[ghostdesk-entrypoint] FATAL: NVIDIA GPU preflight probe failed (refusing software fallback): ${_preflight_out}" >&2
+        exit 1
+      fi
     fi
     ;;
   wsl2)
+    unset LIBGL_ALWAYS_SOFTWARE || true
+    _ghostdesk_reject_software_overrides
     export LD_LIBRARY_PATH="/usr/lib/wsl/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
     export GALLIUM_DRIVER=d3d12
     export WLR_RENDERER="${WLR_RENDERER:-gles2}"
     unset WLR_RENDER_DRM_DEVICE || true
+    if [ ! -e /dev/dxg ] || [ ! -r /dev/dxg ] || [ ! -w /dev/dxg ]; then
+      echo "[ghostdesk-entrypoint] FATAL: GPU_MODE=wsl2 requires accessible /dev/dxg (refusing software fallback)." >&2
+      exit 1
+    fi
     ;;
   cpu)
     unset WLR_RENDER_DRM_DEVICE || true
@@ -655,7 +714,7 @@ fi
 
 # 5. Start PipeWire / WirePlumber / PipeWire-Pulse and create null audio sink (best-effort)
 if command -v pipewire >/dev/null 2>&1; then
-  pipewire >/dev/null 2>&1 &
+  pipewire >> "${GHOSTDESK_LOG_DIR}/pipewire.log" 2>&1 &
   _pw_pid="$!"
   CHILD_PIDS+=("${_pw_pid}")
   for _ in $(seq 1 20); do
@@ -664,11 +723,11 @@ if command -v pipewire >/dev/null 2>&1; then
     sleep 0.05
   done
   if command -v wireplumber >/dev/null 2>&1; then
-    wireplumber >/dev/null 2>&1 &
+    wireplumber >> "${GHOSTDESK_LOG_DIR}/wireplumber.log" 2>&1 &
     CHILD_PIDS+=("$!")
   fi
   if command -v pipewire-pulse >/dev/null 2>&1; then
-    pipewire-pulse >/dev/null 2>&1 &
+    pipewire-pulse >> "${GHOSTDESK_LOG_DIR}/pipewire-pulse.log" 2>&1 &
     _pwp_pid="$!"
     CHILD_PIDS+=("${_pwp_pid}")
     if command -v pactl >/dev/null 2>&1; then
@@ -679,8 +738,8 @@ if command -v pipewire >/dev/null 2>&1; then
       done
       pactl load-module module-null-sink \
         sink_name=ghostdesk_null \
-        sink_properties=device.description=GhostDesk_Null_Audio >/dev/null 2>&1 || true
-      pactl set-default-sink ghostdesk_null >/dev/null 2>&1 || true
+        sink_properties=device.description=GhostDesk_Null_Audio >> "${GHOSTDESK_LOG_DIR}/pipewire-pulse.log" 2>&1 || true
+      pactl set-default-sink ghostdesk_null >> "${GHOSTDESK_LOG_DIR}/pipewire-pulse.log" 2>&1 || true
     fi
   fi
 fi
@@ -740,7 +799,7 @@ rm -f "${XDG_RUNTIME_DIR}"/wayland-* "${XDG_RUNTIME_DIR}"/sway-ipc.*.sock 2>/dev
 SWAY_EXTRA_ARGS=()
 if [ "${GPU_MODE}" != "nvidia" ] && grep -qE '^nvidia ' /proc/modules 2>/dev/null; then
   echo "[ghostdesk-entrypoint] host proprietary nvidia module detected but GPU_MODE=${GPU_MODE};" \
-    "passing --unsupported-gpu to sway (rendering on ${WLR_RENDER_DRM_DEVICE:-pixman})" >&2
+    "passing --unsupported-gpu to sway (requested_renderer=${WLR_RENDERER}, requested_drm_device=${WLR_RENDER_DRM_DEVICE:-none})" >&2
   SWAY_EXTRA_ARGS+=("--unsupported-gpu")
 fi
 
@@ -781,6 +840,20 @@ fi
 
 export WAYLAND_DISPLAY="$(basename "${WAYLAND_SOCK_PATH}")"
 export SWAYSOCK="${SWAY_SOCK_PATH}"
+
+if [ -x "${_GPU_PROBE_PY}" ] && [ "${GHOSTDESK_SKIP_GPU_PROBE:-0}" != "1" ]; then
+  if ! _verify_json="$("${_GPU_PROBE_PY}" -m ghostdesk.sandbox.gpu_probe \
+    --stage verify \
+    --gpu-mode "${GPU_MODE}" \
+    --drm-device "${WLR_RENDER_DRM_DEVICE:-}" \
+    --sway-pid "${SWAY_PID}" \
+    --status-file "${XDG_RUNTIME_DIR}/gpu-status.json" 2>&1)"; then
+    echo "[ghostdesk-entrypoint] FATAL: Hardware GPU verification failed after Sway startup (refusing software fallback): ${_verify_json}" >&2
+    cleanup
+    exit 1
+  fi
+  echo "[ghostdesk-entrypoint] GPU runtime verified: ${_verify_json}" >&2
+fi
 if [ -z "${DISPLAY:-}" ]; then
   _x_sock=""
   for _ in $(seq 1 10); do

@@ -3,29 +3,55 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="ghostdesk-env" content="">
   <title>GhostDesk — Web Desktop Console</title>
   <link rel="stylesheet" href="/ui/static/style.css">
 </head>
 <body>
-  <!-- Collapsible Sleek Top Control Bar -->
+  <!-- macOS Unified Titlebar / Toolbar -->
   <header id="topbar" class="topbar">
     <div class="topbar-left">
-      <span class="brand">GhostDesk</span>
+      <div class="traffic-lights" aria-label="窗口控制">
+        <span class="tl tl-red" title="GhostDesk"></span>
+        <button id="btn-tl-collapse" class="tl tl-yellow" type="button" title="收起控制栏"></button>
+        <button id="btn-tl-fullscreen" class="tl tl-green" type="button" title="切换网页全屏"></button>
+      </div>
+
+      <span class="brand" title="GhostDesk Desktop Sandbox">
+        <span class="brand-glyph" aria-hidden="true">⌘</span>
+        <span>GhostDesk</span>
+      </span>
+
+      <div id="env-switcher" class="env-pill" title="当前标签页绑定的沙箱环境（多标签互不覆盖）">
+        <span id="env-dot" class="env-dot offline" title="容器状态"></span>
+        <select id="select-env" class="env-select" aria-label="切换沙箱环境" title="切换当前标签页查看的容器环境">
+          <option value="default">default</option>
+        </select>
+        <button id="btn-env-new-tab" class="env-new-tab" type="button" title="在新标签页打开当前环境">↗</button>
+      </div>
+
+      <span id="gpu-badge" class="gpu-pill unknown" title="硬件 GPU 渲染状态">GPU —</span>
+
       <span id="vnc-conn-dot" class="conn-dot offline" title="VNC 未连接"></span>
+
       <div id="status-badge" class="status-badge mode-standalone" data-mode="standalone">
         <span class="status-dot"></span>
         <span id="status-text">自由桌面</span>
       </div>
-      <button id="btn-takeover" class="btn btn-primary" type="button" title="切换 AI / 人工控制权">
-        接管桌面
-      </button>
-      <button id="btn-standalone" class="btn btn-ghost" type="button" title="设为自由桌面模式 (standalone)">
-        自由模式
-      </button>
+
+      <div class="segmented-group">
+        <button id="btn-takeover" class="btn btn-primary" type="button" title="切换 AI / 人工控制权">
+          接管桌面
+        </button>
+        <button id="btn-standalone" class="btn btn-ghost" type="button" title="设为自由桌面模式 (standalone)">
+          自由模式
+        </button>
+      </div>
     </div>
 
     <div class="topbar-center">
       <form id="chinese-form" class="chinese-box" autocomplete="off">
+        <span class="search-icon" aria-hidden="true">⌕</span>
         <input
           id="chinese-input"
           type="text"
@@ -41,13 +67,13 @@
 
     <div class="topbar-right">
       <button id="btn-overlay" class="btn btn-toggle" type="button" aria-pressed="false" title="显示/隐藏 @eN 结构化感知框与拟人轨迹">
-        感知框叠加
+        感知框
       </button>
       <button id="btn-chrome" class="btn" type="button" title="启动或停止有头 Google Chrome">
-        启停 Chrome
+        Chrome
       </button>
       <button id="btn-terminal" class="btn" type="button" title="在桌面打开 foot Wayland 终端">
-        开终端
+        终端
       </button>
       <button id="btn-clipboard" class="btn" type="button" title="双向同步容器 wl-copy / wl-paste 剪贴板">
         剪贴板
@@ -61,10 +87,13 @@
         截图
       </button>
       <button id="btn-files" class="btn" type="button" title="打开 /workspace 文件双向抽屉">
-        文件抽屉
+        文件
+      </button>
+      <button id="btn-credentials" class="btn" type="button" title="管理与跨环境复用浏览器登录凭证">
+        凭证
       </button>
       <button id="btn-traces" class="btn" type="button" title="打开执行 Trace 与 60s 失败录屏回放侧栏">
-        Trace 侧栏
+        Trace
       </button>
       <button id="btn-collapse-bar" class="btn btn-icon" type="button" title="折叠顶栏">
         ▲
@@ -72,9 +101,11 @@
     </div>
   </header>
 
-  <!-- Floating tab shown when topbar is collapsed -->
+  <!-- Floating Dynamic Pill when topbar is collapsed -->
   <button id="btn-expand-bar" class="expand-pill hidden" type="button" title="展开 GhostDesk 控制栏">
-    ▼ GhostDesk 控制台
+    <span class="expand-dot"></span>
+    <span id="expand-env-label" class="expand-env">default</span>
+    <span>· GhostDesk 控制台 ▼</span>
   </button>
 
   <!-- Pulsing HITL Alert Banner when control_mode == 'needs_human' -->
@@ -89,7 +120,7 @@
     </div>
   </div>
 
-  <!-- Clipboard 2-way Popover Modal -->
+  <!-- Clipboard 2-way macOS Popover Sheet -->
   <div id="clipboard-popover" class="popover hidden" role="dialog" aria-label="容器剪贴板双向同步">
     <div class="popover-header">
       <span>容器剪贴板 (wl-copy / wl-paste)</span>
@@ -127,7 +158,7 @@
     <div id="toast" class="toast hidden"></div>
   </main>
 
-  <!-- Slide-over Drawer: /workspace/uploads & /workspace/downloads -->
+  <!-- Slide-over Inspector Drawer: /workspace/uploads & /workspace/downloads -->
   <aside id="drawer-files" class="drawer hidden" aria-label="文件抽屉">
     <div class="drawer-header">
       <h3>工作区文件桥接 (/workspace)</h3>
@@ -154,7 +185,7 @@
     </div>
   </aside>
 
-  <!-- Slide-over Drawer: Step Traces & 60s Failure MP4 Replay -->
+  <!-- Slide-over Inspector Drawer: Step Traces & 60s Failure MP4 Replay -->
   <aside id="drawer-traces" class="drawer hidden" aria-label="Trace 与录屏回放侧栏">
     <div class="drawer-header">
       <h3>执行 Trace &amp; 60s 环形录屏</h3>
@@ -178,6 +209,41 @@
         <h4>最近动作步级 Trace</h4>
         <div id="trace-list" class="trace-list"></div>
       </section>
+    </div>
+  </aside>
+
+  <!-- Slide-over Inspector Drawer: Browser Credential Vault -->
+  <aside id="drawer-credentials" class="drawer hidden" aria-label="浏览器登录凭证库">
+    <div class="drawer-header">
+      <h3>浏览器登录凭证库</h3>
+      <div class="drawer-hdr-btns">
+        <button id="btn-refresh-credentials" class="btn btn-sm" type="button">刷新</button>
+        <button id="btn-close-credentials" class="btn-close" type="button">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <form id="cred-save-form" class="cred-form" autocomplete="off">
+        <div class="cred-form-title">从当前环境抢救登录态</div>
+        <input id="cred-title" type="text" placeholder="标题（如：交大 Canvas，留空自动取页面标题）">
+        <div class="cred-form-row">
+          <input id="cred-account" type="text" placeholder="用户/账号（可选）">
+          <input id="cred-site" type="text" placeholder="网站 URL（留空自动取当前 Tab）">
+        </div>
+        <input id="cred-notes" type="text" placeholder="备注 / 标签说明（可选）">
+        <div class="cred-form-footer">
+          <label class="cred-chk">
+            <input id="cred-include-ls" type="checkbox" checked>
+            <span>包含 localStorage</span>
+          </label>
+          <button id="btn-cred-save" class="btn btn-primary btn-sm" type="submit">抢救保存</button>
+        </div>
+      </form>
+
+      <div class="cred-search-bar">
+        <input id="cred-search" type="search" placeholder="搜索标题 / 网站 / 用户 / 域名...">
+      </div>
+
+      <div id="cred-list" class="cred-list"></div>
     </div>
   </aside>
 

@@ -56,7 +56,7 @@ services:
       LANG: "${GHOSTDESK_LANG:-zh_CN.UTF-8}"
       TZ: "${GHOSTDESK_TZ:-Asia/Shanghai}"
       XDG_RUNTIME_DIR: "/run/xdg"
-      GPU_MODE: "${GPU_MODE:-cpu}"
+      GPU_MODE: "${GPU_MODE:-intel}"
       WLR_BACKENDS: "headless"
       WLR_LIBINPUT_NO_DEVICES: "1"
       GHOSTDESK_RESOLUTION: "${GHOSTDESK_RESOLUTION:-1920x1080}"

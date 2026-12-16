@@ -28,6 +28,11 @@ from typing import Any
 from PIL import Image
 
 from ghostdesk.sandbox.desktop.sway import SwayController
+from ghostdesk.sandbox.subproc_log import (
+    close_subprocess_log,
+    open_subprocess_log,
+    tail_subprocess_log,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -285,26 +290,36 @@ class TraceManager:
             try:
                 # Damage-driven capture (no `-D`) keeps idle CPU near 0% while
                 # `-c libx264 -F format=yuv420p -p preset=ultrafast` guarantees HTML5 <video> H.264 4:2:0 playback.
-                proc = await asyncio.create_subprocess_exec(
-                    wf_bin,
-                    "-o",
-                    output_name,
-                    "-c",
-                    "libx264",
-                    "-F",
-                    "fps=12,format=yuv420p",
-                    "-p",
-                    "preset=ultrafast",
-                    "-f",
-                    str(seg_path),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env=env,
-                )
+                log_fp, _ = open_subprocess_log("wf-recorder")
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        wf_bin,
+                        "-o",
+                        output_name,
+                        "-c",
+                        "libx264",
+                        "-F",
+                        "fps=12,format=yuv420p",
+                        "-p",
+                        "preset=ultrafast",
+                        "-f",
+                        str(seg_path),
+                        stdout=log_fp,
+                        stderr=log_fp,
+                        env=env,
+                    )
+                finally:
+                    close_subprocess_log(log_fp)
                 self._current_rec_proc = proc
                 self._current_seg_started_at = time.monotonic()
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=self.segment_seconds)
+                    if proc.returncode not in (0, None, -2, -15):
+                        logger.warning(
+                            "wf-recorder exited rc=%s: %s",
+                            proc.returncode,
+                            tail_subprocess_log("wf-recorder", max_bytes=1024),
+                        )
                 except asyncio.TimeoutError:
                     await self._finalize_active_segment()
                 self._prune_old_ring_segments()
@@ -346,25 +361,35 @@ class TraceManager:
             try:
                 lines = [f"file '{s.as_posix()}'" for s in segs]
                 concat_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-                proc = await asyncio.create_subprocess_exec(
-                    ffmpeg_bin,
-                    "-y",
-                    "-f",
-                    "concat",
-                    "-safe",
-                    "0",
-                    "-i",
-                    str(concat_file),
-                    "-c",
-                    "copy",
-                    str(out_path),
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
-                )
+                log_fp, _ = open_subprocess_log("ffmpeg")
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        ffmpeg_bin,
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(concat_file),
+                        "-c",
+                        "copy",
+                        str(out_path),
+                        stdout=log_fp,
+                        stderr=log_fp,
+                    )
+                finally:
+                    close_subprocess_log(log_fp)
                 await asyncio.wait_for(proc.wait(), timeout=8.0)
                 if proc.returncode == 0 and out_path.is_file() and out_path.stat().st_size > 256:
                     self._prune_failure_recordings()
                     return out_name
+                if proc.returncode not in (0, None):
+                    logger.warning(
+                        "ffmpeg concat failed rc=%s: %s",
+                        proc.returncode,
+                        tail_subprocess_log("ffmpeg", max_bytes=1024),
+                    )
                 shutil.copyfile(segs[-1], out_path)
                 self._prune_failure_recordings()
                 return out_name

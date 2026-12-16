@@ -66,9 +66,11 @@ from ghostdesk.sandbox.daemon_routes import create_app as _routes_create_app
 from ghostdesk.sandbox.desktop.atspi import AtspiCollector, DesktopAppLauncher
 from ghostdesk.sandbox.desktop.ocr import RapidOcrEngine
 from ghostdesk.sandbox.desktop.sway import SwayController
+from ghostdesk.sandbox.gpu_probe import inspect_process_dri_fds, read_gpu_status
 from ghostdesk.sandbox.input_client import HumanizedInputClient
 from ghostdesk.sandbox.observe_engine import ObserveEngine
 from ghostdesk.sandbox.scroll_engine import ScrollEngine
+from ghostdesk.sandbox.subproc_log import get_subprocess_log_dir
 from ghostdesk.sandbox.terminal_manager import TerminalManager
 from ghostdesk.sandbox.trace import TraceManager
 from ghostdesk.sandbox.verify import VerifyEngine
@@ -210,6 +212,54 @@ class GhostDeskDaemon:
 
     async def _on_mouse_trajectory(self, traj: dict[str, Any]) -> None:
         await self.broadcast_event("mouse_trajectory", traj)
+
+    def get_gpu_status(self) -> dict[str, Any]:
+        """Return runtime-verified GPU rendering status plus live Chrome GPU DRI fd count."""
+        cached = read_gpu_status()
+        if isinstance(cached, dict):
+            status = dict(cached)
+        else:
+            mode = os.environ.get("GPU_MODE", "intel").strip().lower()
+            renderer = os.environ.get("WLR_RENDERER", "pixman" if mode == "cpu" else "gles2")
+            status = {
+                "gpu_mode": mode,
+                "drm_device": os.environ.get("WLR_RENDER_DRM_DEVICE", ""),
+                "gl_renderer": "pixman" if mode == "cpu" else "",
+                "hardware_gpu": mode != "cpu",
+                "verified": False,
+                "wlr_renderer": renderer,
+            }
+        try:
+            log_dir = str(get_subprocess_log_dir())
+        except OSError:
+            log_dir = ""
+        status["log_dir"] = log_dir
+        if self.chrome_launcher.is_running:
+            chrome_pid = self.chrome_launcher.pid
+            if chrome_pid:
+                # Inspect Chrome GPU child processes if present
+                gpu_dri_fds = 0
+                try:
+                    for entry in os.listdir("/proc"):
+                        if not entry.isdigit():
+                            continue
+                        p = int(entry)
+                        try:
+                            stat_raw = Path(f"/proc/{p}/stat").read_text(encoding="utf-8", errors="ignore")
+                            rp = stat_raw.rfind(")")
+                            ppid = int(stat_raw[rp + 2 :].split()[1]) if rp != -1 else 0
+                            if ppid != chrome_pid and p != chrome_pid:
+                                continue
+                            cmd = Path(f"/proc/{p}/cmdline").read_bytes()
+                            if b"--type=gpu-process" in cmd:
+                                info = inspect_process_dri_fds(p, expected_device=str(status.get("drm_device") or ""))
+                                gpu_dri_fds += int(info.get("dri_fd_count") or 0)
+                        except (OSError, ValueError, IndexError):
+                            continue
+                except OSError:
+                    pass
+                status["chrome_gpu_dri_fds"] = gpu_dri_fds
+        return status
 
     def _enable_subreaper(self) -> None:
         try:
@@ -370,6 +420,8 @@ class GhostDeskDaemon:
         )
         if self.browser.is_running:
             await self.browser.stop()
+        with contextlib.suppress(Exception):
+            await self.input_client.release_all_held()
         await self.input_client.close()
         self._reap_reparented_zombies()
 

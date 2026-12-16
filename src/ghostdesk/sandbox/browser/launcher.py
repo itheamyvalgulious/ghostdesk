@@ -31,6 +31,11 @@ from ghostdesk.proc_utils import (
 )
 from ghostdesk.sandbox.browser.cdp import PipeCDPClient
 from ghostdesk.sandbox.desktop.sway import SwayController
+from ghostdesk.sandbox.subproc_log import (
+    close_subprocess_log,
+    open_subprocess_log,
+    tail_subprocess_log,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -119,16 +124,18 @@ def sync_system_ca_to_nssdb() -> int:
     try:
         nss_dir.mkdir(parents=True, exist_ok=True)
         if not (nss_dir / "cert9.db").exists():
-            subprocess.run(
+            init_res = subprocess.run(
                 [certutil_bin, "-d", f"sql:{nss_dir}", "-N", "--empty-password"],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=5.0,
             )
+            if init_res.returncode != 0:
+                logger.warning("certutil init nssdb rc=%s: %s", init_res.returncode, init_res.stderr.strip())
         imported = 0
         for crt in crts:
-            rc = subprocess.run(
+            add_res = subprocess.run(
                 [
                     certutil_bin,
                     "-d",
@@ -142,12 +149,19 @@ def sync_system_ca_to_nssdb() -> int:
                     str(crt),
                 ],
                 check=False,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
                 timeout=5.0,
-            ).returncode
-            if rc == 0:
+            )
+            if add_res.returncode == 0:
                 imported += 1
+            else:
+                logger.warning(
+                    "certutil import %s failed rc=%s: %s",
+                    crt,
+                    add_res.returncode,
+                    add_res.stderr.strip(),
+                )
         return imported
     except Exception:
         return 0
@@ -313,6 +327,7 @@ class ChromeLauncher:
         self.pgid: int | None = None
         self.cdp: PipeCDPClient | None = None
         self.last_cmdline: list[str] = []
+        self.log_path: str | None = None
 
     @property
     def is_running(self) -> bool:
@@ -422,6 +437,8 @@ class ChromeLauncher:
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={os.path.join(xdg, 'bus')}"
         if env.get("LANG", "").upper() in ("", "C", "C.UTF-8", "POSIX"):
             env["LANG"] = "zh_CN.UTF-8"
+        if env.get("GPU_MODE", "intel").strip().lower() != "cpu":
+            env.pop("LIBGL_ALWAYS_SOFTWARE", None)
         env["GTK_MODULES"] = "gail:atk-bridge"
         env["ACCESSIBILITY_ENABLED"] = "1"
         return env
@@ -451,6 +468,8 @@ class ChromeLauncher:
             child_read_fd, parent_write_fd = os.pipe()
             # Pipe 2: child writes on FD 4 -> parent reads
             parent_read_fd, child_write_fd = os.pipe()
+            log_fp, log_path = open_subprocess_log("chrome")
+            self.log_path = str(log_path) if log_path else None
 
             try:
                 # CRITICAL: include (3, 4) in pass_fds because Python 3.11+ _posixsubprocess runs
@@ -458,8 +477,8 @@ class ChromeLauncher:
                 self.proc = await asyncio.create_subprocess_exec(
                     *cmd,
                     stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=log_fp,
                     env=env,
                     pass_fds=(3, 4, child_read_fd, child_write_fd),
                     preexec_fn=_make_chrome_preexec(
@@ -476,6 +495,7 @@ class ChromeLauncher:
                         pass
                 raise
             finally:
+                close_subprocess_log(log_fp)
                 # Close child-side descriptors in parent immediately so EOF propagates cleanly on exit
                 for fd in (child_read_fd, child_write_fd):
                     try:
@@ -489,7 +509,14 @@ class ChromeLauncher:
             try:
                 await client.enable_auto_attach()
                 await client.set_download_behavior(download_path=self.download_dir)
-            except Exception:
+            except Exception as exc:
+                tail = tail_subprocess_log("chrome", max_bytes=1500)
+                logger.warning(
+                    "Chrome CDP init failed (log=%s, err=%s): %s",
+                    self.log_path,
+                    exc,
+                    tail or "<empty>",
+                )
                 await client.close()
                 await self.stop()
                 raise
@@ -498,14 +525,19 @@ class ChromeLauncher:
             return client
 
         # zero_cdp mode: pure native OS process with zero debugging pipes
-        self.proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.DEVNULL,
-            env=env,
-            preexec_fn=_make_chrome_preexec(policy_bind_src=policy_bind_src),
-        )
+        log_fp, log_path = open_subprocess_log("chrome")
+        self.log_path = str(log_path) if log_path else None
+        try:
+            self.proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=log_fp,
+                stderr=log_fp,
+                env=env,
+                preexec_fn=_make_chrome_preexec(policy_bind_src=policy_bind_src),
+            )
+        finally:
+            close_subprocess_log(log_fp)
         self.pgid = self.proc.pid
         self.cdp = None
         w_deadline = time.monotonic() + 4.5

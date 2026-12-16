@@ -29,6 +29,8 @@ from typing import Any, Callable
 
 import httpx
 
+from .mcp_schemas import ENV_MANAGEMENT_TOOLS
+
 logger = logging.getLogger(__name__)
 
 GOOGLE_AGENT_USER_AGENT = (
@@ -54,7 +56,7 @@ DEFAULT_SYSTEM_PROMPT = (
     "pre-filled input/textarea text, pass `clear_first=True` to `type`.\n"
     "5. Whenever visual layout, canvas rendering, or preview confirmation matters, call `screenshot` "
     "(or `observe` with `include_screenshot=True`) and inspect the returned live image pixels.\n"
-    "6. Error recovery & completion: on `503 env_offline`, call `env_select(..., start_if_down=True)` once and retry; "
+    "6. Error recovery & completion: on `503 env_offline`, call `env_select(..., lock_token=..., start_if_down=True)` once and retry; "
     "on `504 action_timeout`, call `observe`/`screenshot` first and do NOT restart the environment; on `needs_human`, "
     "wait for human takeover/handback on `/ui`. Verify downloads with `browser_downloads` before reporting completion, "
     "and never fabricate URLs, headlines, or filenames."
@@ -740,15 +742,7 @@ class GhostDeskAgentRunner:
         tmp.replace(self.transcript_path)
 
     async def _reauth_target_env(self) -> None:
-        """Renew an expired env-scoped Bearer by re-running env_select(target).
-
-        `client_credentials` only yields the client's home-env token, which
-        passes the gateway auth gate but operates on the wrong env; so fetch
-        that first purely as a gate pass, then immediately env_select the
-        target env (renewing the lock with the known lock_token) to obtain
-        the correctly scoped Bearer. Any failure (e.g. lock taken over)
-        raises instead of silently continuing on the home-env token.
-        """
+        """Renew an expired OAuth Bearer token while retaining the active `lock_token`."""
         if getattr(self.mcp, "_reauth_in_progress", False):
             raise RuntimeError("env token re-authentication already in progress")
         self.mcp._reauth_in_progress = True
@@ -756,32 +750,12 @@ class GhostDeskAgentRunner:
             authenticate = getattr(self.mcp, "authenticate", None)
             if callable(authenticate):
                 await authenticate()
-            await self._engage_env_lock(
-                self._last_purpose or self.purpose or "agent-run: re-auth",
-                _lock_token=self._active_lock_token or None,
-            )
         except RuntimeError as exc:
-            # R16: never propagate the raw env_select response/transport
-            # body in the exception text -- error bodies and malformed
-            # success payloads can carry lock/access token plaintext.
-            # Surface only the target env name and, when the underlying
-            # error named one, its HTTP status code.
             status_match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
             detail = (
                 f"env_select re-authentication failed for env {self.env_name!r}"
                 + (f" (HTTP {status_match.group(1)})" if status_match else "")
             )
-            # Preserve only the fixed failure *category* wording from
-            # the sanitized `_engage_env_lock` messages -- never any
-            # response text the underlying error may have carried.
-            for _category in (
-                "refusing silent env drift",
-                "unparsable payload",
-                "did not return access/lock tokens",
-            ):
-                if _category in str(exc):
-                    detail += f"; {_category}"
-                    break
             raise RuntimeError(detail) from None
         finally:
             self.mcp._reauth_in_progress = False
@@ -804,8 +778,6 @@ class GhostDeskAgentRunner:
         try:
             res = await self.mcp.call_tool("env_select", select_args)
         except RuntimeError as exc:
-            # Transport-layer RuntimeErrors from the MCP client embed the
-            # raw response body; re-raise with only status/env (R16).
             status_match = re.search(r"\bHTTP\s+(\d{3})\b", str(exc))
             suffix = f" (HTTP {status_match.group(1)})" if status_match else ""
             raise RuntimeError(
@@ -816,11 +788,6 @@ class GhostDeskAgentRunner:
             for block in (res.get("content") or [])
             if isinstance(block, dict) and block.get("type") == "text"
         )
-        # R16: the raw env_select response text must never be spliced
-        # into exception messages -- error payloads may echo credentials
-        # and malformed "success" payloads literally contain the freshly
-        # issued access/lock tokens. Errors carry only the env name
-        # (and, at the `_reauth_target_env` layer, an HTTP status code).
         if res.get("isError"):
             status = res.get("status_code") or res.get("status") or res.get("_http_status")
             suffix = f" (HTTP {status})" if isinstance(status, int) and status else ""
@@ -840,21 +807,15 @@ class GhostDeskAgentRunner:
         payload_env = str(data.get("env") or "")
         if payload_env and payload_env != self.env_name:
             raise RuntimeError(
-                f"env_select returned a token scoped to env {payload_env!r}, expected "
+                f"env_select returned a lock scoped to env {payload_env!r}, expected "
                 f"target env {self.env_name!r}; refusing silent env drift"
             )
-        token = str(data.get("access_token") or "")
         lock_token = str(data.get("lock_token") or "")
-        # Record the lock as soon as it is known so a malformed success payload still unlocks.
         self._active_lock_token = lock_token
-        if not token or not lock_token:
+        if not lock_token:
             raise RuntimeError(
-                f"env_select did not return access/lock tokens for env {self.env_name!r}"
+                f"env_select did not return lock_token for env {self.env_name!r}"
             )
-        self.mcp.access_token = token
-        self.mcp.token_expires_at = time.time() + max(
-            30, int(data.get("expires_in") or 3600) - 30
-        )
 
     async def _ensure_target_token_fresh(self) -> None:
         """Re-engage the target env when the env-scoped Bearer has expired.
@@ -1058,7 +1019,16 @@ class GhostDeskAgentRunner:
                     else:
                         try:
                             await self._ensure_target_token_fresh()
-                            mcp_res = await self.mcp.call_tool(t_name, t_args)
+                            call_args = (
+                                {**t_args, "lock_token": self._active_lock_token}
+                                if (
+                                    t_name not in ENV_MANAGEMENT_TOOLS
+                                    and self._active_lock_token
+                                    and "lock_token" not in t_args
+                                )
+                                else t_args
+                            )
+                            mcp_res = await self.mcp.call_tool(t_name, call_args)
                             is_error = bool(mcp_res.get("isError", False))
                             for block in mcp_res.get("content") or []:
                                 if not isinstance(block, dict):

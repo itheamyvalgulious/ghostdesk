@@ -29,6 +29,8 @@ from ghostdesk.sandbox.daemon_helpers import (
     parse_http_window_id,
     validate_daemon_token,
 )
+from ghostdesk.sandbox.gpu_probe import read_gpu_status
+from ghostdesk.sandbox.subproc_log import get_subprocess_log_dir
 
 if TYPE_CHECKING:
     from ghostdesk.sandbox.daemon import GhostDeskDaemon
@@ -125,6 +127,12 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:
         sw, sh = await rt.sway.get_screen_size()
+        gpu_fn = getattr(rt, "get_gpu_status", None)
+        gpu_info = gpu_fn() if callable(gpu_fn) else (read_gpu_status() or {})
+        try:
+            log_dir = str(get_subprocess_log_dir())
+        except OSError:
+            log_dir = ""
         return {
             "ok": True,
             "control_mode": rt.action_lock.mode,
@@ -135,6 +143,8 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             "allow_js_eval": True,  # deprecated恒true: no JS gate (R26)
             "wayvnc_running": rt.wayvnc.is_running,
             "active_profile": os.path.basename(rt.chrome_launcher.profile_dir),
+            "gpu": gpu_info,
+            "log_dir": log_dir,
         }
 
     @app.get("/state")
@@ -142,6 +152,12 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         sw, sh = await rt.sway.get_screen_size()
         awin = rt._normalize_active_window_dict(await rt.sway.get_active_window())
         bstate = await rt.browser.get_browser_state()
+        gpu_fn = getattr(rt, "get_gpu_status", None)
+        gpu_info = gpu_fn() if callable(gpu_fn) else (read_gpu_status() or {})
+        try:
+            log_dir = str(get_subprocess_log_dir())
+        except OSError:
+            log_dir = ""
         return {
             "ok": True,
             "control_mode": rt.action_lock.mode,
@@ -160,6 +176,10 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             "wayvnc_idle_sec": rt.wayvnc.idle_sec,
             "ocr_last_meta": rt.ocr.last_meta,
             "cdp_sent_methods": rt.browser.sent_cdp_methods(),
+            "held_buttons": list(getattr(rt.input_client, "held_buttons", []) or []),
+            "held_keys": list(getattr(rt.input_client, "held_keys", []) or []),
+            "gpu": gpu_info,
+            "log_dir": log_dir,
         }
 
     @app.post("/control")
@@ -177,6 +197,12 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if mode in (ControlMode.HUMAN_TAKEOVER.value, ControlMode.NEEDS_HUMAN.value):
+            release_fn = getattr(getattr(rt, "input_client", None), "release_all_held", None)
+            if callable(release_fn):
+                with contextlib.suppress(Exception):
+                    await release_fn()
 
         if prev_mode in (ControlMode.HUMAN_TAKEOVER.value, ControlMode.NEEDS_HUMAN.value) and mode in (
             ControlMode.AI_AUTO.value,
@@ -419,6 +445,21 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         body = await request.json()
         return await rt.execute_action("hover", body)
 
+    @app.post("/act/mouse_down")
+    async def act_mouse_down(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        return await rt.execute_action("mouse_down", body)
+
+    @app.post("/act/mouse_up")
+    async def act_mouse_up(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        return await rt.execute_action("mouse_up", body)
+
+    @app.post("/act/mouse_move")
+    async def act_mouse_move(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+        return await rt.execute_action("mouse_move", body)
+
     @app.post("/act/batch")
     async def act_batch(request: Request) -> dict[str, Any]:
         body = await request.json()
@@ -559,6 +600,41 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             return result
 
         return await rt._guarded_ai_call(_do_stop)
+
+    @app.post("/browser/auth/export")
+    async def browser_auth_export(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+
+        async def _do_export() -> dict[str, Any]:
+            return await rt.browser.export_auth_state(
+                site=body.get("site"),
+                domains=body.get("domains"),
+                include_all_domains=bool(body.get("include_all_domains", False)),
+                include_local_storage=bool(body.get("include_local_storage", True)),
+                include_session_storage=bool(body.get("include_session_storage", False)),
+                start_browser_if_stopped=bool(body.get("start_browser_if_stopped", True)),
+            )
+
+        return await _run_serial_unlocked(_do_export)
+
+    @app.post("/browser/auth/import")
+    async def browser_auth_import(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+
+        async def _do_import() -> dict[str, Any]:
+            result = await rt.browser.import_auth_state(
+                payload=body.get("payload") or {},
+                site=body.get("site"),
+                url=body.get("url"),
+                open_site=bool(body.get("open_site", True)),
+                clear_existing=bool(body.get("clear_existing", False)),
+                wait_until=str(body.get("wait_until") or "settled"),
+            )
+            if isinstance(result, dict) and result.get("ok"):
+                rt._mark_snapshot_stale("browser_auth_import", bump_epoch=True)
+            return result
+
+        return await rt._guarded_ai_call(_do_import)
 
     @app.get("/desktop/windows")
     async def desktop_windows() -> dict[str, Any]:
@@ -706,6 +782,41 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             return {"ok": True, "action": action, "running": bool(rt.browser.is_running)}
 
         return await _run_serial_unlocked(_do_chrome)
+
+    @app.post("/ui/auth/export")
+    async def ui_auth_export(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+
+        async def _do_ui_export() -> dict[str, Any]:
+            return await rt.browser.export_auth_state(
+                site=body.get("site"),
+                domains=body.get("domains"),
+                include_all_domains=bool(body.get("include_all_domains", False)),
+                include_local_storage=bool(body.get("include_local_storage", True)),
+                include_session_storage=bool(body.get("include_session_storage", False)),
+                start_browser_if_stopped=bool(body.get("start_browser_if_stopped", True)),
+            )
+
+        return await _run_serial_unlocked(_do_ui_export)
+
+    @app.post("/ui/auth/import")
+    async def ui_auth_import(request: Request) -> dict[str, Any]:
+        body = await request.json() if (await request.body()) else {}
+
+        async def _do_ui_import() -> dict[str, Any]:
+            result = await rt.browser.import_auth_state(
+                payload=body.get("payload") or {},
+                site=body.get("site"),
+                url=body.get("url"),
+                open_site=bool(body.get("open_site", True)),
+                clear_existing=bool(body.get("clear_existing", False)),
+                wait_until=str(body.get("wait_until") or "settled"),
+            )
+            if isinstance(result, dict) and result.get("ok"):
+                rt._mark_snapshot_stale("ui_auth_import", bump_epoch=True)
+            return result
+
+        return await _run_serial_unlocked(_do_ui_import)
 
     @app.post("/ui/terminal")
     async def ui_terminal(request: Request) -> dict[str, Any]:

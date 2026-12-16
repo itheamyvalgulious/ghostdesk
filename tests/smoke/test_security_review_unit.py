@@ -288,7 +288,7 @@ def test_dispatch_credential_block_reports_no_desktop_latch(
 ) -> None:
     cfg, _ = el_live_env
     agent_a = _el_client(cfg)
-    _el_select(cfg, agent_a)
+    sel = _el_select(cfg, agent_a)
 
     async def _fake_daemon(*args: Any, **kwargs: Any) -> dict[str, Any]:
         return {"changed": False, "settled": True}
@@ -296,14 +296,14 @@ def test_dispatch_credential_block_reports_no_desktop_latch(
     monkeypatch.setattr("ghostdesk.host.mcp_tools._daemon_request", _fake_daemon)
 
     blocked = _el_payload(
-        _el_call(cfg, "default", "terminal_exec", {"command": "ls Cookies"}, agent_a)
+        _el_call(cfg, "default", "terminal_exec", {"command": "ls Cookies", "lock_token": sel["lock_token"]}, agent_a)
     )
     assert blocked["status"] == "blocked"
     assert blocked["desktop_lock_triggered"] is False
     assert blocked["desktop_locked_by_previous_event"] is False
     assert blocked["lock_origin"] is None
 
-    hover = _el_payload(_el_call(cfg, "default", "hover", {"x": 5, "y": 5}, agent_a))
+    hover = _el_payload(_el_call(cfg, "default", "hover", {"x": 5, "y": 5, "lock_token": sel["lock_token"]}, agent_a))
     assert hover.get("status") != "blocked"
     assert "verify" in hover
 
@@ -447,7 +447,7 @@ def test_batch_actions_reviews_embedded_ui_action_steps(
 ) -> None:
     cfg = _r2_cfg(tmp_path)
     agent = _r2_client(cfg)
-    _r2_select(cfg, agent)
+    sel = _r2_select(cfg, agent)
     captured: list[str] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -465,7 +465,7 @@ def test_batch_actions_reviews_embedded_ui_action_steps(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"tool": "ui_action", "action": "invoke", "ref": "@e1"}]},
+            {"steps": [{"tool": "ui_action", "action": "invoke", "ref": "@e1"}], "lock_token": sel["lock_token"]},
             agent,
             reviewer=reviewer,
         )
@@ -479,7 +479,7 @@ def test_batch_actions_reviews_embedded_ui_action_steps(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}]},
+            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}], "lock_token": sel["lock_token"]},
             agent,
             reviewer=reviewer,
         )
@@ -526,7 +526,7 @@ def test_request_human_nonblocking_syncs_reviewer_lock(
 ) -> None:
     cfg = _r2_cfg(tmp_path)
     agent = _r2_client(cfg)
-    _r2_select(cfg, agent)
+    sel = _r2_select(cfg, agent)
     reviewer = SafetyReviewer(cfg)
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -545,7 +545,7 @@ def test_request_human_nonblocking_syncs_reviewer_lock(
             cfg,
             "default",
             "request_human",
-            {"reason": "captcha", "blocking": False},
+            {"reason": "captcha", "blocking": False, "lock_token": sel["lock_token"]},
             agent,
             reviewer=reviewer,
         )
@@ -762,7 +762,7 @@ def test_ui_find_sanitizes_wraps_and_feeds_reviewer(
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
         if path == "/ui_find":
@@ -781,7 +781,7 @@ def test_ui_find_sanitizes_wraps_and_feeds_reviewer(
 
     reviewer.record_observation = _spy  # type: ignore[method-assign]
 
-    result = _r4_call(cfg, "default", "ui_find", {"text": "x"}, agent, reviewer=reviewer)
+    result = _r4_call(cfg, "default", "ui_find", {"text": "x", "lock_token": sel["lock_token"]}, agent, reviewer=reviewer)
     text, payload = _r4_ui_find_payload(result)
 
     # Valid JSON directly, with explicit untrusted/security notices and cleaned leaves.
@@ -825,7 +825,7 @@ def test_ui_find_without_reviewer_still_wraps(
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
         return {"ok": True, "total": 0, "matches": [], "elements": [], "source": "browser"}
@@ -836,7 +836,7 @@ def test_ui_find_without_reviewer_still_wraps(
             cfg,
             env_name="default",
             tool_name="ui_find",
-            arguments={"text": "x"},
+            arguments={"text": "x", "lock_token": sel["lock_token"]},
             reviewer=None,
             client_id=agent,
         )
@@ -912,7 +912,7 @@ def test_ui_find_error_path_stays_unwrapped(
     # machine-readable error contract is preserved.
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
     daemon_error = {
         "ok": False,
         "error": "invalid pattern",
@@ -924,7 +924,7 @@ def test_ui_find_error_path_stays_unwrapped(
         return dict(daemon_error)
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
-    result = _r4_call(cfg, "default", "ui_find", {"pattern": "(["}, agent)
+    result = _r4_call(cfg, "default", "ui_find", {"pattern": "([", "lock_token": sel["lock_token"]}, agent)
     assert result["isError"] is True
     text = result["content"][0]["text"]
     assert not text.startswith("[UNTRUSTED_PAGE_CONTENT]")
@@ -955,7 +955,7 @@ def test_host_dispatch_browser_eval_single_text_payload(
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
     env = cfg.get_env("default")
     assert env is not None
     env.allow_js_eval = True
@@ -970,7 +970,7 @@ def test_host_dispatch_browser_eval_single_text_payload(
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
     payload = _r4_payload(
-        _r4_call(cfg, "default", "browser_eval", {"expression": "1 + 1"}, agent)
+        _r4_call(cfg, "default", "browser_eval", {"expression": "1 + 1", "lock_token": sel["lock_token"]}, agent)
     )
     # R14 host exit contract: bare `value` is dropped when `result_text`
     # carries the single isolated text payload.
@@ -984,7 +984,7 @@ def test_batch_substep_block_matches_top_level_contract(
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
     daemon_paths: list[str] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -1006,7 +1006,7 @@ def test_batch_substep_block_matches_top_level_contract(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}]},
+            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}], "lock_token": sel["lock_token"]},
             agent,
             reviewer=stub,  # type: ignore[arg-type]
         )
@@ -1026,7 +1026,7 @@ def test_batch_substep_needs_human_control_timeout_no_crash(
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
     control_timeouts: list[float] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -1050,7 +1050,7 @@ def test_batch_substep_needs_human_control_timeout_no_crash(
             cfg,
             "default",
             "batch_actions",
-            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}]},
+            {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}], "lock_token": sel["lock_token"]},
             agent,
             reviewer=stub,  # type: ignore[arg-type]
         )
@@ -1078,7 +1078,7 @@ def test_daemon_needs_human_syncs_reviewer_lock_then_block_reports_it(
 ) -> None:
     cfg = _r4_cfg(tmp_path, f"sync-{tool}")
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
     if tool == "browser_eval":
         env = cfg.get_env("default")
         assert env is not None
@@ -1091,7 +1091,7 @@ def test_daemon_needs_human_syncs_reviewer_lock_then_block_reports_it(
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
     reviewer = SafetyReviewer(cfg)
-    _r4_payload(_r4_call(cfg, "default", tool, args, agent, reviewer=reviewer))
+    _r4_payload(_r4_call(cfg, "default", tool, {**args, "lock_token": sel["lock_token"]}, agent, reviewer=reviewer))
     state = reviewer.desktop_lock_state()
     assert state["desktop_locked_by_previous_event"] is True, (
         f"{tool} needs_human result must latch the reviewer lock immediately"
@@ -1112,7 +1112,7 @@ def test_daemon_needs_human_syncs_reviewer_lock_then_block_reports_it(
             cfg,
             "default",
             "click",
-            {"text": "Save", "x": 1, "y": 2},
+            {"text": "Save", "x": 1, "y": 2, "lock_token": sel["lock_token"]},
             agent,
             reviewer=reviewer,
         )
@@ -1416,14 +1416,17 @@ def test_stdio_per_env_reviewer_isolation(
     pre = env_lock.acquire(cfg, "alpha", "local-stdio", "stdio-agent", "pre", ttl_sec=3600)
     assert pre["ok"] is True
     alpha_token = pre["lock_token"]
+    pre_b = env_lock.acquire(cfg, "beta", "local-stdio", "stdio-agent", "b", ttl_sec=3600)
+    assert pre_b["ok"] is True
+    beta_token = pre_b["lock_token"]
     lines = [
         _call_msg(1, "env_select", {"env": "alpha", "agent_name": "stdio-agent", "purpose": "a", "lock_token": alpha_token}),
-        _call_msg(2, "observe", {"mode": "auto"}),
-        _call_msg(3, "terminal_exec", {"command": "ls Cookies"}),
-        _call_msg(4, "env_select", {"env": "beta", "agent_name": "stdio-agent", "purpose": "b"}),
-        _call_msg(5, "terminal_exec", {"command": "ls Cookies"}),
+        _call_msg(2, "observe", {"mode": "auto", "lock_token": alpha_token}),
+        _call_msg(3, "terminal_exec", {"command": "ls Cookies", "lock_token": alpha_token}),
+        _call_msg(4, "env_select", {"env": "beta", "agent_name": "stdio-agent", "purpose": "b", "lock_token": beta_token}),
+        _call_msg(5, "terminal_exec", {"command": "ls Cookies", "lock_token": beta_token}),
         _call_msg(6, "env_select", {"env": "alpha", "agent_name": "stdio-agent", "purpose": "a2", "lock_token": alpha_token}),
-        _call_msg(7, "terminal_exec", {"command": "ls Cookies"}),
+        _call_msg(7, "terminal_exec", {"command": "ls Cookies", "lock_token": alpha_token}),
     ]
     stdin_buf = io.StringIO("\n".join(lines) + "\n")
     stdout_buf = io.StringIO()
@@ -1457,7 +1460,7 @@ def test_observe_explicit_unlock_clears_host_origin_then_block_clean(
 ) -> None:
     cfg, _ = r10_live_env
     agent = _r10_client(cfg)
-    _r10_select(cfg, agent)
+    sel = _r10_select(cfg, agent)
     reviewer = SafetyReviewer(cfg)
     reviewer.note_desktop_lock("daemon:previous-event")
 
@@ -1474,11 +1477,11 @@ def test_observe_explicit_unlock_clears_host_origin_then_block_clean(
         }
 
     monkeypatch.setattr(mcp_tools_mod, "_daemon_request", _fake_daemon)
-    _r10_call(cfg, "default", "observe", {"mode": "auto"}, agent, reviewer=reviewer)
+    _r10_call(cfg, "default", "observe", {"mode": "auto", "lock_token": sel["lock_token"]}, agent, reviewer=reviewer)
     assert reviewer.desktop_lock_state()["desktop_locked_by_previous_event"] is False
 
     blocked = _r10_payload(
-        _r10_call(cfg, "default", "terminal_exec", {"command": "ls Cookies"}, agent, reviewer=reviewer)
+        _r10_call(cfg, "default", "terminal_exec", {"command": "ls Cookies", "lock_token": sel["lock_token"]}, agent, reviewer=reviewer)
     )
     assert blocked["status"] == "blocked"
     assert blocked["desktop_locked_by_previous_event"] is False
@@ -1488,7 +1491,7 @@ def test_interactive_explicit_unlock_sync_clears_host_origin(
 ) -> None:
     cfg, _ = r10_live_env
     agent = _r10_client(cfg)
-    _r10_select(cfg, agent)
+    sel = _r10_select(cfg, agent)
     reviewer = SafetyReviewer(cfg)
     reviewer.note_desktop_lock("daemon:previous-event")
 
@@ -1501,7 +1504,7 @@ def test_interactive_explicit_unlock_sync_clears_host_origin(
         }
 
     monkeypatch.setattr(mcp_tools_mod, "_daemon_request", _fake_daemon)
-    _r10_payload(_r10_call(cfg, "default", "click", {"text": "Save", "x": 1, "y": 2}, agent, reviewer=reviewer))
+    _r10_payload(_r10_call(cfg, "default", "click", {"text": "Save", "x": 1, "y": 2, "lock_token": sel["lock_token"]}, agent, reviewer=reviewer))
     assert reviewer.desktop_lock_state()["desktop_locked_by_previous_event"] is False
 
 # ========================================================================
@@ -1792,7 +1795,7 @@ def test_browser_open_needs_human_syncs_reviewer_lock(
             cfg,
             "default",
             "browser_open",
-            {"url": "https://example.com/"},
+            {"url": "https://example.com/", "lock_token": selected["lock_token"]},
             agent,
             reviewer=reviewer,
         )
@@ -2063,7 +2066,7 @@ def test_batch_nested_ui_action_pay_now_needs_human_no_batch_execution(
     _r14_clean_ghostdesk_env(monkeypatch)
     cfg = _r14_cfg(tmp_path)
     agent = _r14_client(cfg)
-    _r14_select(cfg, agent)
+    sel = _r14_select(cfg, agent)
     paths: list[str] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -2082,7 +2085,8 @@ def test_batch_nested_ui_action_pay_now_needs_human_no_batch_execution(
                         "action": "ui_action",
                         "ui_action": {"action": "invoke", "text": "Pay now"},
                     }
-                ]
+                ],
+                "lock_token": sel["lock_token"],
             },
             agent,
         )
@@ -2104,7 +2108,7 @@ def test_browser_eval_disabled_flag_with_injections_still_reaches_daemon(
     _r14_clean_ghostdesk_env(monkeypatch)
     cfg = _r14_cfg(tmp_path)
     agent = _r14_client(cfg)
-    _r14_select(cfg, agent)
+    sel = _r14_select(cfg, agent)
     env = cfg.get_env("default")
     assert env is not None and env.allow_js_eval is False
 
@@ -2128,7 +2132,7 @@ def test_browser_eval_disabled_flag_with_injections_still_reaches_daemon(
         cfg,
         "default",
         "browser_eval",
-        {"expression": "document.cookie"},
+        {"expression": "document.cookie", "lock_token": sel["lock_token"]},
         agent,
         reviewer=reviewer,
     )
@@ -2146,7 +2150,7 @@ def test_browser_eval_enabled_value_dropped_single_boundary(
     _r14_clean_ghostdesk_env(monkeypatch)
     cfg = _r14_cfg(tmp_path)
     agent = _r14_client(cfg)
-    _r14_select(cfg, agent)
+    sel = _r14_select(cfg, agent)
     env = cfg.get_env("default")
     assert env is not None
     env.allow_js_eval = True
@@ -2159,7 +2163,7 @@ def test_browser_eval_enabled_value_dropped_single_boundary(
         }
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
-    result = _r14_call(cfg, "default", "browser_eval", {"expression": "1 + 1"}, agent)
+    result = _r14_call(cfg, "default", "browser_eval", {"expression": "1 + 1", "lock_token": sel["lock_token"]}, agent)
     out = _r14_payload(result)
     assert out["result_text"] == "[UNTRUSTED_PAGE_CONTENT]\nhello\n[/UNTRUSTED_PAGE_CONTENT]"
     assert "value" not in out
@@ -2173,7 +2177,7 @@ def test_browser_eval_no_result_text_rebuilt_without_value(
     _r14_clean_ghostdesk_env(monkeypatch)
     cfg = _r14_cfg(tmp_path)
     agent = _r14_client(cfg)
-    _r14_select(cfg, agent)
+    sel = _r14_select(cfg, agent)
     env = cfg.get_env("default")
     assert env is not None
     env.allow_js_eval = True
@@ -2182,7 +2186,7 @@ def test_browser_eval_no_result_text_rebuilt_without_value(
         return {"ok": True, "value": 42}
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
-    out = _r14_payload(_r14_call(cfg, "default", "browser_eval", {"expression": "1 + 1"}, agent))
+    out = _r14_payload(_r14_call(cfg, "default", "browser_eval", {"expression": "1 + 1", "lock_token": sel["lock_token"]}, agent))
     assert out["result_text"] == "[UNTRUSTED_PAGE_CONTENT]\n42\n[/UNTRUSTED_PAGE_CONTENT]"
     assert "value" not in out
 
@@ -2442,17 +2446,20 @@ def test_agent_runner_env_select_exceptions_carry_no_raw_response(mode: str) -> 
     runner.mcp = _r16_EnvSelectStubMCP(mode)  # type: ignore[assignment]
     runner._active_lock_token = "old-lock"
     with pytest.raises(RuntimeError) as excinfo:
-        asyncio.run(runner._reauth_target_env())
+        asyncio.run(runner._engage_env_lock("task"))
     message = str(excinfo.value)
     assert "TOPSECRET999" not in message
     assert "default" in message
     if mode == "raise_http":
         assert "403" in message
-    # Direct engage path is sanitized too.
-    with pytest.raises(RuntimeError) as excinfo2:
-        asyncio.run(runner._engage_env_lock("task"))
-    assert "TOPSECRET999" not in str(excinfo2.value)
-    assert "default" in str(excinfo2.value)
+        # Re-auth Bearer refresh path must also strip raw secret bodies.
+        async def _boom_auth():
+            raise RuntimeError("OAuth HTTP 403: TOPSECRET999")
+        runner.mcp.authenticate = _boom_auth  # type: ignore[method-assign]
+        with pytest.raises(RuntimeError) as excinfo2:
+            asyncio.run(runner._reauth_target_env())
+        assert "TOPSECRET999" not in str(excinfo2.value)
+        assert "403" in str(excinfo2.value)
 
 def test_gateway_mcp_reload_runs_off_event_loop_thread(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -2809,12 +2816,16 @@ def test_gateway_unknown_env_token_401_and_no_forged_env(
 
     app = create_gateway_app(cfg)
     with TestClient(app) as client:
+        # Connection-level Bearer remains valid for discovery/management without
+        # materializing the deleted env row; operational calls require a valid
+        # lock_token and env_select on ghostenv returns env_not_found.
         resp = client.post(
             "/mcp",
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "env_select", "arguments": {"env": "ghostenv", "agent_name": "a", "purpose": "p"}}},
             headers={"Authorization": f"Bearer {token}"},
         )
-    assert resp.status_code == 401, resp.text
+    assert resp.status_code == 200, resp.text
+    assert json.loads(resp.json()["result"]["content"][0]["text"])["error"] == "env_not_found"
     # No forged env row materialized by the auth path.
     assert "ghostenv" not in cfg.envs
     assert set(cfg.envs) == {"default"}
@@ -3997,14 +4008,18 @@ def test_gateway_mixed_batch_not_exempt_pure_exempt_batch_ok(
 
     app = create_gateway_app(cfg)
     with TestClient(app) as http:
-        # Mixed batch [env_list, click]: the non-exempt click must NOT be
-        # smuggled through by the exempt env_list (R20 any->all).
+        # Mixed batch [env_list, click]: env_list succeeds while click without
+        # lock_token is rejected cleanly with lock_token_required.
         resp = http.post(
             "/mcp",
             json=[_call_item(1, "env_list", {}), _call_item(2, "click", {"ref": "@e1"})],
             headers=headers,
         )
-        assert resp.status_code == 401, resp.text
+        assert resp.status_code == 200, resp.text
+        batch_items = resp.json()
+        assert batch_items[0]["result"]["isError"] is False
+        assert batch_items[1]["result"]["isError"] is True
+        assert json.loads(batch_items[1]["result"]["content"][0]["text"])["error"] == "lock_token_required"
 
         # Pure exempt batch [env_list, env_select]: still reachable (R19).
         resp2 = http.post(
@@ -4314,7 +4329,7 @@ def test_browser_eval_previously_blocked_forms_reach_daemon_via_host_dispatch(
     _r14_clean_ghostdesk_env(monkeypatch)
     cfg = _r14_cfg(tmp_path)
     agent = _r14_client(cfg)
-    _r14_select(cfg, agent)
+    sel = _r14_select(cfg, agent)
     env = cfg.get_env("default")
     assert env is not None and env.allow_js_eval is False
 
@@ -4332,7 +4347,7 @@ def test_browser_eval_previously_blocked_forms_reach_daemon_via_host_dispatch(
             cfg,
             "default",
             "browser_eval",
-            {"expression": expr},
+            {"expression": expr, "lock_token": sel["lock_token"]},
             agent,
             reviewer=reviewer,
         )
@@ -4354,7 +4369,7 @@ def test_terminal_exec_job_id_polling_allowed_and_batch_needs_human_not_error(
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
-    _r4_select(cfg, agent)
+    sel = _r4_select(cfg, agent)
     seen: list[tuple[str, Any]] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
@@ -4374,18 +4389,18 @@ def test_terminal_exec_job_id_polling_allowed_and_batch_needs_human_not_error(
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
 
-    poll_res = _r4_call(cfg, "default", "terminal_exec", {"job_id": "job_123"}, agent)
+    poll_res = _r4_call(cfg, "default", "terminal_exec", {"job_id": "job_123", "lock_token": sel["lock_token"]}, agent)
     assert poll_res["isError"] is False
     assert _r4_payload(poll_res)["stdout"] == "hi"
 
-    missing_res = _r4_call(cfg, "default", "terminal_exec", {}, agent)
+    missing_res = _r4_call(cfg, "default", "terminal_exec", {"lock_token": sel["lock_token"]}, agent)
     assert missing_res["isError"] is True
 
     batch_res = _r4_call(
         cfg,
         "default",
         "batch_actions",
-        {"steps": [{"action": "click", "x": 10, "y": 10}]},
+        {"steps": [{"action": "click", "x": 10, "y": 10}], "lock_token": sel["lock_token"]},
         agent,
     )
     assert batch_res["isError"] is False

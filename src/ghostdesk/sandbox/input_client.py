@@ -32,6 +32,7 @@ from typing import Any
 
 from ghostdesk.models import CadenceMode
 from ghostdesk.proc_utils import ChildTrackerMixin
+from ghostdesk.sandbox.subproc_log import close_subprocess_log, open_subprocess_log
 
 logger = logging.getLogger(__name__)
 
@@ -722,6 +723,16 @@ class HumanizedInputClient(ChildTrackerMixin):
         # daemon subreaper never steals their exit codes.
         self.child_tracker = child_tracker
         self._inflight_child_pids: set[int] = set()
+        self._held_buttons: set[str] = set()
+        self._held_keys: list[str] = []
+
+    @property
+    def held_buttons(self) -> list[str]:
+        return sorted(self._held_buttons)
+
+    @property
+    def held_keys(self) -> list[str]:
+        return list(self._held_keys)
 
     def set_trajectory_callback(self, cb: Callable[[dict[str, Any]], Any] | None) -> None:
         self.trajectory_callback = cb
@@ -838,12 +849,16 @@ class HumanizedInputClient(ChildTrackerMixin):
             cmd.extend(["-s", swaysock])
         cmd.extend(["seat", "seat0", "cursor", *args])
         proc = None
+        log_fp = None
         try:
+            log_fp, _ = open_subprocess_log("swaymsg")
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=log_fp,
             )
+            close_subprocess_log(log_fp)
+            log_fp = None
             self._track_child_proc(proc)
             await asyncio.wait_for(proc.wait(), timeout=2.0)
             return proc.returncode == 0
@@ -852,6 +867,7 @@ class HumanizedInputClient(ChildTrackerMixin):
             await self._kill_and_reap(proc)
             return False
         finally:
+            close_subprocess_log(log_fp)
             self._untrack_child_proc(proc)
 
     async def _wtype_fallback(self, args: list[str]) -> bool:
@@ -859,13 +875,17 @@ class HumanizedInputClient(ChildTrackerMixin):
         if not wtype:
             return False
         proc = None
+        log_fp = None
         try:
+            log_fp, _ = open_subprocess_log("wtype")
             proc = await asyncio.create_subprocess_exec(
                 wtype,
                 *args,
                 stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=log_fp,
             )
+            close_subprocess_log(log_fp)
+            log_fp = None
             self._track_child_proc(proc)
             await asyncio.wait_for(proc.wait(), timeout=5.0)
             return proc.returncode == 0
@@ -874,6 +894,7 @@ class HumanizedInputClient(ChildTrackerMixin):
             await self._kill_and_reap(proc)
             return False
         finally:
+            close_subprocess_log(log_fp)
             self._untrack_child_proc(proc)
 
     async def move_to(
@@ -882,6 +903,7 @@ class HumanizedInputClient(ChildTrackerMixin):
         target_y: float,
         target_width: float = 24.0,
         cadence: str = "normal",
+        allow_overshoot: bool = True,
     ) -> dict[str, Any]:
         """Move pointer smoothly from current position to `(target_x, target_y)` along Bézier path."""
         x0, y0 = await self.get_pos()
@@ -893,6 +915,7 @@ class HumanizedInputClient(ChildTrackerMixin):
             target_width=target_width,
             cadence=cadence,
             screen_size=(self.screen_w, self.screen_h),
+            force_overshoot=(False if not allow_overshoot else None),
             rng=self._rng,
         )
         points = plan["points"]
@@ -1071,19 +1094,191 @@ class HumanizedInputClient(ChildTrackerMixin):
         await self.move_to(sx, sy, cadence=cadence)
         await asyncio.sleep(self._rng.uniform(0.045, 0.110))
         await self._button_event(button, "down")
+        self._held_buttons.add(button)
         try:
             await asyncio.sleep(max(0.045, float(hold_ms) / 1000.0))
             # Drag movement typically uses slightly steadier cadence than unencumbered move
             drag_cadence = CadenceMode.STEALTH.value if cadence == CadenceMode.NORMAL.value else cadence
-            plan = await self.move_to(ex, ey, cadence=drag_cadence)
+            plan = await self.move_to(ex, ey, cadence=drag_cadence, allow_overshoot=False)
             await asyncio.sleep(self._rng.uniform(0.050, 0.110))
         finally:
             await self._button_event(button, "up")
+            self._held_buttons.discard(button)
 
         return {
             "from": [sx, sy],
             "to": [ex, ey],
             "drag_duration_ms": plan["duration_ms"],
+        }
+
+    async def mouse_move(
+        self,
+        *,
+        bbox_screen: list[int] | list[float] | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        dx: float | None = None,
+        dy: float | None = None,
+        exact: bool | None = None,
+        cadence: str = "normal",
+    ) -> dict[str, Any]:
+        """Move pointer to `(x, y)` / `bbox_screen` or by relative `(dx, dy)` without altering button state."""
+        x0, y0 = await self.get_pos()
+        eff_w = 24.0
+        if bbox_screen is not None or (x is not None and y is not None):
+            use_exact = bool(exact) if exact is not None else (bbox_screen is None)
+            tx, ty = sample_target_point(
+                bbox_screen=bbox_screen,
+                x=x,
+                y=y,
+                exact=use_exact,
+                screen_size=(self.screen_w, self.screen_h),
+                rng=self._rng,
+            )
+            if bbox_screen and len(bbox_screen) == 4:
+                eff_w = max(float(min(bbox_screen[2], bbox_screen[3])), 4.0)
+        elif dx is not None or dy is not None:
+            use_exact = bool(exact) if exact is not None else True
+            raw_tx = float(x0) + float(dx or 0.0)
+            raw_ty = float(y0) + float(dy or 0.0)
+            if not use_exact:
+                raw_tx += self._rng.uniform(-1.0, 1.0)
+                raw_ty += self._rng.uniform(-1.0, 1.0)
+            tx = round(max(0.0, min(float(self.screen_w - 1), raw_tx)), 2)
+            ty = round(max(0.0, min(float(self.screen_h - 1), raw_ty)), 2)
+        else:
+            raise ValueError("mouse_move requires bbox_screen, (x, y), or (dx, dy)")
+
+        is_dragging = bool(self._held_buttons)
+        move_cadence = (
+            CadenceMode.STEALTH.value
+            if is_dragging and cadence == CadenceMode.NORMAL.value
+            else cadence
+        )
+        allow_overshoot = False if (is_dragging or use_exact) else True
+        plan = await self.move_to(
+            tx,
+            ty,
+            target_width=eff_w,
+            cadence=move_cadence,
+            allow_overshoot=allow_overshoot,
+        )
+        return {
+            "from": [round(x0, 2), round(y0, 2)],
+            "to": [self._cur_x, self._cur_y],
+            "x": self._cur_x,
+            "y": self._cur_y,
+            "dx": round(self._cur_x - x0, 2),
+            "dy": round(self._cur_y - y0, 2),
+            "duration_ms": plan["duration_ms"],
+            "overshoot": plan["overshoot"],
+            "held_buttons": self.held_buttons,
+            "held_keys": self.held_keys,
+        }
+
+    async def mouse_down(
+        self,
+        *,
+        bbox_screen: list[int] | list[float] | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        button: str = "left",
+        modifiers: list[str] | None = None,
+        exact: bool = False,
+        cadence: str = "normal",
+    ) -> dict[str, Any]:
+        """Optional move to target, then press and HOLD mouse `button` until `mouse_up`."""
+        btn = str(button or "left").strip().lower()
+        if btn not in ("left", "right", "middle"):
+            raise ValueError(f"Unsupported mouse_down button: {button!r}")
+
+        if bbox_screen is not None or (x is not None and y is not None):
+            tx, ty = sample_target_point(
+                bbox_screen=bbox_screen,
+                x=x,
+                y=y,
+                exact=exact,
+                screen_size=(self.screen_w, self.screen_h),
+                rng=self._rng,
+            )
+            eff_w = (
+                max(float(min(bbox_screen[2], bbox_screen[3])), 4.0)
+                if bbox_screen and len(bbox_screen) == 4
+                else 24.0
+            )
+            await self.move_to(tx, ty, target_width=eff_w, cadence=cadence, allow_overshoot=not exact)
+            await asyncio.sleep(self._rng.uniform(0.035, 0.090))
+        else:
+            await self.get_pos()
+
+        for mod in modifiers or []:
+            ks, _ = normalize_keysym(mod)
+            await self._key_event(ks, "down")
+            if ks not in self._held_keys:
+                self._held_keys.append(ks)
+            await asyncio.sleep(self._rng.uniform(0.025, 0.055))
+
+        await self._button_event(btn, "down")
+        self._held_buttons.add(btn)
+        return {
+            "x": self._cur_x,
+            "y": self._cur_y,
+            "button": btn,
+            "state": "down",
+            "held_buttons": self.held_buttons,
+            "held_keys": self.held_keys,
+        }
+
+    async def mouse_up(
+        self,
+        *,
+        bbox_screen: list[int] | list[float] | None = None,
+        x: float | None = None,
+        y: float | None = None,
+        dx: float | None = None,
+        dy: float | None = None,
+        button: str = "left",
+        exact: bool | None = None,
+        cadence: str = "normal",
+    ) -> dict[str, Any]:
+        """Optionally finish moving while held, then release `button` (`left|right|middle|all`)."""
+        btn = str(button or "left").strip().lower()
+        if btn not in ("left", "right", "middle", "all"):
+            raise ValueError(f"Unsupported mouse_up button: {button!r}")
+
+        if bbox_screen is not None or (x is not None and y is not None) or dx is not None or dy is not None:
+            await self.mouse_move(
+                bbox_screen=bbox_screen,
+                x=x,
+                y=y,
+                dx=dx,
+                dy=dy,
+                exact=exact,
+                cadence=cadence,
+            )
+            await asyncio.sleep(self._rng.uniform(0.035, 0.075))
+        else:
+            await self.get_pos()
+
+        if btn == "all":
+            targets = list(sorted(self._held_buttons))
+            for b in targets:
+                await self._button_event(b, "up")
+                self._held_buttons.discard(b)
+            released = targets
+        else:
+            await self._button_event(btn, "up")
+            self._held_buttons.discard(btn)
+            released = [btn]
+
+        return {
+            "x": self._cur_x,
+            "y": self._cur_y,
+            "button": btn,
+            "released": released,
+            "state": "up",
+            "held_buttons": self.held_buttons,
+            "held_keys": self.held_keys,
         }
 
     async def scroll(
@@ -1166,26 +1361,11 @@ class HumanizedInputClient(ChildTrackerMixin):
             "duration_ms": total_ms,
         }
 
-    async def press(
-        self,
-        keys: str,
-        hold_ms: int | None = None,
-        cadence: str = "normal",
-    ) -> dict[str, Any]:
-        """Press a single key or modifier combination (e.g. `'Enter'`, `'Ctrl+V'`, `'Ctrl+Shift+I'`, `'Alt+F4'`, `'Ctrl++'`).
-
-        Modifier sequence:
-          `Mod1 down -> 30-65ms -> [Mod2 down -> 30-65ms ->] Key down -> hold -> Key up -> 25-55ms -> Mod up`
-
-        Shift policy: a lone uppercase letter is shifted (`press("A")`), and an explicit `Shift`
-        token is always honoured (`Ctrl+Shift+A`). But when a non-Shift modifier is present
-        (`Ctrl`/`Alt`/`Super`), a single-letter main key is sent as its lowercase keysym with
-        **no** implicit `Shift_L` — otherwise `Ctrl+A` becomes `Ctrl+Shift+A` (e.g. Chrome's
-        "select all" turns into something else entirely).
-        """
+    @staticmethod
+    def _parse_key_chord(keys: str) -> tuple[list[str], str | None, bool]:
         raw = keys.strip()
         if not raw:
-            return {"keys": "", "pressed": []}
+            return ([], None, False)
 
         # Split on "+": a trailing "+" is the main key itself, not an empty
         # separator segment, so it must survive as a "+" token instead of
@@ -1224,7 +1404,137 @@ class HumanizedInputClient(ChildTrackerMixin):
         # If only modifiers were specified (e.g. press("Super_L"))
         if main_keysym is None and modifiers:
             main_keysym = modifiers.pop()
+        return (modifiers, main_keysym, implied_shift_suppressed)
 
+    async def key_down(self, keys: str, cadence: str = "normal") -> dict[str, Any]:
+        """Press and hold a key or modifier chord without releasing it."""
+        _ = cadence
+        raw = keys.strip()
+        modifiers, main_keysym, implied_shift_suppressed = self._parse_key_chord(raw)
+        if main_keysym is None:
+            return {
+                "keys": "",
+                "state": "down",
+                "pressed": [],
+                "held_buttons": self.held_buttons,
+                "held_keys": self.held_keys,
+            }
+
+        pressed: list[str] = []
+        for mod in modifiers:
+            await self._key_event(mod, "down")
+            if mod not in self._held_keys:
+                self._held_keys.append(mod)
+            pressed.append(mod)
+            await asyncio.sleep(self._rng.uniform(0.025, 0.055))
+
+        await self._key_event(main_keysym, "down")
+        if main_keysym not in self._held_keys:
+            self._held_keys.append(main_keysym)
+        pressed.append(main_keysym)
+        return {
+            "keys": raw,
+            "state": "down",
+            "modifiers": modifiers,
+            "key": main_keysym,
+            "pressed": pressed,
+            "implied_shift_suppressed": implied_shift_suppressed,
+            "held_buttons": self.held_buttons,
+            "held_keys": self.held_keys,
+        }
+
+    async def key_up(self, keys: str, cadence: str = "normal") -> dict[str, Any]:
+        """Release a held key/chord, or `keys='all'` to release all held keys in LIFO order."""
+        _ = cadence
+        raw = keys.strip()
+        if not raw:
+            return {
+                "keys": "",
+                "state": "up",
+                "released": [],
+                "held_buttons": self.held_buttons,
+                "held_keys": self.held_keys,
+            }
+
+        released: list[str] = []
+        if raw.lower() == "all":
+            targets = list(reversed(self._held_keys))
+            self._held_keys.clear()
+            for ks in targets:
+                await self._key_event(ks, "up")
+                released.append(ks)
+            return {
+                "keys": raw,
+                "state": "up",
+                "released": released,
+                "held_buttons": self.held_buttons,
+                "held_keys": self.held_keys,
+            }
+
+        modifiers, main_keysym, _ = self._parse_key_chord(raw)
+        if main_keysym is not None:
+            await self._key_event(main_keysym, "up")
+            released.append(main_keysym)
+            while main_keysym in self._held_keys:
+                self._held_keys.remove(main_keysym)
+        for mod in reversed(modifiers):
+            await asyncio.sleep(self._rng.uniform(0.020, 0.045))
+            await self._key_event(mod, "up")
+            released.append(mod)
+            while mod in self._held_keys:
+                self._held_keys.remove(mod)
+
+        return {
+            "keys": raw,
+            "state": "up",
+            "released": released,
+            "held_buttons": self.held_buttons,
+            "held_keys": self.held_keys,
+        }
+
+    async def release_all_held(self) -> dict[str, Any]:
+        """Best-effort release of every currently held pointer button and key (prevents stuck inputs)."""
+        rel_buttons: list[str] = []
+        rel_keys: list[str] = []
+        for btn in list(sorted(self._held_buttons)):
+            try:
+                await self._button_event(btn, "up")
+            except Exception:
+                pass
+            rel_buttons.append(btn)
+        self._held_buttons.clear()
+
+        for ks in list(reversed(self._held_keys)):
+            try:
+                await self._key_event(ks, "up")
+            except Exception:
+                pass
+            rel_keys.append(ks)
+        self._held_keys.clear()
+        return {"released_buttons": rel_buttons, "released_keys": rel_keys}
+
+    async def press(
+        self,
+        keys: str,
+        hold_ms: int | None = None,
+        cadence: str = "normal",
+    ) -> dict[str, Any]:
+        """Press a single key or modifier combination (e.g. `'Enter'`, `'Ctrl+V'`, `'Ctrl+Shift+I'`, `'Alt+F4'`, `'Ctrl++'`).
+
+        Modifier sequence:
+          `Mod1 down -> 30-65ms -> [Mod2 down -> 30-65ms ->] Key down -> hold -> Key up -> 25-55ms -> Mod up`
+
+        Shift policy: a lone uppercase letter is shifted (`press("A")`), and an explicit `Shift`
+        token is always honoured (`Ctrl+Shift+A`). But when a non-Shift modifier is present
+        (`Ctrl`/`Alt`/`Super`), a single-letter main key is sent as its lowercase keysym with
+        **no** implicit `Shift_L` — otherwise `Ctrl+A` becomes `Ctrl+Shift+A` (e.g. Chrome's
+        "select all" turns into something else entirely).
+        """
+        raw = keys.strip()
+        if not raw:
+            return {"keys": "", "pressed": []}
+
+        modifiers, main_keysym, implied_shift_suppressed = self._parse_key_chord(raw)
         assert main_keysym is not None
         dwell = float(hold_ms) if hold_ms is not None else self._rng.uniform(50.0, 110.0)
 
@@ -1282,12 +1592,18 @@ class HumanizedInputClient(ChildTrackerMixin):
                 proc = await asyncio.create_subprocess_exec(
                     *paste_args,
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
                 )
                 self._track_child_proc(proc)
-                out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+                out, err = await asyncio.wait_for(proc.communicate(), timeout=2.0)
                 if proc.returncode == 0:
                     return (True, out)
+                logger.debug(
+                    "wl-paste attempt %d rc=%s: %s",
+                    attempt + 1,
+                    proc.returncode,
+                    (err or b"").decode("utf-8", errors="replace").strip()[:200],
+                )
             except Exception:
                 # Timed-out / failed helpers must be killed and reaped, never left behind.
                 await self._kill_and_reap(proc)
@@ -1312,16 +1628,21 @@ class HumanizedInputClient(ChildTrackerMixin):
                 wl_paste,
                 "--list-types",
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
             )
             self._track_child_proc(proc)
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.0)
+            out, err = await asyncio.wait_for(proc.communicate(), timeout=2.0)
             if proc.returncode == 0:
                 return [
                     line.strip()
                     for line in out.decode("utf-8", errors="replace").splitlines()
                     if line.strip()
                 ]
+            logger.debug(
+                "wl-paste --list-types rc=%s: %s",
+                proc.returncode,
+                (err or b"").decode("utf-8", errors="replace").strip()[:200],
+            )
         except Exception:
             await self._kill_and_reap(proc)
         finally:
@@ -1436,14 +1757,18 @@ class HumanizedInputClient(ChildTrackerMixin):
 
         for attempt in range(3):
             proc = None
+            log_fp = None
             try:
+                log_fp, _ = open_subprocess_log("wl-copy")
                 if data is None:
                     proc = await asyncio.create_subprocess_exec(
                         wl_copy,
                         "--clear",
                         stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
+                        stderr=log_fp,
                     )
+                    close_subprocess_log(log_fp)
+                    log_fp = None
                     self._track_child_proc(proc)
                     await asyncio.wait_for(proc.wait(), timeout=4.0)
                     if proc.returncode == 0:
@@ -1457,8 +1782,10 @@ class HumanizedInputClient(ChildTrackerMixin):
                         *copy_args,
                         stdin=asyncio.subprocess.PIPE,
                         stdout=asyncio.subprocess.DEVNULL,
-                        stderr=asyncio.subprocess.DEVNULL,
+                        stderr=log_fp,
                     )
+                    close_subprocess_log(log_fp)
+                    log_fp = None
                     self._track_child_proc(proc)
                     await asyncio.wait_for(proc.communicate(input=data), timeout=4.0)
                     if proc.returncode == 0:
@@ -1473,6 +1800,7 @@ class HumanizedInputClient(ChildTrackerMixin):
                 # Timed-out / failed helpers must be killed and reaped, never left behind.
                 await self._kill_and_reap(proc)
             finally:
+                close_subprocess_log(log_fp)
                 self._untrack_child_proc(proc)
             if attempt < 2:
                 await asyncio.sleep(0.05)

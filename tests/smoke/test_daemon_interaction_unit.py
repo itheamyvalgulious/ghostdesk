@@ -6237,7 +6237,8 @@ def test_host_dispatch_ui_find_and_scroll_to_reach_fake_daemon(tmp_path: Path, m
     cfg.ensure_env("default")
     client_id, _secret = oauth.create_client(cfg, env_name="default", label="native-phase2")
     acquired = host_env_lock.acquire(cfg, "default", client_id, "agent-test", "unit test")
-    assert acquired.get("ok") or acquired.get("lock_token")
+    lock_token = acquired["lock_token"]
+    assert acquired.get("ok") or lock_token
 
     captured: list[tuple[str, str, Any]] = []
 
@@ -6255,12 +6256,12 @@ def test_host_dispatch_ui_find_and_scroll_to_reach_fake_daemon(tmp_path: Path, m
         reviewer = SafetyReviewer(cfg)
         found = await dispatch_mcp_tool(
             cfg, env_name="default", tool_name="ui_find",
-            arguments={"text": "Needle", "near_text": "Q1", "limit": 5},
+            arguments={"text": "Needle", "near_text": "Q1", "limit": 5, "lock_token": lock_token},
             reviewer=reviewer, client_id=client_id,
         )
         scrolled = await dispatch_mcp_tool(
             cfg, env_name="default", tool_name="scroll_to",
-            arguments={"percent": 0.5},
+            arguments={"percent": 0.5, "lock_token": lock_token},
             reviewer=reviewer, client_id=client_id,
         )
         return found, scrolled
