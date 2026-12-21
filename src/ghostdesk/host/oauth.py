@@ -591,8 +591,43 @@ def list_clients(
         conn.close()
 
 
+def _api_key_allowed_envs(cfg: GhostDeskConfig, key_id: str) -> list[str] | None:
+    """`allowed_envs` for an Ed25519 `api_keys` registry id, or `None` if unknown.
+
+    `/api/v1` accepts requests signed by an Ed25519 key whose identity is the
+    key id (`gd-<date>-<fingerprint>`), not an OAuth `client_id`. Passing that
+    id down to `dispatch_mcp_tool` must resolve the *same* allow-list the key
+    registry holds, otherwise every restricted key would be locked out of
+    `env_list` / `env_select` / `env_access_denied_block` (an unknown client
+    id resolves to `[]`, i.e. deny-all). The registry is re-read on every
+    lookup, so `api-key revoke` on the host takes effect immediately.
+    """
+    target = str(key_id or "").strip()
+    if not target:
+        return None
+    try:
+        # Local import: `api_keys` pulls in `cryptography`, which only the
+        # signature path needs, and this keeps the module import graph acyclic.
+        from .api_keys import ApiKeyStore
+
+        record = ApiKeyStore(cfg.state_dir).get_active_key(target)
+    except Exception:  # noqa: BLE001 - registry unreadable -> fail closed later
+        return None
+    if record is None:
+        return None
+    normalized = [str(item).strip() for item in (record.allowed_envs or []) if str(item).strip()]
+    return normalized or [ALL_ENVS]
+
+
 def client_allowed_envs(cfg: GhostDeskConfig, client_id: str | None) -> list[str] | None:
-    """Resolve the environments visible to a caller; `None` means unrestricted (stdio)."""
+    """Resolve the environments visible to a caller; `None` means unrestricted (stdio).
+
+    OAuth clients resolve from `mcp_clients`; when the id is not an OAuth
+    client it is looked up in the Ed25519 key registry (`ApiKeyStore`), so
+    signature-authenticated `/api/v1` callers get exactly the `allowed_envs`
+    their key was registered with. An id known to neither is `[]`
+    (deny-all), never unrestricted.
+    """
     if not client_id or client_id == "local-stdio":
         return None
     conn = _db(cfg)
@@ -603,13 +638,19 @@ def client_allowed_envs(cfg: GhostDeskConfig, client_id: str | None) -> list[str
             (client_id,),
         ).fetchone()
         if row is None:
-            return []
+            key_allowed = _api_key_allowed_envs(cfg, client_id)
+            return [] if key_allowed is None else key_allowed
         return _decode_allowed_envs(row["allowed_envs"], fallback_env=str(row["env"] or ""))
     finally:
         conn.close()
 
 
 def client_can_access_env(cfg: GhostDeskConfig, client_id: str | None, env_name: str) -> bool:
+    """True when `client_id` may operate on `env_name`.
+
+    Delegates to `client_allowed_envs`, so Ed25519 key ids carry their
+    registry allow-list here too (used by `file_transfer_token` minting).
+    """
     allowed = client_allowed_envs(cfg, client_id)
     if allowed is None:
         return True

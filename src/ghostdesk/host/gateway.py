@@ -32,6 +32,7 @@ from .mcp_tools import (
     handle_jsonrpc_message,
 )
 from .reviewer import SafetyReviewer
+from .routes_api_v1 import router as api_v1_router
 from .routes_files import router as files_router
 from .routes_mcp import router as mcp_router
 from .routes_oauth import router as oauth_router
@@ -500,6 +501,7 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
     gateway.include_router(mcp_router)
     gateway.include_router(ui_api_router)
     gateway.include_router(files_router)
+    gateway.include_router(api_v1_router)
     return gateway
 
 
@@ -528,6 +530,7 @@ __all__ = [
     "_resolved_within",
     "_scrub_error_text",
     "_stdio_result_payload",
+    "api_v1_router",
     "create_app",
     "create_gateway_app",
     "dispatch_mcp_tool",
