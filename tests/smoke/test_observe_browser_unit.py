@@ -39,7 +39,6 @@ from ghostdesk.sandbox.browser.adapter import (
     BrowserAdapter,
     _aggregate_descendant_text,
     _parse_dom_snapshot_info,
-    detect_hitl_challenge,
 )
 from ghostdesk.sandbox.daemon import GhostDeskDaemon
 import pytest
@@ -97,7 +96,6 @@ from ghostdesk.sandbox.browser.adapter import (  # noqa: E402
     BrowserAdapter,
     PageDomIndex,
     _parse_dom_snapshot_info,
-    detect_hitl_challenge,
     render_page_markdown,
 )
 from ghostdesk.sandbox.browser.adapter import (  # noqa: E402
@@ -1205,24 +1203,24 @@ def _build_snapshot() -> dict:
     # (backend_id, node_type, node_name, parent_idx_or_-1, node_value, attrs, clickable)
     # node_type 3 = text node. Index in this list == DOMSnapshot node index.
     specs = [
-        (9000, 9, "#DOCUMENT", -1, "", {}, False),      # 0  real-Chrome root
-        (1, 1, "HTML", 0, "", {}, False),               # 1
-        (2, 1, "BODY", 1, "", {}, False),               # 2
-        (10, 1, "UL", 2, "", {}, False),                # 3
-        (11, 1, "LI", 3, "", {}, False),                # 4  listitem, text via child span
-        (13, 1, "SPAN", 4, "", {}, False),              # 5
-        (14, 3, "#text", 5, "A good", {}, False),       # 6
-        (50, 1, "LI", 3, "", {}, False),                # 7  empty listitem (must be dropped)
-        (20, 1, "LABEL", 2, "", {"for": "r1"}, False),  # 8  visible proxy label
-        (21, 3, "#text", 8, "Choice A", {}, False),     # 9
-        (22, 1, "INPUT", 2, "", {"type": "radio", "id": "r1", "name": "grp1"}, False),  # 10 hidden radio
-        (30, 1, "DIV", 2, "", {}, True),                # 11 clickable div
-        (31, 3, "#text", 11, "Tap me", {}, False),      # 12
-        (40, 1, "INPUT", 2, "", {"type": "text", "placeholder": "Your name"}, False),  # 13 visible native input
-        (60, 1, "H2", 2, "", {}, False),                # 14 heading
-        (61, 3, "#text", 14, "Results", {}, False),     # 15
-        (70, 1, "DIV", 2, "", {}, False),               # 16 hidden bait container
-        (71, 3, "#text", 16, "secret bait words", {}, False),  # 17
+        (9000, 9, "#DOCUMENT", -1, "", {}, False),     # 0  real-Chrome root
+        (1, 1, "HTML", 0, "", {}, False),              # 1
+        (2, 1, "BODY", 1, "", {}, False),              # 2
+        (10, 1, "UL", 2, "", {}, False),               # 3
+        (11, 1, "LI", 3, "", {}, False),               # 4  listitem, text via child span
+        (13, 1, "SPAN", 4, "", {}, False),             # 5
+        (14, 3, "#text", 5, "A good", {}, False),      # 6
+        (50, 1, "LI", 3, "", {}, False),               # 7  empty listitem (must be dropped)
+        (20, 1, "LABEL", 2, "", {"for": "r1"}, False), # 8  visible proxy label
+        (21, 3, "#text", 8, "Choice A", {}, False),    # 9
+        (22, 1, "INPUT", 2, "", {"type": "radio", "id": "r1", "name": "grp1"}, False), # 10 hidden radio
+        (30, 1, "DIV", 2, "", {}, True),               # 11 clickable div
+        (31, 3, "#text", 11, "Tap me", {}, False),     # 12
+        (40, 1, "INPUT", 2, "", {"type": "text", "placeholder": "Your name"}, False), # 13 visible native input
+        (60, 1, "H2", 2, "", {}, False),               # 14 heading
+        (61, 3, "#text", 14, "Results", {}, False),    # 15
+        (70, 1, "DIV", 2, "", {}, False),              # 16 hidden bait container
+        (71, 3, "#text", 16, "secret bait words", {}, False), # 17
     ]
     visible = ["block", "visible", "1", "auto", "default"]
     hidden_radio = ["none", "visible", "1", "auto", "default"]
@@ -1417,30 +1415,6 @@ def test_aggregate_descendant_text() -> None:
     # Class-level alias points at the same pure helper.
     assert BrowserAdapter._aggregate_descendant_text(children, text, "a") == "Hello wide world"
 
-def test_detect_hitl_scans_beyond_120_and_extra_texts() -> None:
-    filler = [
-        UIElement(ref="", source="cdp_ax", role="button", name=f"Option {i}", bbox_screen=[0, 0, 10, 10])
-        for i in range(150)
-    ]
-    hit, _reason = detect_hitl_challenge("https://example.test", "T", filler)
-    assert hit is False
-
-    buried = filler + [
-        UIElement(
-            ref="", source="cdp_ax", role="heading",
-            name="Please verify you are human", bbox_screen=[0, 0, 10, 10],
-        )
-    ]
-    hit, reason = detect_hitl_challenge("https://example.test", "T", buried)
-    assert hit is True
-    assert "Cloudflare" in reason or "human" in reason.lower()
-
-    # Phrase only present in the pre-scan corpus (candidate was truncated away).
-    hit, _ = detect_hitl_challenge(
-        "https://example.test", "T", filler, extra_texts=["enter the 6-digit code"]
-    )
-    assert hit is True
-
 def test_extract_session_candidates_fusion() -> None:
     adapter = BrowserAdapter()
     elements, coverage = asyncio.run(
@@ -1499,9 +1473,6 @@ def test_extract_session_candidates_fusion() -> None:
     assert coverage["skipped_frames"] == 0
     assert coverage["doc_height"] == 2000.0
     assert coverage["viewport_h"] == 800
-
-    # HITL corpus was captured during extraction.
-    assert any("A good" in t for t in adapter._last_hitl_corpus)
 
 def test_markdown_path_skips_hidden_bait_and_slices() -> None:
     """Migrated coverage for the deleted zero-call `read_text`: hidden-bait
@@ -3128,7 +3099,7 @@ def test_prepare_element_uses_px_unit_and_real_backend_id() -> None:
     adapter, cdp, fake_input = _prepare_adapter__r10()
     element = _element__r10(
         {
-            "backendNodeId": 999999,  # synthetic internal id (local key only)
+            "backendNodeId": 999999, # synthetic internal id (local key only)
             "realBackendNodeId": 4242,
             "sessionId": "sid-1",
             "frameOffsetCss": [0.0, 0.0],
@@ -3380,7 +3351,7 @@ def test_non_proxy_prepare_keeps_real_bid_first() -> None:
         states=["offscreen"],
         bbox_screen=[0, 0, 10, 10],
         backend_handle={
-            "backendNodeId": 999999,  # synthetic internal id
+            "backendNodeId": 999999, # synthetic internal id
             "realBackendNodeId": 4242,
             "sessionId": "sid-1",
             "frameOffsetCss": [0.0, 0.0],
@@ -4048,29 +4019,6 @@ def test_get_browser_state_returns_cached_scroll_containers_after_observe() -> N
     assert container["client_height"] == 300.0
     assert container["bbox_doc"] == [420.0, 600.0, 800.0, 300.0]
 
-def test_hitl_page_text_cannot_self_certify_verified() -> None:
-    captcha_el = UIElement(
-        ref="", source="cdp_ax", role="heading",
-        name="Please verify you are human", bbox_screen=[0, 0, 10, 10],
-    )
-    hit, _reason = detect_hitl_challenge(
-        "https://example.test", "T", [captcha_el], extra_texts=[_BACKDOOR_LITERAL__r16]
-    )
-    assert hit is True  # CAPTCHA signal still triggers despite the literal
-
-    hit2, _ = detect_hitl_challenge(
-        "https://example.test", "T", [], extra_texts=[_BACKDOOR_LITERAL__r16 + " verify you are human"]
-    )
-    assert hit2 is True
-
-    hit3, _ = detect_hitl_challenge(
-        "https://example.test", "T", [], extra_texts=[_BACKDOOR_LITERAL__r16]
-    )
-    assert hit3 is False  # literal alone triggers nothing (and suppresses nothing)
-
-    # (Source-grep absence assertion removed in consolidation; the literal's
-    # behavioural inertness is asserted above.)
-
 class _WorldRecordingCDP__r16:
     def __init__(self) -> None:
         self.is_connected = True
@@ -4620,10 +4568,10 @@ class _ReverseDelayBoxCDP__r17:
     """Box fake whose completion order reverses call order (larger bid first)."""
 
     BOXES = {
-        60: [100, 200, 400, 200],  # sub owner content origin (100, 200)
-        61: [10, 20, 300, 150],    # sub2 owner content origin (10, 20) local
-        62: [100, 200, 400, 600],  # sub doc border at accumulated origin
-        63: [0, 0, 300, 400],      # sub2 doc border away from accumulated
+        60: [100, 200, 400, 200], # sub owner content origin (100, 200)
+        61: [10, 20, 300, 150],   # sub2 owner content origin (10, 20) local
+        62: [100, 200, 400, 600], # sub doc border at accumulated origin
+        63: [0, 0, 300, 400],     # sub2 doc border away from accumulated
     }
 
     def __init__(self) -> None:
@@ -4646,7 +4594,7 @@ def test_compute_frame_offsets_concurrent_results_match_serial() -> None:
     adapter = BrowserAdapter()
     same_offsets, oopif_offsets = asyncio.run(
         adapter._compute_frame_offsets(
-            fake,  # type: ignore[arg-type]
+            fake, # type: ignore[arg-type]
             "sid-main",
             {"sub": 60, "sub2": 61},
             {"sub": "main", "sub2": "sub"},
@@ -5514,9 +5462,9 @@ class _IframePrepareCDP__r23:
         if self.fail_live:
             raise RuntimeError("no live box")
         boxes = {
-            ("sid-1", 81): [110, 210, 40, 20],   # same-origin iframe node, main coords
-            ("sid-1", 82): [50, 60, 40, 20],     # main-document node
-            ("sid-sub", 6500): [10, 10, 40, 20],  # OOPIF child-session coords
+            ("sid-1", 81): [110, 210, 40, 20],  # same-origin iframe node, main coords
+            ("sid-1", 82): [50, 60, 40, 20],    # main-document node
+            ("sid-sub", 6500): [10, 10, 40, 20], # OOPIF child-session coords
         }
         box = boxes.get((str(session_id), bid))
         if box is None:
@@ -6087,8 +6035,8 @@ def test_observe_browser_skips_oopif_extraction_when_budget_filled__w2() -> None
     assert res["ok"] is True
     assert len(res["elements"]) == 3
     assert "oopif-cf" not in cdp.attach_calls
-    # Iframe URL was still harvested for HITL challenge detection.
-    assert res["needs_human"] is True
+    # Auto-HITL detection removed: a Cloudflare iframe URL no longer flags needs_human.
+    assert res["needs_human"] is False
 
 
 def test_finder_synthetic_spec_copies_real_bid_and_doc_index__w2() -> None:

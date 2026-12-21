@@ -12,8 +12,6 @@ Capabilities:
 - Pre-action drift check & automatic humanized scroll-into-view (`offscreen` Session Cadence rule).
 - `/workspace/downloads` filesystem + CDP `Browser.downloadWillBegin`/`downloadProgress` tracker
   (ignoring transient `.crdownload` partials until finalized).
-- Strict HITL challenge detector (Cloudflare Turnstile, reCAPTCHA, hCaptcha, 2FA/OTP/Passkey) —
-  strictly ZERO CAPTCHA bypass.
 - Untrusted web content isolation (`[UNTRUSTED_PAGE_CONTENT] ... [/UNTRUSTED_PAGE_CONTENT]`) and
   hidden `opacity:0` / `0x0` / `aria-hidden` prompt-injection bait filtering.
 """
@@ -92,68 +90,6 @@ from ghostdesk.sandbox.desktop.sway import SwayController
 from ghostdesk.sandbox.input_client import HumanizedInputClient
 
 logger = logging.getLogger(__name__)
-
-
-HITL_CHALLENGE_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(
-            r"(challenges\.cloudflare\.com|cdn-cgi/challenge-platform|cf-turnstile|verify you are human)",
-            re.IGNORECASE,
-        ),
-        "Cloudflare Turnstile human verification challenge detected",
-    ),
-    (
-        re.compile(
-            r"(google\.com/recaptcha|g-recaptcha|recaptcha/api2|i'm not a robot)",
-            re.IGNORECASE,
-        ),
-        "reCAPTCHA human verification challenge detected",
-    ),
-    (
-        re.compile(r"(hcaptcha\.com|h-captcha)", re.IGNORECASE),
-        "hCaptcha human verification challenge detected",
-    ),
-    (
-        re.compile(
-            r"(two-factor authentication|2fa\s*验证码|输入\s*6\s*位.*验证码|enter the 6-digit code|"
-            r"passkey required|use your passkey|硬件安全密钥|短信.*动态口令|人机验证)",
-            re.IGNORECASE,
-        ),
-        "2FA / OTP / Passkey authentication prompt requires human takeover",
-    ),
-]
-
-
-def detect_hitl_challenge(
-    url: str,
-    title: str,
-    elements: list[UIElement],
-    iframe_urls: list[str] | None = None,
-    extra_texts: list[str] | None = None,
-) -> tuple[bool, str]:
-    """Detect CAPTCHA / Turnstile / 2FA / Passkey challenges (strictly NO bypass; signals HITL).
-
-    Scans *all* passed elements (no arbitrary 120-element slice: a CAPTCHA prompt
-    buried on a long page must still trigger HITL) plus any ``extra_texts``
-    pre-scan corpus captured during ``observe`` (e.g. AX names/values that were
-    truncated out of the final element budget).
-    """
-    corpus_parts = [url or "", title or "", *(iframe_urls or [])]
-    for el in elements:
-        if el.name:
-            corpus_parts.append(el.name)
-        if el.value:
-            corpus_parts.append(str(el.value))
-    if extra_texts:
-        corpus_parts.extend(str(t) for t in extra_texts if t)
-    corpus = "\n".join(corpus_parts)
-    # No page-text self-certification bypass: page content can never mark
-    # itself verified. The only cleared path is the daemon's human-cleared
-    # URL mechanism (set on operator hand-back), applied above this layer.
-    for pattern, reason in HITL_CHALLENGE_PATTERNS:
-        if pattern.search(corpus):
-            return (True, reason)
-    return (False, "")
 
 
 def normalize_observe_params(
@@ -242,9 +178,6 @@ class BrowserAdapter(
         self._auto_attach_done: set[tuple[int, str]] = set()
         self._security_session_done: set[tuple[int, str]] = set()
         self._security_browser_done_for: int | None = None
-        # Pre-scan corpus for HITL detection: sanitized AX names/values + DOM
-        # heading/label aggregates from the latest observe() (reset there).
-        self._last_hitl_corpus: list[str] = []
 
         # -- Phase-2 unified observation state (markdown/browser/ui_find) -------------------
         # `_ref_elements` is the authoritative "current snapshot" registry: `@eN` refs map to
@@ -840,7 +773,6 @@ class BrowserAdapter(
         elements = local_elements if preserve_refs else list(self._ref_elements)
         diff_payload: dict[str, Any] | None = None
         diff_page: dict[str, Any] | None = None
-        hitl_text = text
         if diff:
             base = self._page_snapshots.get(str(base_snapshot_id or ""))
             if base is None:
@@ -856,18 +788,12 @@ class BrowserAdapter(
                 diff_payload, diff_lines = self._diff_markdown_lines(
                     list(base.get("markdown_lines") or []), markdown_lines
                 )
-                hitl_text = "\n\n".join(diff_lines)
                 # Diff output paginates on the same offset/max_chars口径 as
                 # the non-diff path (`+`/`~`/`-` prefixes preserved); the
                 # registry above stays full-size regardless of the page shown.
                 diff_page = _paginate_text_lines(diff_lines, offset=offset, max_chars=max_chars)
                 text = str(diff_page["text"])
-        needs_human, reason = detect_hitl_challenge(
-            url,
-            title,
-            elements,
-            extra_texts=[hitl_text[:20000], *[e.name for e in elements[:200]]],
-        )
+        needs_human, reason = False, ""
         coverage: dict[str, Any] = {
             "mode": "markdown",
             "scope": scope,
@@ -1009,7 +935,6 @@ class BrowserAdapter(
         main_fid, main_doc_frame_ids, same_offsets, oopif_offsets = (
             await self._frame_maps_for_session(cdp, sid, index, str(tid or ""))
         )
-        self._last_hitl_corpus = []
         elements, coverage = await self._extract_session_candidates(
             cdp=cdp,
             session_id=sid,
@@ -1024,7 +949,6 @@ class BrowserAdapter(
             dom_index=index,
             doc_frame_ids=main_doc_frame_ids,
         )
-        iframe_urls: list[str] = []
         for sub_tid, sub_info in list((getattr(cdp, "targets", None) or {}).items()):
             if not isinstance(sub_info, dict) or sub_info.get("type") != "iframe":
                 continue
@@ -1041,11 +965,8 @@ class BrowserAdapter(
                 cdp, str(sub_tid), tid, known_descendants=set(oopif_offsets)
             ):
                 continue
-            sub_url = str(sub_info.get("url") or "")
-            if sub_url:
-                iframe_urls.append(sub_url)
-            # Budget already filled by the main frame; still record iframe_urls
-            # for HITL detection, but skip expensive OOPIF attach/snapshot/AX.
+            # Budget already filled by the main frame: skip expensive
+            # OOPIF attach/snapshot/AX.
             if len(elements) >= max_elements:
                 continue
             sub_sid = (getattr(cdp, "target_to_session", None) or {}).get(sub_tid)
@@ -1152,13 +1073,7 @@ class BrowserAdapter(
         coverage["scroll_y"] = float(geo.get("scroll_y") or 0.0)
         coverage["scroll_height"] = geo.get("scroll_height")
         coverage["sidebar_shown"] = int(coverage.get("sidebar_shown") or 0)
-        needs_human, reason = detect_hitl_challenge(
-            url,
-            title,
-            final_elements,
-            iframe_urls=iframe_urls,
-            extra_texts=self._last_hitl_corpus,
-        )
+        needs_human, reason = False, ""
         browser_state: dict[str, Any] = {
             "running": True,
             "mode": self.mode,
@@ -1398,7 +1313,7 @@ class BrowserAdapter(
                     )
                 ] or all_els
             title = sanitize_untrusted_text(chrome_win.get("name") if chrome_win else "", 140)
-            needs_h, reason = detect_hitl_challenge("", title, els)
+            needs_h, reason = False, ""
             shown_els = els[:max_elements]
             bstate = {
                 "running": True,

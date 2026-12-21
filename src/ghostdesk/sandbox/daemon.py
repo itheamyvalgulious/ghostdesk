@@ -66,6 +66,7 @@ from ghostdesk.sandbox.daemon_routes import create_app as _routes_create_app
 from ghostdesk.sandbox.desktop.atspi import AtspiCollector, DesktopAppLauncher
 from ghostdesk.sandbox.desktop.ocr import RapidOcrEngine
 from ghostdesk.sandbox.desktop.sway import SwayController
+from ghostdesk.sandbox.desktop.x11 import X11Controller
 from ghostdesk.sandbox.gpu_probe import inspect_process_dri_fds, read_gpu_status
 from ghostdesk.sandbox.input_client import HumanizedInputClient
 from ghostdesk.sandbox.observe_engine import ObserveEngine
@@ -116,11 +117,25 @@ class GhostDeskDaemon:
         self.action_lock = ActionLock(initial_mode=initial_mode)
 
         self._external_children = ExternalChildTracker()
-        self.sway = SwayController(child_tracker=self._external_children)
+        # Backend selection: `GHOSTDESK_BACKEND=x11` drives a real host X11
+        # desktop (Xfce/GNOME/KDE under `DISPLAY`), anything else keeps the
+        # original Sway/Wayland sandbox behaviour byte-for-byte. `self.sway`
+        # stays the single window/screenshot handle every engine consumes, so
+        # 25+ call sites keep working untouched.
+        self.backend = os.environ.get("GHOSTDESK_BACKEND", "").strip().lower() or "wayland"
+        if self.backend == "x11":
+            self.sway: Any = X11Controller(
+                display=os.environ.get("DISPLAY", ":10"),
+                child_tracker=self._external_children,
+            )
+        else:
+            self.sway = SwayController(child_tracker=self._external_children)
         self.coords = CoordinateMapper()
         self.input_client = HumanizedInputClient(
             trajectory_callback=self._on_mouse_trajectory,
             child_tracker=self._external_children,
+            backend="x11" if self.backend == "x11" else None,
+            display=os.environ.get("DISPLAY", ":10"),
         )
         self.atspi = AtspiCollector()
         self.app_launcher = DesktopAppLauncher(sway=self.sway)
@@ -158,7 +173,6 @@ class GhostDeskDaemon:
         self._ws_subscribers: set[WebSocket] = set()
         self._bg_jobs: dict[str, dict[str, Any]] = {}
         self._bg_jobs_done: collections.OrderedDict[str, dict[str, Any]] = collections.OrderedDict()
-        self._human_cleared_url: str = ""
         self._reaper_task: asyncio.Task[None] | None = None
 
         self._terminal_manager = TerminalManager(self)

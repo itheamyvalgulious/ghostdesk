@@ -24,6 +24,16 @@ from ghostdesk.text_sanitize import resolve_confined_workspace_path
 logger = logging.getLogger(__name__)
 
 
+def host_native_enabled() -> bool:
+    """Whether this daemon runs directly on a real host (desktop10) instead of a container.
+
+    Host-native mode lifts the `/workspace` cwd confinement of `terminal_exec`
+    because the daemon is no longer the sandbox boundary: it is the same
+    machine and user the shell already belongs to.
+    """
+    return os.environ.get("GHOSTDESK_HOST_NATIVE", "").strip() == "1"
+
+
 class TerminalManager:
     """Confined shell/argv execution with bounded foreground reap & background job tracking."""
 
@@ -219,6 +229,33 @@ class TerminalManager:
             raise HTTPException(status_code=403, detail="terminal_exec cwd must reside inside /workspace")
         return cwd_path
 
+    def _resolve_host_native_cwd(self, raw_cwd: Any, ws_root: Path) -> Path:
+        """Resolve a `terminal_exec` cwd on the real host filesystem (host-native mode).
+
+        Any existing directory is allowed (the host is not a sandbox boundary);
+        a relative path resolves against the workspace, and an omitted `cwd`
+        defaults to the workspace directory (falling back to `$HOME`).
+        """
+        text = str(raw_cwd).strip() if raw_cwd is not None else ""
+        if not text:
+            return ws_root if ws_root.is_dir() else Path.home().resolve()
+
+        candidate = Path(os.path.expanduser(text))
+        if not candidate.is_absolute():
+            candidate = ws_root / candidate
+        resolved = candidate.resolve()
+        if not resolved.exists():
+            raise HTTPException(
+                status_code=400,
+                detail=f"terminal_exec cwd does not exist on this host: {resolved}",
+            )
+        if not resolved.is_dir():
+            raise HTTPException(
+                status_code=400,
+                detail=f"terminal_exec cwd is not a directory: {resolved}",
+            )
+        return resolved
+
     async def terminal_exec(self, body: dict[str, Any]) -> dict[str, Any]:
         """Run a sync or background shell/argv command confined within `daemon.workspace_dir`."""
         job_id = str(body.get("job_id") or "").strip()
@@ -241,9 +278,12 @@ class TerminalManager:
             }
 
         ws_root = self.daemon.workspace_dir.resolve()
-        raw_cwd = str(body.get("cwd") or str(ws_root))
-        cwd_path = self._resolve_confined_cwd(raw_cwd, ws_root)
-        cwd_path.mkdir(parents=True, exist_ok=True)
+        if host_native_enabled():
+            cwd_path = self._resolve_host_native_cwd(body.get("cwd"), ws_root)
+        else:
+            raw_cwd = str(body.get("cwd") or str(ws_root))
+            cwd_path = self._resolve_confined_cwd(raw_cwd, ws_root)
+            cwd_path.mkdir(parents=True, exist_ok=True)
 
         argv = body.get("argv")
         command = body.get("command")
@@ -278,7 +318,15 @@ class TerminalManager:
                 },
             )
 
-        exec_env = {k: v for k, v in os.environ.items() if k not in ("BASH_ENV", "ENV")}
+        # Child shells must never inherit the sandbox daemon bearer secret (or
+        # shell startup hooks): arbitrary bash run via terminal_exec could
+        # otherwise call the daemon directly and bypass the host gateway and
+        # SafetyReviewer entirely.
+        exec_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("BASH_ENV", "ENV", "GHOSTDESK_DAEMON_TOKEN")
+        }
         exec_env["WORKSPACE"] = str(ws_root)
         proc = await asyncio.create_subprocess_exec(
             *cmd_list,

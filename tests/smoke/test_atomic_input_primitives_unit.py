@@ -288,8 +288,12 @@ def test_mcp_atomic_pointer_routing_and_safety_reviewer(
         default_env="default",
     )
     cfg.ensure_dirs()
+    # `default` is an ordinary sandbox env now (no longer auto-fabricated), so
+    # create it explicitly and keep it as this test's configured default env.
+    cfg.ensure_env("default")
+    cfg.default_env = "default"
     cfg.save()
-    cid, _ = oauth.create_client(cfg, env_name="default", label="agent", allowed_envs=["*"])
+    cid, _ = oauth.create_client(cfg, label="agent", allowed_envs=["*"])
     bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
 
     seen: list[tuple[str, dict[str, Any] | None]] = []
@@ -345,7 +349,8 @@ def test_mcp_atomic_pointer_routing_and_safety_reviewer(
             assert resp.json()["result"].get("isError") is False
             assert seen[-1][0] == expected_route
 
-        # High-stakes target on mouse_down is intercepted by SafetyReviewer -> needs_human
+        # High-stakes label on mouse_down no longer triggers automatic hand-back:
+        # it is dispatched to the daemon like any other mouse_down.
         hs = client.post(
             "/mcp",
             headers={"Authorization": f"Bearer {bearer}"},
@@ -359,6 +364,8 @@ def test_mcp_atomic_pointer_routing_and_safety_reviewer(
                 },
             },
         ).json()["result"]
+        assert hs.get("isError") is False
         hs_payload = json.loads(hs["content"][0]["text"])
-        assert hs_payload["status"] == "needs_human"
-        assert hs_payload["rule_id"] == "financial_payment"
+        assert "needs_human" not in hs_payload
+        assert hs_payload["status"] == "ok"
+        assert seen[-1][0] == "/act/mouse_down"

@@ -236,7 +236,7 @@ class BrowserCandidateMixin:
         *,
         frame_tree: dict[str, Any] | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        """Fetch main + same-origin subframe AX nodes and update `_last_hitl_corpus`."""
+        """Fetch main + same-origin subframe AX nodes."""
         skipped_frames = 0
         ax_nodes = await cdp.get_full_ax_tree(session_id)
         seen_ax_ids = {str(n.get("nodeId")) for n in ax_nodes if n.get("nodeId") is not None}
@@ -276,27 +276,6 @@ class BrowserCandidateMixin:
             skipped_frames += 1
             logger.warning("FrameTree subframe scan failed on session %s: %s", session_id, exc)
 
-        corpus_new: list[str] = []
-        for node in ax_nodes:
-            if node.get("ignored"):
-                continue
-            for field_name in ("name", "value"):
-                txt = sanitize_untrusted_text((node.get(field_name) or {}).get("value"), 160)
-                if txt:
-                    corpus_new.append(txt)
-        existing_corpus = (
-            self._last_hitl_corpus if isinstance(getattr(self, "_last_hitl_corpus", None), list) else []
-        )
-        merged_corpus = (list(existing_corpus) + corpus_new)[:4000]
-        if len(merged_corpus) < 4000:
-            for bid, tag in dom_index.name.items():
-                if tag in ("H1", "H2", "H3", "H4", "H5", "H6", "LABEL", "LEGEND") and not dom_index.is_hidden(bid):
-                    txt = dom_index.aggregate_text(bid, max_depth=3, max_len=160)
-                    if txt:
-                        merged_corpus.append(txt)
-                        if len(merged_corpus) >= 4000:
-                            break
-        self._last_hitl_corpus = merged_corpus[:4000]
         return (ax_nodes, skipped_frames)
 
     @staticmethod

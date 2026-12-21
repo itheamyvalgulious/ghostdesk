@@ -80,6 +80,51 @@ CLONE_NEWUSER = 0x10000000
 MS_BIND = 4096
 MS_REC = 16384
 
+# Flatpak-installed Google Chrome. Host-native (`GHOSTDESK_BACKEND=x11`) machines
+# often have no distro Chrome at all, only the Flatpak app; its exported wrapper
+# at `…/exports/bin/com.google.Chrome` is a plain executable we can spawn like any
+# other binary (it transparently calls `flatpak run com.google.Chrome`).
+FLATPAK_CHROME_APP_ID = "com.google.Chrome"
+FLATPAK_CHROME_EXPORT_CANDIDATES = (
+    "/var/lib/flatpak/exports/bin/com.google.Chrome",
+    "~/.local/share/flatpak/exports/bin/com.google.Chrome",
+)
+
+
+def find_flatpak_chrome() -> str | None:
+    """Return the Flatpak Chrome wrapper path when `flatpak info com.google.Chrome` succeeds."""
+    flatpak_bin = shutil.which("flatpak")
+    if not flatpak_bin:
+        return None
+    try:
+        res = subprocess.run(
+            [flatpak_bin, "info", FLATPAK_CHROME_APP_ID],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+    except Exception as exc:
+        logger.debug("flatpak info %s failed: %s", FLATPAK_CHROME_APP_ID, exc)
+        return None
+    if res.returncode != 0:
+        return None
+
+    for candidate in FLATPAK_CHROME_EXPORT_CANDIDATES:
+        path = os.path.expanduser(candidate)
+        if os.access(path, os.X_OK):
+            return path
+    exported = shutil.which(FLATPAK_CHROME_APP_ID)
+    if exported:
+        return exported
+    logger.warning(
+        "Flatpak %s is installed but no exported wrapper was found; run it with "
+        "`flatpak run %s` or set GHOSTDESK_CHROME_BIN",
+        FLATPAK_CHROME_APP_ID,
+        FLATPAK_CHROME_APP_ID,
+    )
+    return None
+
 
 def find_chrome_binary() -> str:
     """Locate installed real Google Chrome or Chromium ELF binary."""
@@ -106,8 +151,14 @@ def find_chrome_binary() -> str:
                             return elf
                 return found
 
+    flatpak_chrome = find_flatpak_chrome()
+    if flatpak_chrome:
+        return flatpak_chrome
+
     raise FileNotFoundError(
-        "No Google Chrome or Chromium binary found (checked /opt/google/chrome/chrome, /usr/lib/chromium/chromium, google-chrome-stable)"
+        "No Google Chrome or Chromium binary found (checked /opt/google/chrome/chrome, "
+        "/usr/lib/chromium/chromium, google-chrome-stable, and Flatpak "
+        f"{FLATPAK_CHROME_APP_ID}; set GHOSTDESK_CHROME_BIN to override)"
     )
 
 
@@ -351,7 +402,12 @@ class ChromeLauncher:
         os.makedirs(self.download_dir, exist_ok=True)
 
         lang = _derive_browser_lang()
-        ozone_hint = os.environ.get("GHOSTDESK_CHROME_OZONE", "wayland")
+        default_ozone = (
+            "x11"
+            if os.environ.get("GHOSTDESK_BACKEND", "").strip().lower() == "x11"
+            else "wayland"
+        )
+        ozone_hint = os.environ.get("GHOSTDESK_CHROME_OZONE", default_ozone)
         win_size = _derive_window_size_arg()
         proxy = proxy_server or os.environ.get("GHOSTDESK_PROXY_SERVER") or os.environ.get("GHOSTDESK_PROXY")
 

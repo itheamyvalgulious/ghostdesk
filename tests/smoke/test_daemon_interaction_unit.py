@@ -330,7 +330,6 @@ def _bare_daemon(windows=None, browser=None, sway=None, workspace=None):
     rt.last_screenshot_bytes = None
     rt.last_screenshot_scale_size = None
     rt._ws_subscribers = set()
-    rt._human_cleared_url = ""
     if workspace is None:
         rt.workspace_dir = Path("/tmp/ghostdesk-daemon-test")
     rt._bg_jobs: dict[str, Any] = {}
@@ -1707,7 +1706,7 @@ def test_batch_verify_modes_matrix():
     assert rt.verify_engine.capture_calls == 0
     assert out["verify"]["changed"] is False
 
-    # Human-cleared URL does not re-lock; contrast case pulls the lock (r1).
+    # Auto-detection removed: a verify needs_human flag no longer locks the desktop.
     class _BatchVerifyNeedsHuman:
         def __init__(self, url_after):
             self.url_after = url_after
@@ -1737,18 +1736,11 @@ def test_batch_verify_modes_matrix():
             )
 
     rt = _action_daemon()
-    rt.verify_engine = _BatchVerifyNeedsHuman("https://a.test/human")
-    rt._human_cleared_url = "https://a.test/human"
+    rt.verify_engine = _BatchVerifyNeedsHuman("https://a.test/captcha")
     out = asyncio.run(rt.execute_batch([{"action": "press", "keys": "Enter"}], verify="end"))
     assert out["ok"] is True
-    assert out["verify"]["needs_human"] is False
+    assert out["verify"]["needs_human"] is True
     assert rt.action_lock.mode == "ai_auto"
-
-    rt2 = _action_daemon()
-    rt2.verify_engine = _BatchVerifyNeedsHuman("https://a.test/human")
-    out2 = asyncio.run(rt2.execute_batch([{"action": "press", "keys": "Enter"}], verify="end"))
-    assert out2["ok"] is False and out2["status"] == "needs_human"
-    assert rt2.action_lock.mode == "needs_human"
 
 
 def test_batch_holds_serial_lock_no_interleaving():
@@ -1995,10 +1987,11 @@ def test_batch_lock_abort_semantics_matrix():
     assert "verify_skipped_lock_aborted" not in out
 
 
-def test_batch_tail_verify_hitl_and_screenshot_reuse():
-    # (r20 merged sequential) Tail-verify HITL surfaces at top level with
+def test_batch_tail_verify_and_screenshot_reuse():
+    # (r20 merged sequential) Tail-verify surfaces at top level with
     # completed steps preserved; include_screenshot reuses the tail-verify
     # png (zero sway captures) or captures exactly once without it.
+    # Auto-hitl removed: needs_human in a verify result does not lock the desktop.
     import base64
 
     rt = _bare_daemon(windows=[_native_win()])
@@ -2014,13 +2007,9 @@ def test_batch_tail_verify_hitl_and_screenshot_reuse():
     out = asyncio.run(rt.execute_batch(steps, verify="end", stop_on_error=False))
     assert out["executed"] == 2
     assert [r["ok"] for r in out["results"]] == [True, True]
-    assert out["ok"] is False
-    assert out["status"] == "needs_human"
-    assert out["needs_human"] is True
-    assert out["lock_origin"] == "daemon:batch_verify_hitl"
-    assert out["desktop_locked_by_previous_event"] is True
-    assert out["locked_since"] is not None
+    assert out["ok"] is True
     assert out["verify"]["needs_human"] is True
+    assert rt.action_lock.mode == "ai_auto"
 
     rt = _bare_daemon(windows=[_native_win()])
     steps = [{"action": "press", "keys": "Enter"}]
@@ -2152,19 +2141,19 @@ def _ui_action_test_daemon(perform_result, verify_engine=None):
     return rt, el
 
 
-def test_ui_action_success_marks_stale_and_pulls_lock_on_hitl():
+def test_ui_action_success_marks_stale_and_does_not_lock_on_hitl():
     # (r1) Successful perform marks stale + traces; a needs_human verdict
-    # pulls the desktop lock with its origin recorded.
+    # from verify no longer pulls the desktop lock (auto-HITL detection removed).
     rt, _el1 = _ui_action_test_daemon({"ok": True, "action_name": "click", "actions": ["click"]})
     assert rt._snapshot_invalidated is False
     result = asyncio.run(rt.ui_action(action="invoke", ref="@e1"))
     assert result["ok"] is True
-    assert result["status"] == "needs_human"
+    assert result["status"] == "ok"
     assert result["snapshot_stale"] is True
     assert rt._snapshot_invalidated is True
     assert rt.traces.records and rt.traces.records[0].get("op") == "ui_action"
-    assert rt.action_lock.mode == "needs_human"
-    assert rt.action_lock.lock_origin == "daemon:ui_action_verify_hitl"
+    assert rt.action_lock.mode == "ai_auto"
+    assert rt.action_lock.lock_origin is None
 
 
 def test_ui_action_both_http_routes_perform():
@@ -5564,9 +5553,10 @@ def test_act_type_by_human_flags_are_untrusted():
     assert len(type_calls) == 1 and type_calls[0]["text"] == "hello"
 
 
-def test_terminal_exec_route_lock_and_poll_readable():
-    # (r16) Locked terminal spawn is refused with zero execution; job
-    # polls (read-only) stay available while locked.
+def test_terminal_exec_route_lock_free_during_desktop_lock():
+    # terminal_exec is decoupled from the desktop ActionLock: both command
+    # execution and job polls succeed during needs_human / human_takeover,
+    # while desktop routes remain blocked.
     rt = _bare_daemon(windows=[_native_win()])
     term_calls: list[dict[str, Any]] = []
 
@@ -5578,21 +5568,32 @@ def test_terminal_exec_route_lock_and_poll_readable():
 
     rt.terminal_exec = _fake_terminal_exec  # type: ignore[method-assign]
     client = _client(rt)
-    rt.action_lock.set_mode("needs_human", reason="operator")
 
-    resp = client.post("/desktop/terminal_exec", json={"command": "echo hi"})
-    assert resp.status_code == 200, resp.text
-    assert resp.json()["status"] == "needs_human"
-    assert term_calls == []
+    for mode in ("needs_human", "human_takeover"):
+        rt.action_lock.set_mode(mode, reason="operator")
+        resp = client.post("/desktop/terminal_exec", json={"command": "echo hi"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"ok": True, "stdout": "ran"}
+        assert term_calls[-1] == {"command": "echo hi"}
 
-    poll = client.post("/desktop/terminal_exec", json={"job_id": "job1"})
-    assert poll.json()["ok"] is True and poll.json()["running"] is False
-    assert term_calls == [{"job_id": "job1"}]
+        poll = client.post("/desktop/terminal_exec", json={"job_id": "job1"})
+        assert poll.json()["ok"] is True and poll.json()["running"] is False
+        assert term_calls[-1] == {"job_id": "job1"}
+
+        # Desktop/GUI/browser routes remain blocked by the desktop lock.
+        blocked = client.post(
+            "/desktop/window_focus",
+            json={"window_id": 1},
+        )
+        assert blocked.status_code == 200, blocked.text
+        assert blocked.json()["status"] == "needs_human"
+        assert blocked.json()["error_code"] == "desktop_locked"
 
     rt.action_lock.set_mode("ai_auto")
+    before = len(term_calls)
     resp2 = client.post("/desktop/terminal_exec", json={"command": "echo hi"})
     assert resp2.json() == {"ok": True, "stdout": "ran"}
-    assert term_calls[-1] == {"command": "echo hi"}
+    assert len(term_calls) == before + 1
 
 
 def test_guarded_ai_call_serialises_and_locks():
@@ -6235,7 +6236,7 @@ def test_host_dispatch_ui_find_and_scroll_to_reach_fake_daemon(tmp_path: Path, m
     )
     cfg.ensure_dirs()
     cfg.ensure_env("default")
-    client_id, _secret = oauth.create_client(cfg, env_name="default", label="native-phase2")
+    client_id, _secret = oauth.create_client(cfg, allowed_envs=["default"], label="native-phase2")
     acquired = host_env_lock.acquire(cfg, "default", client_id, "agent-test", "unit test")
     lock_token = acquired["lock_token"]
     assert acquired.get("ok") or lock_token
@@ -6663,10 +6664,9 @@ def test_desktop_locked_result_field_set_consistent_across_six_sites(monkeypatch
         assert set(d) == base_keys | {"step", "action", "wait_ms", "waited_ms"}
 
 
-def test_batch_tail_verify_hitl_top_level_fields_r23():
-    # (r23) Tail verify actually RUNS and flags HITL (distinct from the
-    # r17/r20 tail-skip cases): top-level needs_human/status sync, lock
-    # diagnostics present, completed steps preserved, no skip meta.
+def test_batch_tail_verify_ignores_hitl_no_lock_r23():
+    # (r23) Tail verify still RUNS, but an auto-HITL needs_human flag no longer
+    # syncs top-level needs_human/status or locks the desktop.
     rt = _bare_daemon(windows=[_native_win()])
     rt.verify_engine.post_result = VerifyResult(
         settled=True,
@@ -6686,15 +6686,11 @@ def test_batch_tail_verify_hitl_top_level_fields_r23():
     assert rt.verify_engine.verify_calls == 1
     assert out["executed"] == 2
     assert [r["ok"] for r in out["results"]] == [True, True]
-    assert out["ok"] is False
-    assert out["status"] == "needs_human"
-    assert out["needs_human"] is True
-    assert out["reason"] == "captcha wall"
-    assert out["needs_human_reason"] == "captcha wall"
-    assert out["control_mode"] == "needs_human"
-    assert out["lock_origin"] == "daemon:batch_verify_hitl"
-    assert out["desktop_locked_by_previous_event"] is True
-    assert out["locked_since"] is not None
+    assert out["ok"] is True
+    assert out.get("status") != "needs_human"
+    assert out.get("needs_human") is not True
+    assert rt.action_lock.mode == "ai_auto"
+    assert rt.action_lock.lock_origin is None
     assert out["verify"]["needs_human"] is True
     assert out["verify"]["needs_human_reason"] == "captcha wall"
     _meta = out.get("meta") if isinstance(out.get("meta"), dict) else {}

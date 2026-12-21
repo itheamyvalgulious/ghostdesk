@@ -15,11 +15,7 @@ from typing import Any
 from fastapi import HTTPException
 
 from ghostdesk.models import ControlMode, ElementSource, ObservationSnapshot, UIElement
-from ghostdesk.sandbox.browser.adapter import (
-    HITL_CHALLENGE_PATTERNS,
-    INTERACTIVE_BROWSER_ROLES,
-    detect_hitl_challenge,
-)
+from ghostdesk.sandbox.browser.adapter import INTERACTIVE_BROWSER_ROLES
 from ghostdesk.sandbox.daemon_helpers import (
     CONTAINER_ROLES,
     _DEDUP_INTERACTIVE_ROLES,
@@ -817,7 +813,7 @@ class ObserveEngine:
         elif branch_mode in ("markdown", "text"):
             reused_ctrl_els: list[UIElement] | None = None
             text_res: dict[str, Any] | None = None
-            full_text_for_hitl = ""
+            full_raw_text = ""
             if include_controls:
                 ctrl_els, ctrl_meta = await self.daemon.atspi.collect(
                     sway_windows=windows,
@@ -847,7 +843,7 @@ class ObserveEngine:
                 if int(seg_full.get("segment_count") or 0) > 0 and not text_truncated and not traversal_truncated:
                     if query:
                         full_raw = str(seg_full.get("text") or "")
-                        full_text_for_hitl = full_raw
+                        full_raw_text = full_raw
                         q_slice, q_total, q_trunc, q_next, q_filtered = self._paginate_query_text(
                             full_raw, query, eff_offset, eff_max_chars
                         )
@@ -880,7 +876,7 @@ class ObserveEngine:
                 )
                 if query:
                     full_raw = str(text_res.get("text") or "")
-                    full_text_for_hitl = full_raw
+                    full_raw_text = full_raw
                     q_slice, q_total, q_trunc, q_next, q_filtered = self._paginate_query_text(
                         full_raw, query, eff_offset, eff_max_chars
                     )
@@ -894,11 +890,11 @@ class ObserveEngine:
                         "query_filtered": q_filtered,
                     }
             text_slice = str(text_res.get("text") or "")
-            if not full_text_for_hitl:
-                full_text_for_hitl = text_slice
+            if not full_raw_text:
+                full_raw_text = text_slice
             total_chars = int(text_res.get("total_chars") or 0)
             truncated = bool(text_res.get("truncated"))
-            if text_slice or total_chars > 0 or (query and full_text_for_hitl):
+            if text_slice or total_chars > 0 or (query and full_raw_text):
                 mode_used = "desktop_text"
                 meta["text"] = {
                     "total_chars": total_chars,
@@ -930,7 +926,7 @@ class ObserveEngine:
                 ocr_els = await _recognize_ocr(_win_roi(target_win))
                 meta["ocr_kept_count"] = len(ocr_els)
                 full_text = cluster_ocr_paragraphs(ocr_els)
-                full_text_for_hitl = full_text
+                full_raw_text = full_text
                 text_slice, total_chars, truncated, next_off, q_filtered = self._paginate_query_text(
                     full_text, query, eff_offset, eff_max_chars
                 )
@@ -947,22 +943,6 @@ class ObserveEngine:
                     meta["text"]["query_filtered"] = True
                 text_table_raw = text_slice
                 elements = ocr_els
-            if not needs_human and full_text_for_hitl:
-                text_url = str(browser_state.get("url") or "")
-                text_title = str(browser_state.get("title") or active_win_norm.get("title") or "")
-                try:
-                    nh_text, reason_text = detect_hitl_challenge(
-                        text_url, text_title, [], extra_texts=[full_text_for_hitl]
-                    )
-                except TypeError:
-                    nh_text, reason_text = False, ""
-                    for pattern_obj, pattern_reason in HITL_CHALLENGE_PATTERNS:
-                        if pattern_obj.search(full_text_for_hitl):
-                            nh_text, reason_text = True, pattern_reason
-                            break
-                if nh_text:
-                    needs_human = True
-                    needs_human_reason = reason_text
 
         elif req_mode == "ocr":
             await _ensure_screenshot()
@@ -1018,38 +998,6 @@ class ObserveEngine:
                 el.name = sanitize_untrusted_text(el.name, 140)
                 if el.value is not None:
                     el.value = sanitize_untrusted_text(str(el.value), 120)
-
-        if not needs_human:
-            nh2, reason2 = detect_hitl_challenge(
-                str(browser_state.get("url") or ""),
-                str(browser_state.get("title") or active_win_norm.get("title") or ""),
-                elements,
-            )
-            if nh2:
-                needs_human = True
-                needs_human_reason = reason2
-
-        cur_url = str(browser_state.get("url") or "")
-        if self.daemon._human_cleared_url and cur_url and cur_url != self.daemon._human_cleared_url:
-            self.daemon._human_cleared_url = ""
-        if needs_human and self.daemon._human_cleared_url and cur_url == self.daemon._human_cleared_url:
-            needs_human = False
-            needs_human_reason = ""
-
-        if needs_human and self.daemon.action_lock.mode == ControlMode.AI_AUTO.value:
-            self.daemon.action_lock.set_mode(
-                ControlMode.NEEDS_HUMAN.value,
-                reason=needs_human_reason,
-                origin="daemon:hitl_challenge",
-            )
-            await self.daemon.broadcast_event(
-                "needs_human",
-                {
-                    "control_mode": self.daemon.action_lock.mode,
-                    "reason": needs_human_reason,
-                    **self.daemon.action_lock.lock_diagnostics,
-                },
-            )
 
         if text_table_raw is not None:
             raw_table = text_table_raw

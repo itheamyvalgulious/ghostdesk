@@ -14,9 +14,9 @@ from typing import Any
 
 from fastapi import HTTPException
 
-from ghostdesk.models import ControlMode, ElementSource, ObservationSnapshot, UIElement, VerifyResult
+from ghostdesk.models import ElementSource, ObservationSnapshot, UIElement, VerifyResult
 from ghostdesk.sandbox.action_lock import _SERIAL_HELD_BY_BATCH
-from ghostdesk.sandbox.browser.adapter import INTERACTIVE_BROWSER_ROLES, detect_hitl_challenge
+from ghostdesk.sandbox.browser.adapter import INTERACTIVE_BROWSER_ROLES
 from ghostdesk.sandbox.daemon_helpers import _NATIVE_ROLE_ALIASES, normalize_verify_mode, resolve_batch_timeout_s
 from ghostdesk.sandbox.desktop.atspi import INTERACTIVE_ROLES as ATSPI_INTERACTIVE_ROLES
 
@@ -342,10 +342,7 @@ class ActionExecutor:
             if pre_wid is not None and active_after is not None and active_after.get("id") != pre_wid:
                 changed = True
         if str(mode or "light").strip().lower() != "full" or not changed:
-            nh, nh_reason = detect_hitl_challenge(
-                str(bstate.get("url") or ""), str(bstate.get("title") or ""), []
-            )
-            return (bstate, None, nh, nh_reason)
+            return (bstate, None, False, "")
 
         chrome_focused = active_after is not None and self.daemon._is_chrome_window(active_after)
         if chrome_focused and self.daemon.browser.is_running and self.daemon.browser.mode == "stealth_cdp":
@@ -384,8 +381,7 @@ class ActionExecutor:
             window_id=active_after.get("id") if active_after else None,
             screen_size=(self.daemon.coords.screen_w, self.daemon.coords.screen_h),
         )
-        nh, nh_reason = detect_hitl_challenge(str(bstate.get("url") or ""), str(bstate.get("title") or ""), els)
-        return (bstate, els, nh, nh_reason)
+        return (bstate, els, False, "")
 
     async def ui_action(
         self,
@@ -747,9 +743,6 @@ class ActionExecutor:
             ).to_dict()
 
         self.daemon._mark_snapshot_stale("ui_action")
-        cleared_url = str(getattr(self.daemon, "_human_cleared_url", "") or "")
-        if verify_dict.get("needs_human") and cleared_url and str(verify_dict.get("url_after") or "") == cleared_url:
-            verify_dict = {**verify_dict, "needs_human": False, "needs_human_reason": ""}
         trace_entry: dict[str, Any] | None = None
         traces_obj = getattr(self.daemon, "traces", None)
         if traces_obj is not None and hasattr(traces_obj, "record_step"):
@@ -769,7 +762,7 @@ class ActionExecutor:
                     verify_dict=dict(verify_dict),
                     before_png=pre_state.raw_png if pre_state is not None else None,
                     after_png=after_png,
-                    status="needs_human" if verify_dict.get("needs_human") else "ok",
+                    status="ok",
                     recording_name=None,
                 )
             except Exception as exc:  # pragma: no cover - defensive
@@ -785,33 +778,10 @@ class ActionExecutor:
                     )
             except Exception as exc:  # pragma: no cover - defensive
                 logger.debug("ui_action broadcast failed: %s", exc)
-        lock_obj = getattr(self.daemon, "action_lock", None)
-        if (
-            verify_dict.get("needs_human")
-            and lock_obj is not None
-            and getattr(lock_obj, "mode", None) == ControlMode.AI_AUTO.value
-        ):
-            try:
-                lock_obj.set_mode(
-                    ControlMode.NEEDS_HUMAN.value,
-                    reason=str(verify_dict.get("needs_human_reason") or "ui_action verify flagged needs_human"),
-                    origin="daemon:ui_action_verify_hitl",
-                )
-                if hasattr(self.daemon, "_ws_subscribers"):
-                    await self.daemon.broadcast_event(
-                        "needs_human",
-                        {
-                            "control_mode": lock_obj.mode,
-                            "reason": lock_obj.needs_human_reason,
-                            **lock_obj.lock_diagnostics,
-                        },
-                    )
-            except Exception as exc:  # pragma: no cover - defensive
-                logger.debug("ui_action needs_human lock failed: %s", exc)
 
         out: dict[str, Any] = {
             "ok": True,
-            "status": "needs_human" if verify_dict.get("needs_human") else "ok",
+            "status": "ok",
             "action": kind,
             "target": target_info,
             "ref": el.ref or ref,
@@ -1285,29 +1255,6 @@ class ActionExecutor:
             if after_png:
                 self.daemon.last_screenshot_bytes = after_png
 
-            if (
-                verify_res.needs_human
-                and self.daemon._human_cleared_url
-                and verify_res.url_after == self.daemon._human_cleared_url
-            ):
-                verify_res.needs_human = False
-                verify_res.needs_human_reason = ""
-
-            if verify_res.needs_human and self.daemon.action_lock.mode == ControlMode.AI_AUTO.value:
-                self.daemon.action_lock.set_mode(
-                    ControlMode.NEEDS_HUMAN.value,
-                    reason=verify_res.needs_human_reason,
-                    origin="daemon:verify_hitl",
-                )
-                await self.daemon.broadcast_event(
-                    "needs_human",
-                    {
-                        "control_mode": self.daemon.action_lock.mode,
-                        "reason": verify_res.needs_human_reason,
-                        **self.daemon.action_lock.lock_diagnostics,
-                    },
-                )
-
             rec_name = None
             if (
                 verify_mode != "none"
@@ -1328,7 +1275,7 @@ class ActionExecutor:
                 verify_dict=verify_dict,
                 before_png=pre_state.raw_png if pre_state is not None else None,
                 after_png=after_png,
-                status="needs_human" if verify_res.needs_human else "ok",
+                status="ok",
                 recording_name=rec_name,
             )
 
@@ -1340,7 +1287,7 @@ class ActionExecutor:
 
             return {
                 "ok": True,
-                "status": "needs_human" if verify_res.needs_human else "ok",
+                "status": "ok",
                 "op": op_name,
                 "control_mode": self.daemon.action_lock.mode,
                 "action": act_detail,
@@ -1705,39 +1652,7 @@ class ActionExecutor:
             if after_png:
                 batch_after_png = after_png
                 self.daemon.last_screenshot_bytes = after_png
-            if (
-                verify_res.needs_human
-                and self.daemon._human_cleared_url
-                and verify_res.url_after == self.daemon._human_cleared_url
-            ):
-                verify_res.needs_human = False
-                verify_res.needs_human_reason = ""
             out["verify"] = verify_res.to_dict()
-            if verify_res.needs_human:
-                out["ok"] = False
-                out["status"] = "needs_human"
-                out["needs_human"] = True
-                out.setdefault("reason", verify_res.needs_human_reason)
-                out.setdefault("needs_human_reason", verify_res.needs_human_reason)
-                if self.daemon.action_lock.mode == ControlMode.AI_AUTO.value:
-                    self.daemon.action_lock.set_mode(
-                        ControlMode.NEEDS_HUMAN.value,
-                        reason=verify_res.needs_human_reason,
-                        origin="daemon:batch_verify_hitl",
-                    )
-                    await self.daemon.broadcast_event(
-                        "needs_human",
-                        {
-                            "control_mode": self.daemon.action_lock.mode,
-                            "reason": verify_res.needs_human_reason,
-                            **self.daemon.action_lock.lock_diagnostics,
-                        },
-                    )
-                batch_diag = getattr(self.daemon.action_lock, "lock_diagnostics", None)
-                if isinstance(batch_diag, dict):
-                    for dk, dv in batch_diag.items():
-                        out.setdefault(dk, dv)
-                out.setdefault("control_mode", getattr(self.daemon.action_lock, "mode", None))
 
         if include_screenshot and not batch_timed_out:
             max_w = int(max_width if max_width is not None else 1280)

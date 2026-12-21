@@ -187,7 +187,6 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
         body = await request.json()
         mode = str(body.get("mode") or "").strip().lower()
         reason = str(body.get("reason") or "").strip()
-        prev_mode = rt.action_lock.mode
         try:
             transition = rt.action_lock.set_mode(
                 mode,
@@ -203,13 +202,6 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
             if callable(release_fn):
                 with contextlib.suppress(Exception):
                     await release_fn()
-
-        if prev_mode in (ControlMode.HUMAN_TAKEOVER.value, ControlMode.NEEDS_HUMAN.value) and mode in (
-            ControlMode.AI_AUTO.value,
-            ControlMode.STANDALONE.value,
-        ):
-            bstate_now = await rt.browser.get_browser_state()
-            rt._human_cleared_url = str(bstate_now.get("url") or "")
 
         await rt.broadcast_event("state_changed", transition)
         if mode == ControlMode.NEEDS_HUMAN.value:
@@ -854,17 +846,10 @@ def register_routes(app: FastAPI, daemon: Any) -> FastAPI:
     @app.post("/desktop/terminal_exec")
     async def desktop_terminal_exec(request: Request) -> dict[str, Any]:
         body = await request.json()
-        # Job-status polls (job_id only, no command/argv) are read-only:
-        # serialised like clipboard GET but not lock-gated. Spawning or
-        # running a command is an AI action and takes the full守卫.
-        _is_poll = bool(body.get("job_id")) and not body.get("command") and not body.get("argv")
-        if _is_poll:
-            return await rt._guarded_ai_call(lambda: rt.terminal_exec(body), check_lock=False)
-
-        async def _do_terminal_exec() -> dict[str, Any]:
-            return await rt.terminal_exec(body)
-
-        return await rt._guarded_ai_call(_do_terminal_exec)
+        # `terminal_exec` is independent of the desktop ActionLock: both
+        # command execution and job-status polls stay available during human
+        # takeover / needs_human (they still share `serial_lock` only).
+        return await rt._guarded_ai_call(lambda: rt.terminal_exec(body), check_lock=False)
 
     @app.get("/desktop/clipboard")
     async def desktop_clipboard_get() -> dict[str, Any]:
