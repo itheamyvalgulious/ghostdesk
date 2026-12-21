@@ -12,11 +12,15 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 from fastapi.testclient import TestClient
 
+from ghostdesk.host import api_keys
 from ghostdesk.host import gateway as gateway_mod
 from ghostdesk.host import oauth, routes_files
 from ghostdesk.host.config import GhostDeskConfig
@@ -1154,3 +1158,652 @@ def test_env_delete_and_client_revoke_invalidate_file_tokens(tmp_path: Path) -> 
             headers={"Authorization": f"Bearer {token_two}"},
         )
         assert denied.status_code == 401
+
+
+# ---------------------------------------------------------------------------
+# Unlimited transfers: no default 512 MiB cap
+# ---------------------------------------------------------------------------
+
+
+def test_default_transfer_cap_is_unlimited() -> None:
+    """The module default is 0 (unlimited) unless the env var says otherwise."""
+    env = {k: v for k, v in os.environ.items() if k != "GHOSTDESK_MAX_FILE_TRANSFER_BYTES"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from ghostdesk.host import routes_files as r; print(r.MAX_FILE_TRANSFER_BYTES)",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "0"
+    # The imported module in this process matches the same env-var contract.
+    assert routes_files.MAX_FILE_TRANSFER_BYTES == int(
+        os.environ.get("GHOSTDESK_MAX_FILE_TRANSFER_BYTES", "0")
+    )
+
+
+def test_unlimited_upload_and_download_without_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cap 0 => a payload far past the old 512 MiB-era logic streams freely."""
+    _app, cfg, client = _make_app(tmp_path)
+    client_id, _secret = oauth.create_client(cfg, allowed_envs=[cfg.default_env])
+    headers = _bearer(cfg, client_id)
+    monkeypatch.setattr(routes_files, "MAX_FILE_TRANSFER_BYTES", 0)
+    payload = _pattern_bytes(3 * 1024 * 1024)
+
+    with client:
+        up = client.put(
+            "/files/upload", params={"path": "huge.bin"}, content=payload, headers=headers
+        )
+        assert up.status_code == 200, up.text
+        assert up.json()["size"] == len(payload)
+
+        dl = client.get(
+            "/files/download", params={"box": "uploads", "path": "huge.bin"}, headers=headers
+        )
+        assert dl.status_code == 200
+        assert dl.content == payload
+
+        # Multi-GiB sessions are accepted at `init` (no cap on `total_size`).
+        init = client.post(
+            "/files/uploads/init",
+            json={
+                "box": "uploads",
+                "path": "multi-gib.bin",
+                "total_size": 3 * 1024**3,
+                "chunk_size": 64 * 1024,
+            },
+            headers=headers,
+        )
+        assert init.status_code == 200, init.text
+        assert init.json()["total_size"] == 3 * 1024**3
+
+
+# ---------------------------------------------------------------------------
+# Ed25519 signed `/files` API
+# ---------------------------------------------------------------------------
+
+
+def _ed25519_key(
+    cfg: GhostDeskConfig,
+    *,
+    label: str = "files-test",
+    allowed_envs: list[str] | None = None,
+) -> tuple[object, str]:
+    """Register a fresh Ed25519 key and return `(private_key, key_id)`."""
+    priv, pub_b64 = api_keys.generate_keypair()
+    key_id = api_keys.make_key_id(pub_b64, label)
+    api_keys.ApiKeyStore(cfg.state_dir).add_key(
+        key_id, pub_b64, allowed_envs=allowed_envs or ["*"], label=label
+    )
+    return priv, key_id
+
+
+def _signed(
+    priv: object,
+    key_id: str,
+    method: str,
+    path: str,
+    query: str = "",
+    body: bytes = b"",
+    content_sha256: str | None = None,
+) -> dict[str, str]:
+    """Ed25519 signing headers for one exact request line."""
+    return api_keys.sign_headers(
+        priv, key_id, method, path, query, body, content_sha256=content_sha256
+    )
+
+
+def _multipart_body(boundary: bytes, filename: str, payload: bytes) -> bytes:
+    """A single-file `multipart/form-data` body with a known exact byte layout."""
+    return (
+        b"--"
+        + boundary
+        + b"\r\n"
+        + b'Content-Disposition: form-data; name="file"; filename="'
+        + filename.encode("utf-8")
+        + b'"\r\n'
+        + b"Content-Type: application/octet-stream\r\n\r\n"
+        + payload
+        + b"\r\n--"
+        + boundary
+        + b"--\r\n"
+    )
+
+
+def test_ed25519_signed_list_info_download_head_delete(tmp_path: Path) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    _seed_upload(cfg, "signed.bin", b"ed25519-signed-bytes")
+
+    with client:
+        listing = client.get(
+            "/files?box=uploads", headers=_signed(priv, key_id, "GET", "/files", "box=uploads")
+        )
+        assert listing.status_code == 200, listing.text
+        assert [e["name"] for e in listing.json()] == ["signed.bin"]
+
+        info = client.get(
+            "/files/info?box=uploads&path=signed.bin",
+            headers=_signed(
+                priv, key_id, "GET", "/files/info", "box=uploads&path=signed.bin"
+            ),
+        )
+        assert info.status_code == 200, info.text
+        assert info.json()["size"] == len(b"ed25519-signed-bytes")
+
+        download = client.get(
+            "/files/download?box=uploads&path=signed.bin",
+            headers=_signed(
+                priv, key_id, "GET", "/files/download", "box=uploads&path=signed.bin"
+            ),
+        )
+        assert download.status_code == 200, download.text
+        assert download.content == b"ed25519-signed-bytes"
+
+        head = client.head(
+            "/files/download?box=uploads&path=signed.bin",
+            headers=_signed(
+                priv, key_id, "HEAD", "/files/download", "box=uploads&path=signed.bin"
+            ),
+        )
+        assert head.status_code == 200, head.text
+        assert head.content == b""
+        assert head.headers["content-length"] == str(len(b"ed25519-signed-bytes"))
+
+        deleted = client.delete(
+            "/files?box=uploads&path=signed.bin",
+            headers=_signed(
+                priv, key_id, "DELETE", "/files", "box=uploads&path=signed.bin"
+            ),
+        )
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json()["deleted"] is True
+        assert not (_workspace(cfg) / "uploads" / "signed.bin").exists()
+
+
+def test_ed25519_raw_upload_signed_hash_unsigned_payload_and_plain_body(
+    tmp_path: Path,
+) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    payload = _pattern_bytes(200_000)
+    digest = hashlib.sha256(payload).hexdigest()
+
+    with client:
+        signed = client.put(
+            "/files/upload?path=signed.bin",
+            content=payload,
+            headers=_signed(
+                priv,
+                key_id,
+                "PUT",
+                "/files/upload",
+                "path=signed.bin",
+                content_sha256=digest,
+            ),
+        )
+        assert signed.status_code == 200, signed.text
+        assert signed.json()["sha256"] == digest
+        assert (_workspace(cfg) / "uploads" / "signed.bin").read_bytes() == payload
+
+        unsigned_body = _pattern_bytes(300_000)
+        unsigned = client.put(
+            "/files/upload?path=unsigned.bin",
+            content=unsigned_body,
+            headers=_signed(
+                priv,
+                key_id,
+                "PUT",
+                "/files/upload",
+                "path=unsigned.bin",
+                content_sha256=api_keys.UNSIGNED_PAYLOAD,
+            ),
+        )
+        assert unsigned.status_code == 200, unsigned.text
+        assert unsigned.json()["sha256"] == hashlib.sha256(unsigned_body).hexdigest()
+
+        # No `X-Content-SHA256` at all: the signature covers sha256(body).
+        plain_body = b"plain-signed-body"
+        plain = client.post(
+            "/files/upload?path=plain.bin",
+            content=plain_body,
+            headers=_signed(
+                priv, key_id, "POST", "/files/upload", "path=plain.bin", body=plain_body
+            ),
+        )
+        assert plain.status_code == 200, plain.text
+        assert plain.json()["sha256"] == hashlib.sha256(plain_body).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_ed25519_streaming_upload_auth_never_reads_the_body(
+    tmp_path: Path,
+) -> None:
+    """Signed streaming uploads verify the digest header without buffering."""
+    from types import SimpleNamespace
+
+    from starlette.requests import Request
+
+    cfg = GhostDeskConfig(state_dir=tmp_path / "state", daemon_token="test-token")
+    cfg.ensure_dirs()
+    env, _created = cfg.create_env("files-env")
+    cfg.default_env = env.name
+    priv, key_id = _ed25519_key(cfg)
+    payload = b"streamed-payload"
+    headers = _signed(
+        priv,
+        key_id,
+        "PUT",
+        "/files/upload",
+        "path=x.bin",
+        content_sha256=hashlib.sha256(payload).hexdigest(),
+    )
+    app = SimpleNamespace(state=SimpleNamespace(cfg=cfg))
+    seen = {"receive": 0}
+
+    async def receive() -> dict[str, object]:
+        seen["receive"] += 1
+        return {"type": "http.request", "body": payload, "more_body": False}
+
+    def build() -> Request:
+        scope = {
+            "type": "http",
+            "http_version": "1.1",
+            "method": "PUT",
+            "scheme": "http",
+            "server": ("testserver", 80),
+            "path": "/files/upload",
+            "raw_path": b"/files/upload",
+            "query_string": b"path=x.bin",
+            "headers": [
+                (k.lower().encode("latin-1"), v.encode("latin-1"))
+                for k, v in headers.items()
+            ],
+            "app": app,
+        }
+        return Request(scope, receive)
+
+    caller, err_resp = await routes_files._authenticate(build(), action="upload")
+    assert err_resp is None
+    assert caller is not None
+    assert caller.expected_content_sha256 == hashlib.sha256(payload).hexdigest()
+    # Zero buffering: the body channel was never pulled for a signed upload.
+    assert seen["receive"] == 0
+
+    # Non-streaming actions (here `download`) do read + hash the body.
+    download_headers = _signed(priv, key_id, "GET", "/files/download", "path=x.bin", body=payload)
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "server": ("testserver", 80),
+        "path": "/files/download",
+        "raw_path": b"/files/download",
+        "query_string": b"path=x.bin",
+        "headers": [
+            (k.lower().encode("latin-1"), v.encode("latin-1"))
+            for k, v in download_headers.items()
+        ],
+        "app": app,
+    }
+    seen["receive"] = 0
+    caller2, err2 = await routes_files._authenticate(Request(scope, receive), action="download")
+    assert err2 is None and caller2 is not None
+    assert seen["receive"] == 1
+    assert caller2.expected_content_sha256 is None
+
+
+def test_ed25519_multipart_upload_signs_raw_body(tmp_path: Path) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    payload = _pattern_bytes(150_000)
+    boundary = b"----gd-ed25519-boundary"
+    body = _multipart_body(boundary, "signed-multi.bin", payload)
+    headers = _signed(
+        priv,
+        key_id,
+        "POST",
+        "/files/upload",
+        "box=uploads",
+        content_sha256=hashlib.sha256(body).hexdigest(),
+    )
+    headers["content-type"] = f"multipart/form-data; boundary={boundary.decode('ascii')}"
+
+    with client:
+        up = client.post("/files/upload?box=uploads", content=body, headers=headers)
+        assert up.status_code == 200, up.text
+        assert up.json()["path"] == "signed-multi.bin"
+        assert up.json()["sha256"] == hashlib.sha256(payload).hexdigest()
+        assert (_workspace(cfg) / "uploads" / "signed-multi.bin").read_bytes() == payload
+
+
+def test_ed25519_multipart_session_init_part_status_complete(tmp_path: Path) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    chunk = 64 * 1024
+    payload = hashlib.sha256(b"ed25519-session").digest() * 9000 + b"tail"
+    parts = [payload[i : i + chunk] for i in range(0, len(payload), chunk)]
+    assert len(parts) >= 2
+
+    with client:
+        init_body = json.dumps(
+            {
+                "box": "uploads",
+                "path": "signed/chunks.bin",
+                "total_size": len(payload),
+                "chunk_size": chunk,
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        ).encode("utf-8")
+        init = client.post(
+            "/files/uploads/init",
+            content=init_body,
+            headers={
+                **_signed(priv, key_id, "POST", "/files/uploads/init", body=init_body),
+                "content-type": "application/json",
+            },
+        )
+        assert init.status_code == 200, init.text
+        upload_id = str(init.json()["upload_id"])
+
+        for number, part in enumerate(parts, start=1):
+            resp = client.put(
+                f"/files/uploads/{upload_id}/part?part_number={number}",
+                content=part,
+                headers=_signed(
+                    priv,
+                    key_id,
+                    "PUT",
+                    f"/files/uploads/{upload_id}/part",
+                    f"part_number={number}",
+                    content_sha256=hashlib.sha256(part).hexdigest(),
+                ),
+            )
+            assert resp.status_code == 200, resp.text
+            assert resp.json()["sha256"] == hashlib.sha256(part).hexdigest()
+
+        status = client.get(
+            f"/files/uploads/{upload_id}",
+            headers=_signed(priv, key_id, "GET", f"/files/uploads/{upload_id}"),
+        )
+        assert status.status_code == 200, status.text
+        assert status.json()["parts_count"] == len(parts)
+        assert status.json()["uploaded_bytes"] == len(payload)
+
+        complete_body = b"{}"
+        done = client.post(
+            f"/files/uploads/{upload_id}/complete",
+            content=complete_body,
+            headers={
+                **_signed(
+                    priv,
+                    key_id,
+                    "POST",
+                    f"/files/uploads/{upload_id}/complete",
+                    body=complete_body,
+                ),
+                "content-type": "application/json",
+            },
+        )
+        assert done.status_code == 200, done.text
+        assert done.json()["sha256"] == hashlib.sha256(payload).hexdigest()
+        assert (_workspace(cfg) / "uploads" / "signed" / "chunks.bin").read_bytes() == payload
+        staging = _workspace(cfg) / routes_files.MULTIPART_STAGING_DIR / upload_id
+        assert not staging.exists()
+
+
+def test_ed25519_upload_session_abort(tmp_path: Path) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    with client:
+        init_body = json.dumps({"box": "uploads", "path": "abort-me.bin"}).encode("utf-8")
+        init = client.post(
+            "/files/uploads/init",
+            content=init_body,
+            headers={
+                **_signed(priv, key_id, "POST", "/files/uploads/init", body=init_body),
+                "content-type": "application/json",
+            },
+        )
+        assert init.status_code == 200, init.text
+        upload_id = str(init.json()["upload_id"])
+        staging = _workspace(cfg) / routes_files.MULTIPART_STAGING_DIR / upload_id
+        assert staging.is_dir()
+
+        abort = client.delete(
+            f"/files/uploads/{upload_id}",
+            headers=_signed(priv, key_id, "DELETE", f"/files/uploads/{upload_id}"),
+        )
+        assert abort.status_code == 200, abort.text
+        assert abort.json()["aborted"] is True
+        assert not staging.exists()
+
+
+def test_ed25519_raw_upload_digest_mismatch_is_401_and_leaves_no_temp(
+    tmp_path: Path,
+) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    honest = b"honest-payload-" * 100
+    tampered = b"T" * len(honest)
+    assert len(honest) == len(tampered)
+
+    with client:
+        resp = client.put(
+            "/files/upload?path=tampered.bin",
+            content=tampered,
+            headers=_signed(
+                priv,
+                key_id,
+                "PUT",
+                "/files/upload",
+                "path=tampered.bin",
+                content_sha256=hashlib.sha256(honest).hexdigest(),
+            ),
+        )
+        assert resp.status_code == 401, resp.text
+        assert resp.json()["error"] == "unauthorized"
+        uploads = _workspace(cfg) / "uploads"
+        assert not (uploads / "tampered.bin").exists()
+        assert [p for p in uploads.rglob("*.upload")] == []
+        # The mismatch is audited.
+        audit = (cfg.state_dir / api_keys.AUDIT_FILE_NAME).read_text("utf-8")
+        assert "content_sha256_mismatch" in audit
+
+
+def test_ed25519_multipart_upload_digest_mismatch_is_401_and_leaves_no_temp(
+    tmp_path: Path,
+) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    boundary = b"----gd-ed25519-tamper"
+    body = _multipart_body(boundary, "tampered-multi.bin", b"real-bytes")
+    tampered = body.replace(b"real-bytes", b"fake-bytes")
+    assert tampered != body
+    headers = _signed(
+        priv,
+        key_id,
+        "POST",
+        "/files/upload",
+        "",
+        content_sha256=hashlib.sha256(body).hexdigest(),
+    )
+    headers["content-type"] = f"multipart/form-data; boundary={boundary.decode('ascii')}"
+
+    with client:
+        resp = client.post("/files/upload", content=tampered, headers=headers)
+        assert resp.status_code == 401, resp.text
+        uploads = _workspace(cfg) / "uploads"
+        assert not (uploads / "tampered-multi.bin").exists()
+        assert [p for p in uploads.rglob("*.upload")] == []
+
+
+def test_ed25519_part_digest_mismatch_is_401_and_leaves_no_part(
+    tmp_path: Path,
+) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+    with client:
+        init_body = json.dumps({"box": "uploads", "path": "part-tamper.bin"}).encode("utf-8")
+        init = client.post(
+            "/files/uploads/init",
+            content=init_body,
+            headers={
+                **_signed(priv, key_id, "POST", "/files/uploads/init", body=init_body),
+                "content-type": "application/json",
+            },
+        )
+        assert init.status_code == 200, init.text
+        upload_id = str(init.json()["upload_id"])
+        staging = _workspace(cfg) / routes_files.MULTIPART_STAGING_DIR / upload_id
+
+        resp = client.put(
+            f"/files/uploads/{upload_id}/part?part_number=1",
+            content=b"tampered-part-bytes",
+            headers=_signed(
+                priv,
+                key_id,
+                "PUT",
+                f"/files/uploads/{upload_id}/part",
+                "part_number=1",
+                content_sha256=hashlib.sha256(b"honest-part-bytes!!").hexdigest(),
+            ),
+        )
+        assert resp.status_code == 401, resp.text
+        parts_dir = staging / "parts"
+        assert not (list(parts_dir.glob("*.part")) if parts_dir.is_dir() else [])
+        assert [p for p in staging.rglob("*.tmp")] == []
+        status = client.get(
+            f"/files/uploads/{upload_id}",
+            headers=_signed(priv, key_id, "GET", f"/files/uploads/{upload_id}"),
+        )
+        assert status.status_code == 200
+        assert status.json()["parts_count"] == 0
+
+
+def test_ed25519_env_access_denied_replay_and_revoked(tmp_path: Path) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    cfg.create_env("alpha")
+    priv, key_id = _ed25519_key(cfg, label="narrow", allowed_envs=["alpha"])
+    _seed_upload(cfg, "narrow.bin", b"narrow-bytes")
+
+    with client:
+        denied = client.get(
+            "/files?box=uploads", headers=_signed(priv, key_id, "GET", "/files", "box=uploads")
+        )
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["error"] == "env_access_denied"
+        assert denied.json()["env"] == cfg.default_env
+
+        # Same key is accepted for the env it is bound to.
+        allowed = client.get(
+            "/files?box=uploads&env=alpha",
+            headers=_signed(priv, key_id, "GET", "/files", "box=uploads&env=alpha"),
+        )
+        assert allowed.status_code == 200, allowed.text
+        assert allowed.headers["x-ghostdesk-env"] == "alpha"
+
+    # Replay protection: one signed header set is single-use.
+    wild_priv, wild_id = _ed25519_key(cfg, label="wild")
+    with client:
+        headers = _signed(wild_priv, wild_id, "GET", "/files", "box=uploads")
+        assert client.get("/files?box=uploads", headers=headers).status_code == 200
+        replay = client.get("/files?box=uploads", headers=headers)
+        assert replay.status_code == 401, replay.text
+
+    # Revoked key: the gateway re-reads the registry on every request.
+    store = api_keys.ApiKeyStore(cfg.state_dir)
+    assert store.revoke_key(wild_id) is True
+    with client:
+        revoked = client.get(
+            "/files?box=uploads",
+            headers=_signed(wild_priv, wild_id, "GET", "/files", "box=uploads"),
+        )
+        assert revoked.status_code == 401, revoked.text
+
+
+def test_ed25519_bad_signature_and_missing_headers_are_401(tmp_path: Path) -> None:
+    _app, cfg, client = _make_app(tmp_path)
+    priv, key_id = _ed25519_key(cfg)
+
+    with client:
+        wrong_sig = _signed(priv, key_id, "GET", "/files", "box=uploads")
+        wrong_sig[api_keys.HEADER_SIG] = api_keys.b64e(b"\x00" * 64)
+        assert client.get("/files?box=uploads", headers=wrong_sig).status_code == 401
+
+        unknown_key = _signed(priv, "gd-19700101-deadbeef", "GET", "/files", "box=uploads")
+        assert client.get("/files?box=uploads", headers=unknown_key).status_code == 401
+
+        # A signed MASTER request may not be replayed with altered query text.
+        signed = _signed(priv, key_id, "GET", "/files", "box=uploads")
+        assert client.get("/files?box=downloads", headers=signed).status_code == 401
+        assert client.get("/files?box=uploads", headers=signed).status_code == 200
+
+
+# ---------------------------------------------------------------------------
+# Python SDK (`GhostDeskClient`) end-to-end against the gateway app
+# ---------------------------------------------------------------------------
+
+
+def _route_paths(app: object) -> set[str]:
+    """Every route path, descending into FastAPI's included-router wrappers."""
+    paths: set[str] = set()
+    stack = list(getattr(app, "routes", []))
+    while stack:
+        route = stack.pop()
+        paths.add(str(getattr(route, "path", "")))
+        inner = getattr(route, "original_router", None)
+        if inner is not None:
+            stack.extend(getattr(inner, "routes", []))
+    return paths
+
+
+def test_ghostdesk_client_upload_and_download_end_to_end(tmp_path: Path) -> None:
+    """`GhostDeskClient` streams signed uploads/downloads against the real app."""
+    from ghostdesk import api_client as api_client_mod
+
+    app, cfg, client = _make_app(tmp_path)
+    mounted = _route_paths(app)
+    if not {"/files/upload", "/files/download"} <= mounted:
+        pytest.skip("`/files/upload` + `/files/download` routes are not mounted")
+    priv, key_id = _ed25519_key(cfg, label="sdk")
+    payload = _pattern_bytes(250_000)
+    source = tmp_path / "sdk-source.bin"
+    source.write_bytes(payload)
+    expected_sha = hashlib.sha256(payload).hexdigest()
+
+    with client:
+        transport = getattr(client, "_transport", None) or client.transport  # type: ignore[attr-defined]
+        sdk = api_client_mod.GhostDeskClient(
+            "http://testserver",
+            key_id=key_id,
+            private_key=priv,
+            verify_ssl=False,
+            transport=transport,
+        )
+        try:
+            for signed_hash, name in ((True, "sdk-hash.bin"), (False, "sdk-unsigned.bin")):
+                result = sdk.upload_file(
+                    cfg.default_env,
+                    "uploads",
+                    name,
+                    source,
+                    signed_hash=signed_hash,
+                )
+                assert result["sha256"] == expected_sha
+                assert (_workspace(cfg) / "uploads" / name).read_bytes() == payload
+
+            dest = tmp_path / "sdk-download.bin"
+            sdk.download_file(cfg.default_env, "uploads", "sdk-hash.bin", dest)
+            assert dest.read_bytes() == payload
+        finally:
+            # Never `close()`: the transport is owned by the `TestClient`.
+            pass

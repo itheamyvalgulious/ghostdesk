@@ -1,9 +1,17 @@
 """HTTPS streaming file transfer API (`/files`) for the GhostDesk Gateway.
 
-Raw bytes in / raw bytes out (never base64) so multi-hundred-MiB artifacts move
-at wire speed over Tailscale Funnel / Cloudflare Tunnel. Every request is
-authenticated by either an OAuth 2.1 Bearer token (honouring `allowed_envs`) or
-a WebUI session cookie, and every path is confined to the env workspace.
+Raw bytes in / raw bytes out (never base64) so multi-GiB artifacts move at wire
+speed over Tailscale Funnel / Cloudflare Tunnel. Every request is authenticated
+by an Ed25519-signed API key (streaming bodies verified against
+`X-Content-SHA256`), a `gdf_` transfer token, an OAuth 2.1 Bearer token
+(honouring `allowed_envs`) or a WebUI session cookie, and every path is confined
+to the env workspace.
+
+The transfer size cap is **off by default**: `MAX_FILE_TRANSFER_BYTES <= 0`
+means unlimited, so arbitrarily large files stream through. A positive value
+(set via `GHOSTDESK_MAX_FILE_TRANSFER_BYTES`) restores the `413 file_too_large`
+guard on every path (download, raw/multipart upload, `uploads/init` `total_size`,
+and each `uploads/{id}/part`).
 """
 
 from __future__ import annotations
@@ -26,14 +34,24 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from ..text_sanitize import resolve_confined_workspace_path
+from .api_keys import (
+    HEADER_CONTENT_SHA256,
+    has_ed25519_headers,
+    key_can_access_env,
+    verify_ed25519_request,
+    write_audit_event,
+)
 from .config import ENV_NAME_RE, GhostDeskConfig, SandboxEnvConfig
 from .mcp_format import _scrub_token_text
 
 router = APIRouter()
 
-#: Hard cap for a single transfer (default 512 MiB), overridable by env var.
+#: Optional hard cap for a single transfer. `<= 0` (the default) means
+#: **unlimited**: multi-GB uploads/downloads stream end-to-end with no
+#: buffering. Set `GHOSTDESK_MAX_FILE_TRANSFER_BYTES` to a positive byte count
+#: to restore the `413 file_too_large` guard.
 MAX_FILE_TRANSFER_BYTES = int(
-    os.environ.get("GHOSTDESK_MAX_FILE_TRANSFER_BYTES", str(512 * 1024 * 1024))
+    os.environ.get("GHOSTDESK_MAX_FILE_TRANSFER_BYTES", "0")
 )
 #: Streaming chunk size for both directions (256 KiB: one syscall-friendly
 #: block per iteration, ~4x fewer round trips than the old 64 KiB slice).
@@ -90,6 +108,12 @@ class _FileCaller:
     the minted scope (`download` / `upload` / `read_write`) for a `gdf_` file
     transfer token. `box` / `path` carry an optional transfer-token restriction
     (`""` = unrestricted).
+
+    `expected_content_sha256` is set only for Ed25519-signed streaming uploads
+    that declared a real digest in `X-Content-SHA256`; the handler must prove
+    the bytes it streamed hash to that value before committing the file.
+    `ed_client_id` carries the signing key id so mismatch audit events can name
+    the caller.
     """
 
     __slots__ = (
@@ -100,6 +124,8 @@ class _FileCaller:
         "box",
         "path",
         "is_file_token",
+        "expected_content_sha256",
+        "ed_client_id",
     )
 
     def __init__(
@@ -112,6 +138,8 @@ class _FileCaller:
         box: str = "",
         path: str = "",
         is_file_token: bool = False,
+        expected_content_sha256: str | None = None,
+        ed_client_id: str = "",
     ) -> None:
         self.env = env
         self.client_id = client_id
@@ -120,6 +148,8 @@ class _FileCaller:
         self.box = box or ""
         self.path = path or ""
         self.is_file_token = is_file_token
+        self.expected_content_sha256 = expected_content_sha256 or None
+        self.ed_client_id = ed_client_id or ""
 
 
 def _unauthorized(request: Request) -> JSONResponse:
@@ -222,6 +252,75 @@ def _workspace_root(cfg: GhostDeskConfig, env: SandboxEnvConfig) -> Path | None:
     return Path(root).resolve() if root is not None else None
 
 
+def _env_access_denied(env_name: str) -> JSONResponse:
+    return JSONResponse(
+        {"ok": False, "error": "env_access_denied", "env": env_name}, status_code=403
+    )
+
+
+def _ed25519_upload_action(action: str) -> bool:
+    """True for the routes whose body is streamed straight to disk."""
+    return action in {"upload", "part"}
+
+
+async def _authenticate_ed25519(
+    request: Request,
+    cfg: GhostDeskConfig,
+    *,
+    action: str,
+    env_hint: str,
+) -> tuple[_FileCaller | None, JSONResponse | None]:
+    """Verify an Ed25519-signed `/files` request without buffering big bodies.
+
+    For streaming uploads (`upload` / `part`) that carry `X-Content-SHA256`,
+    the declared digest is part of the signature and the body is **never**
+    read here (`body_bytes=b""`, `allow_streaming_hash=True`): the handler
+    streams it to disk and proves the digest before committing. Everything
+    else (GET/HEAD/DELETE, `init`, `complete`, `abort`, or a small upload with
+    no hash header) reads the body and hashes it for the signature.
+    """
+    declared_hash = (request.headers.get(HEADER_CONTENT_SHA256) or "").strip()
+    streaming = _ed25519_upload_action(action) and bool(declared_hash)
+    if streaming:
+        ed_result = verify_ed25519_request(
+            request, cfg.state_dir, body_bytes=b"", allow_streaming_hash=True
+        )
+    else:
+        body_bytes = await request.body()
+        ed_result = verify_ed25519_request(
+            request, cfg.state_dir, body_bytes=body_bytes, allow_streaming_hash=False
+        )
+    if not ed_result.ok or ed_result.key is None:
+        return None, _unauthorized(request)
+
+    env_name = (env_hint or _requested_env(request) or cfg.default_env).strip()
+    if not ENV_NAME_RE.fullmatch(env_name):
+        return None, _unknown_env(env_name)
+    if not key_can_access_env(ed_result.key, env_name):
+        return None, _env_access_denied(env_name)
+    env = cfg.get_env(env_name)
+    if env is None or not env.enabled:
+        return None, _unknown_env(env_name)
+    root = _workspace_root(cfg, env)
+    if root is None:
+        return None, JSONResponse(
+            {"ok": False, "error": "workspace_unavailable"}, status_code=503
+        )
+    return (
+        _FileCaller(
+            env,
+            ed_result.key.id,
+            root,
+            scope="read_write",
+            box="",
+            path="",
+            expected_content_sha256=ed_result.expected_content_sha256,
+            ed_client_id=ed_result.key.id,
+        ),
+        None,
+    )
+
+
 async def _authenticate(
     request: Request,
     *,
@@ -229,12 +328,12 @@ async def _authenticate(
     env_hint: str = "",
     allow_query_token: bool = False,
 ) -> tuple[_FileCaller | None, JSONResponse | None]:
-    """Resolve the caller via a `gdf_` transfer token, OAuth bearer, or WebUI session.
+    """Resolve the caller via an Ed25519 key, `gdf_` token, OAuth bearer, or WebUI session.
 
     `action` is the capability required by the route (`list` / `info` /
     `download` / `upload` / `delete` / `init` / `part` / `status` /
     `complete` / `abort`): transfer tokens are scope-checked against it, while
-    master bearers and UI sessions are always `read_write`.
+    master bearers, WebUI sessions and Ed25519 keys are always `read_write`.
 
     `allow_query_token` admits `?token=gdf_...` (some download accelerators can
     only set a URL). Master OAuth tokens are never accepted from the query
@@ -243,6 +342,10 @@ async def _authenticate(
     from . import gateway as _gw
 
     cfg: GhostDeskConfig = request.app.state.cfg
+    if has_ed25519_headers(request):
+        return await _authenticate_ed25519(
+            request, cfg, action=action, env_hint=env_hint
+        )
     bearer = _gw._extract_bearer(request)
     if not bearer and allow_query_token:
         query_token = (request.query_params.get("token") or "").strip()
@@ -658,7 +761,7 @@ async def _handle_download(request: Request):
     except OSError as exc:
         return _bad_request(exc)
     size = int(stat_result.st_size)
-    if size > MAX_FILE_TRANSFER_BYTES:
+    if MAX_FILE_TRANSFER_BYTES > 0 and size > MAX_FILE_TRANSFER_BYTES:
         return JSONResponse(
             {
                 "ok": False,
@@ -777,6 +880,58 @@ class _Sha256MismatchError(Exception):
         self.expected = expected
 
 
+class _ContentShaMismatchError(Exception):
+    """Streamed body did not match the Ed25519-signed `X-Content-SHA256`."""
+
+    def __init__(self, actual: str, expected: str) -> None:
+        super().__init__(f"content sha256 {actual} != signed {expected}")
+        self.actual = actual
+        self.expected = expected
+
+
+def _reject_content_sha_mismatch(request: Request, caller: _FileCaller) -> JSONResponse:
+    """Audit a signed-digest mismatch and answer 401 (temp file already gone)."""
+    cfg: GhostDeskConfig | None = getattr(request.app.state, "cfg", None)
+    if cfg is not None:
+        try:
+            write_audit_event(
+                cfg.state_dir,
+                method=request.method,
+                path=request.url.path,
+                query=request.url.query or "",
+                client=caller.ed_client_id,
+                ok=False,
+                reason="content_sha256_mismatch",
+            )
+        except Exception:  # pragma: no cover - audit must never break a request
+            pass
+    return _unauthorized(request)
+
+
+class _HashingStream:
+    """Async iterator wrapper that hashes every raw chunk it forwards.
+
+    Used to compute the SHA-256 of a whole `multipart/form-data` body (envelope
+    included) while the streaming parser consumes it, so a signed
+    `X-Content-SHA256` can be proven with one sequential pass and no buffering.
+    """
+
+    __slots__ = ("_stream", "_digest")
+
+    def __init__(self, stream: Any, digest: Any) -> None:
+        self._stream = stream
+        self._digest = digest
+
+    def __aiter__(self) -> "_HashingStream":
+        return self
+
+    async def __anext__(self) -> bytes:
+        chunk = await self._stream.__anext__()
+        if chunk:
+            self._digest.update(chunk)
+        return chunk
+
+
 def _safe_unlink(path: Path) -> None:
     try:
         path.unlink()
@@ -808,7 +963,7 @@ class _AtomicUpload:
 
     def write(self, chunk: bytes) -> None:
         self.size += len(chunk)
-        if self.size > MAX_FILE_TRANSFER_BYTES:
+        if MAX_FILE_TRANSFER_BYTES > 0 and self.size > MAX_FILE_TRANSFER_BYTES:
             raise _TooLargeError()
         self._handle.write(chunk)
         self._digest.update(chunk)
@@ -817,13 +972,18 @@ class _AtomicUpload:
         """SHA-256 of everything written so far (verify before `commit`)."""
         return self._digest.hexdigest()
 
-    def commit(self) -> tuple[int, str]:
+    def commit(self, expected_sha256: str | None = None) -> tuple[int, str]:
+        """Verify the streamed digest (when signed), then publish the file."""
+        actual = self._digest.hexdigest()
+        if expected_sha256 and actual != expected_sha256:
+            # Nothing is published: the caller's `with` block unlinks the temp.
+            raise _ContentShaMismatchError(actual, expected_sha256)
         self._handle.flush()
         os.fsync(self._handle.fileno())
         self._handle.close()
         self._handle = None
         os.replace(self.tmp, self.target)
-        return self.size, self._digest.hexdigest()
+        return self.size, actual
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         if self._handle is not None:
@@ -1048,7 +1208,7 @@ async def _handle_upload(request: Request) -> JSONResponse:
     box_dir = _box_dir(caller.workspace_root, box)
 
     declared_len = (request.headers.get("content-length") or "").strip()
-    if declared_len.isdigit():
+    if MAX_FILE_TRANSFER_BYTES > 0 and declared_len.isdigit():
         allowed_len = MAX_FILE_TRANSFER_BYTES + (MULTIPART_OVERHEAD_BYTES if is_multipart else 0)
         if int(declared_len) > allowed_len:
             return _too_large_response()
@@ -1058,7 +1218,12 @@ async def _handle_upload(request: Request) -> JSONResponse:
             boundary = _boundary_from_content_type(content_type)
         except _MultipartError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
-        parser = _MultipartStream(request.stream().__aiter__(), boundary)
+        # One sequential pass hashes the *raw* body (envelope included) so a
+        # signed `X-Content-SHA256` can be proven without buffering anything.
+        body_digest = hashlib.sha256()
+        hashing_stream = _HashingStream(request.stream().__aiter__(), body_digest)
+        parser = _MultipartStream(hashing_stream, boundary)
+        expected_sha = caller.expected_content_sha256
         try:
             async for part in parser.parts():
                 if part.filename is None:
@@ -1083,10 +1248,21 @@ async def _handle_upload(request: Request) -> JSONResponse:
                 with _AtomicUpload(target) as upload:
                     async for chunk in part.chunks():
                         upload.write(chunk)
+                    if expected_sha:
+                        # Drain the epilogue so the digest covers every byte
+                        # the client hashed, then prove it before publishing.
+                        async for _trailing in hashing_stream:
+                            pass
+                        if body_digest.hexdigest() != expected_sha:
+                            raise _ContentShaMismatchError(
+                                body_digest.hexdigest(), expected_sha
+                            )
                     size, digest = upload.commit()
                 return _upload_response(caller, box, box_dir, target, size, digest)
         except _MultipartError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except _ContentShaMismatchError:
+            return _reject_content_sha_mismatch(request, caller)
         except _TooLargeError:
             return _too_large_response()
         except OSError as exc:
@@ -1119,7 +1295,9 @@ async def _handle_upload(request: Request) -> JSONResponse:
             async for chunk in request.stream():
                 if chunk:
                     upload.write(chunk)
-            size, digest = upload.commit()
+            size, digest = upload.commit(caller.expected_content_sha256)
+    except _ContentShaMismatchError:
+        return _reject_content_sha_mismatch(request, caller)
     except _TooLargeError:
         return _too_large_response()
     except OSError as exc:
@@ -1396,7 +1574,7 @@ async def init_upload_session(request: Request) -> JSONResponse:
             return JSONResponse(
                 {"ok": False, "error": "invalid_total_size"}, status_code=400
             )
-        if total_size > MAX_FILE_TRANSFER_BYTES:
+        if MAX_FILE_TRANSFER_BYTES > 0 and total_size > MAX_FILE_TRANSFER_BYTES:
             return JSONResponse(
                 {
                     "ok": False,
@@ -1536,7 +1714,11 @@ async def upload_session_part(upload_id: str, request: Request) -> JSONResponse:
     assert session is not None and staging is not None
 
     declared = (request.headers.get("content-length") or "").strip()
-    if declared.isdigit() and int(declared) > MAX_FILE_TRANSFER_BYTES:
+    if (
+        MAX_FILE_TRANSFER_BYTES > 0
+        and declared.isdigit()
+        and int(declared) > MAX_FILE_TRANSFER_BYTES
+    ):
         return _too_large_response()
 
     parts_dir = _parts_dir(staging)
@@ -1551,7 +1733,7 @@ async def upload_session_part(upload_id: str, request: Request) -> JSONResponse:
                 if not chunk:
                     continue
                 size += len(chunk)
-                if size > MAX_FILE_TRANSFER_BYTES:
+                if MAX_FILE_TRANSFER_BYTES > 0 and size > MAX_FILE_TRANSFER_BYTES:
                     raise _TooLargeError()
                 digest.update(chunk)
                 handle.write(chunk)
@@ -1567,6 +1749,13 @@ async def upload_session_part(upload_id: str, request: Request) -> JSONResponse:
             status_code=500,
         )
 
+    # The Ed25519-signed digest describes this part's bytes: prove it before
+    # the part becomes visible to `status` / `complete`.
+    signed_part_sha = caller.expected_content_sha256
+    if signed_part_sha and digest.hexdigest() != signed_part_sha:
+        _safe_unlink(tmp_part)
+        return _reject_content_sha_mismatch(request, caller)
+
     total_size = session.get("total_size")
     async with _upload_lock(str(staging)):
         existing = 0
@@ -1581,7 +1770,7 @@ async def upload_session_part(upload_id: str, request: Request) -> JSONResponse:
                 {"ok": False, "error": _scrub_token_text(str(exc), caller.env.daemon_token)},
                 status_code=500,
             )
-        if existing + size > MAX_FILE_TRANSFER_BYTES:
+        if MAX_FILE_TRANSFER_BYTES > 0 and existing + size > MAX_FILE_TRANSFER_BYTES:
             _safe_unlink(tmp_part)
             return JSONResponse(
                 {
