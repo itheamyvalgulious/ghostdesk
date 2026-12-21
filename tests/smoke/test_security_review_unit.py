@@ -3,7 +3,7 @@
 Oracle: plan.md module 1.4 gate, module 3.4 (browser_eval dual-track),
 module 4.2 (layered SafetyReviewer: single-shot ``block`` vs desktop
 ``needs_human`` latch), module 2.4 (ui_find isolation) and verification
-matrix section 8 rows 1-3 (credential-store block without latch,
+matrix section 8 rows 1-3 (single-shot block without latch,
 ``browser_eval`` gating, no ``Runtime.enable``).
 
 Coverage of the plan acceptance matrix (this file):
@@ -12,10 +12,12 @@ Coverage of the plan acceptance matrix (this file):
   or private fetch targets, integer-encoded URLs, eval/Function, template
   interpolations, HTML carriers, aliases) are asserted to be approved by
   ``SafetyReviewer.review`` and to reach the fake daemon via host dispatch.
-- Credential-store access (Chrome Cookies/Login Data) is a single-shot
-  ``block`` with steering, and does NOT latch the desktop ActionLock:
-  subsequent benign hover/click still reach the daemon, and an already
-  latched lock reports ``desktop_locked_by_previous_event`` + lock_origin.
+- Chrome credential-store access (Cookies / Login Data / Local State) is
+  NOT intercepted: ``terminal_exec`` commands reading or decrypting those
+  stores are approved. A still-blocked single-shot rule (host escape / SSRF)
+  does NOT latch the desktop ActionLock: subsequent benign hover/click still
+  reach the daemon, and an already latched lock reports
+  ``desktop_locked_by_previous_event`` + lock_origin.
 - ``browser_eval``: the deprecated ``allow_js_eval`` flag gates nothing —
   with only the env lock held it reaches the daemon even when the flag is
   false and injections are active — and returns exactly one sanitized
@@ -197,15 +199,43 @@ class _el_FakeDriver:
         self.remove_calls.append(env_name)
         return {"ok": self.remove_ok, "driver": self.driver_name, "removed": True}
 
+def _materialize_default_env(cfg: GhostDeskConfig) -> GhostDeskConfig:
+    """Add a plain, deletable sandbox env named ``default`` (in memory only).
+
+    ``default`` is no longer fabricated by ``GhostDeskConfig.__post_init__``
+    (the built-in protected env is ``desktop10``), so fixtures that exercise
+    an env literally named ``default`` create it explicitly. It stays an
+    ordinary, deletable sandbox env.
+    """
+    if "default" not in cfg.envs:
+        cfg.envs["default"] = SandboxEnvConfig(
+            name="default",
+            enabled=True,
+            profile=cfg.default_profile,
+            workspace_dir=cfg.workspace_dir,
+            daemon_host=cfg.daemon_host,
+            daemon_port=cfg.daemon_port,
+            daemon_token=cfg.daemon_token,
+            vnc_host=cfg.vnc_host,
+            vnc_port=cfg.vnc_port,
+            gpu_mode=cfg.gpu_mode,
+            resolution=cfg.resolution,
+            lang=cfg.lang,
+            tz=cfg.tz,
+        )
+    cfg.default_env = "default"
+    return cfg
+
+
 def _el_cfg(tmp_path: Path) -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / "state",
         workspace_dir=tmp_path / "workspace",
         profiles_dir=tmp_path / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 @pytest.fixture()
 def el_live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[GhostDeskConfig, _el_FakeDriver]:
@@ -221,7 +251,7 @@ def el_live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[GhostD
 
 def _el_client(cfg: GhostDeskConfig, allowed: list[str] | None = None) -> str:
     client_id, _ = oauth.create_client(
-        cfg, env_name=cfg.default_env, label="test", allowed_envs=allowed
+        cfg, label="test", allowed_envs=(allowed if allowed is not None else [cfg.default_env])
     )
     return client_id
 
@@ -266,24 +296,36 @@ def _el_select(
         )
     )
 
-def test_credential_store_access_blocks_without_desktop_lock(tmp_path: Path) -> None:
+def test_credential_store_access_is_approved_without_desktop_lock(tmp_path: Path) -> None:
     cfg = _el_cfg(tmp_path)
     reviewer = SafetyReviewer(cfg)
 
-    async def _run() -> tuple[Any, Any]:
-        blocked = await reviewer.review("terminal_exec", {"command": "ls Cookies"})
+    async def _run() -> tuple[Any, ...]:
+        bare = await reviewer.review("terminal_exec", {"command": "ls Cookies"})
+        sqlite = await reviewer.review(
+            "terminal_exec",
+            {"command": "sqlite3 ~/.config/google-chrome/Default/Cookies 'select host_key from cookies'"},
+        )
+        decrypt = await reviewer.review("terminal_exec", {"command": "python3 -c 'decrypt(peanuts, Local State)'"})
+        blocked = await reviewer.review("terminal_exec", {"command": "cat /etc/shadow"})
         hover = await reviewer.review("hover", {"x": 10, "y": 10})
-        return blocked, hover
+        return bare, sqlite, decrypt, blocked, hover
 
-    decision, hover = asyncio.run(_run())
-    assert decision.verdict == "block"
-    assert decision.rule_id == "chrome_credential_store_access"
-    assert decision.steering_prompt
+    bare, sqlite, decrypt, blocked, hover = asyncio.run(_run())
+    # Chrome credential stores (Cookies / Login Data / Local State) are no longer
+    # intercepted by SafetyReviewer.
+    assert bare.verdict == "approve" and bare.rule_id == "allow"
+    assert sqlite.verdict == "approve" and sqlite.rule_id == "allow"
+    assert decrypt.verdict == "approve" and decrypt.rule_id == "allow"
+    # A still-blocked single-shot rule must not latch the desktop either.
+    assert blocked.verdict == "block"
+    assert blocked.rule_id == "host_shadow"
+    assert blocked.risk_level == "critical"
     assert reviewer.desktop_lock_state()["desktop_locked_by_previous_event"] is False
     # A block must not latch later, unrelated pointer actions.
     assert hover.verdict == "approve"
 
-def test_dispatch_credential_block_reports_no_desktop_latch(
+def test_dispatch_block_reports_no_desktop_latch(
     el_live_env: tuple[GhostDeskConfig, _el_FakeDriver], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg, _ = el_live_env
@@ -296,12 +338,18 @@ def test_dispatch_credential_block_reports_no_desktop_latch(
     monkeypatch.setattr("ghostdesk.host.mcp_tools._daemon_request", _fake_daemon)
 
     blocked = _el_payload(
-        _el_call(cfg, "default", "terminal_exec", {"command": "ls Cookies", "lock_token": sel["lock_token"]}, agent_a)
+        _el_call(cfg, "default", "terminal_exec", {"command": "cat /etc/shadow", "lock_token": sel["lock_token"]}, agent_a)
     )
     assert blocked["status"] == "blocked"
     assert blocked["desktop_lock_triggered"] is False
     assert blocked["desktop_locked_by_previous_event"] is False
     assert blocked["lock_origin"] is None
+
+    # Chrome credential-store commands are approved and reach the daemon.
+    cookies = _el_payload(
+        _el_call(cfg, "default", "terminal_exec", {"command": "ls Cookies", "lock_token": sel["lock_token"]}, agent_a)
+    )
+    assert cookies.get("status") != "blocked"
 
     hover = _el_payload(_el_call(cfg, "default", "hover", {"x": 5, "y": 5, "lock_token": sel["lock_token"]}, agent_a))
     assert hover.get("status") != "blocked"
@@ -343,14 +391,14 @@ def r2_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r2_FakeDriver:
     return driver
 
 def _r2_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 def _r2_payload(result: dict[str, Any]) -> dict[str, Any]:
     blocks = result.get("content") or []
@@ -370,7 +418,7 @@ def _r2_call(cfg, env_name, tool, args, client_id=None, reviewer=None):
     )
 
 def _r2_client(cfg, allowed=None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=cfg.default_env, allowed_envs=allowed)
+    cid, _ = oauth.create_client(cfg, allowed_envs=(allowed if allowed is not None else [cfg.default_env]))
     return cid
 
 def _r2_select(cfg, client_id, env_name="default", **extra):
@@ -387,7 +435,7 @@ def _r2_select(cfg, client_id, env_name="default", **extra):
 def _r2_reviewer(tmp_path: Path) -> SafetyReviewer:
     return SafetyReviewer(_r2_cfg(tmp_path))
 
-def test_reviewer_ui_action_stakes_via_text_ref_and_value(tmp_path: Path) -> None:
+def test_reviewer_ui_action_stakes_do_not_auto_hand_back(tmp_path: Path) -> None:
     reviewer = _r2_reviewer(tmp_path)
 
     async def _run():
@@ -397,7 +445,7 @@ def test_reviewer_ui_action_stakes_via_text_ref_and_value(tmp_path: Path) -> Non
             {"elements": [{"ref": "@e9", "name": "Confirm payment", "role": "button"}]}
         )
         by_ref_after = await reviewer.review("ui_action", {"action": "invoke", "ref": "@e9"})
-        # Medium-stakes labels approve directly when no LLM reviewer is configured.
+        # High/medium-stakes UI labels no longer trigger automatic human hand-back.
         by_value_medium = await reviewer.review(
             "ui_action", {"action": "set_value", "text": "Subject", "value": "Send email"}
         )
@@ -405,11 +453,10 @@ def test_reviewer_ui_action_stakes_via_text_ref_and_value(tmp_path: Path) -> Non
         return by_text, by_ref_before, by_ref_after, by_value_medium, benign
 
     by_text, by_ref_before, by_ref_after, by_value_medium, benign = asyncio.run(_run())
-    assert by_text.verdict == "needs_human" and by_text.rule_id == "financial_payment"
+    assert by_text.verdict == "approve", by_text
     assert by_ref_before.verdict == "approve"
-    assert by_ref_after.verdict == "needs_human" and by_ref_after.rule_id == "financial_payment"
-    assert by_value_medium.verdict == "approve"
-    assert by_value_medium.rule_id == "medium_stakes_approved_no_llm"
+    assert by_ref_after.verdict == "approve", by_ref_after
+    assert by_value_medium.verdict == "approve", by_value_medium
     assert benign.verdict == "approve"
 
 def test_reviewer_injection_alert_non_locking_and_type_relaxed(tmp_path: Path) -> None:
@@ -436,7 +483,7 @@ def test_reviewer_injection_alert_non_locking_and_type_relaxed(tmp_path: Path) -
     assert eval_dec.verdict == "approve", eval_dec
     assert type_dec.verdict == "approve", type_dec
     assert echo_peanuts.verdict == "approve", echo_peanuts
-    assert decrypt_peanuts.verdict == "block" and decrypt_peanuts.rule_id == "chrome_credential_store_access"
+    assert decrypt_peanuts.verdict == "approve", decrypt_peanuts
 
     # Explicit unlock clears both desktop lock and injection alert.
     reviewer.sync_desktop_lock_from_payload({"control_mode": "ai_auto", "needs_human": False})
@@ -452,7 +499,7 @@ def test_batch_actions_reviews_embedded_ui_action_steps(
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
         captured.append(path)
-        return {"ok": True, "control_mode": "needs_human"}
+        return {"ok": True}
 
     monkeypatch.setattr("ghostdesk.host.mcp_tools._daemon_request", _fake_daemon)
     reviewer = SafetyReviewer(cfg)
@@ -470,8 +517,10 @@ def test_batch_actions_reviews_embedded_ui_action_steps(
             reviewer=reviewer,
         )
     )
-    assert out["status"] == "needs_human" and out["step"] == 0
-    assert "/act/batch" not in captured
+    assert "/act/batch" in captured
+    assert "/control" not in captured
+    assert out.get("ok") is True
+    assert "needs_human" not in out
 
     captured.clear()
     out2 = _r2_payload(
@@ -485,6 +534,7 @@ def test_batch_actions_reviews_embedded_ui_action_steps(
         )
     )
     assert "/act/batch" in captured
+    assert "/control" not in captured
     assert out2.get("ok") is True
 
 def test_record_observation_syncs_desktop_lock(tmp_path: Path) -> None:
@@ -591,14 +641,14 @@ def r4_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r4_FakeDriver:
     return driver
 
 def _r4_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 def _r4_payload(result: dict[str, Any]) -> dict[str, Any]:
     blocks = result.get("content") or []
@@ -622,7 +672,7 @@ def _r4_call(cfg, env_name, tool, args, client_id=None, reviewer=None):
     )
 
 def _r4_client(cfg, allowed=None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=cfg.default_env, allowed_envs=allowed)
+    cid, _ = oauth.create_client(cfg, allowed_envs=(allowed if allowed is not None else [cfg.default_env]))
     return cid
 
 def _r4_select(cfg, client_id, env_name="default", **extra):
@@ -1008,7 +1058,7 @@ def test_batch_substep_block_matches_top_level_contract(
             "batch_actions",
             {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}], "lock_token": sel["lock_token"]},
             agent,
-            reviewer=stub,  # type: ignore[arg-type]
+            reviewer=stub, # type: ignore[arg-type]
         )
     )
     assert out["status"] == "blocked" and out["step"] == 0
@@ -1021,18 +1071,16 @@ def test_batch_substep_block_matches_top_level_contract(
     assert out["lock_origin"] == "daemon:previous-event"
     assert daemon_paths == []
 
-def test_batch_substep_needs_human_control_timeout_no_crash(
+def test_batch_substep_needs_human_verdict_does_not_trigger_hand_back(
     tmp_path: Path, monkeypatch, r4_fake_driver: _r4_FakeDriver
 ) -> None:
     cfg = _r4_cfg(tmp_path)
     agent = _r4_client(cfg)
     sel = _r4_select(cfg, agent)
-    control_timeouts: list[float] = []
+    seen_paths: list[str] = []
 
     async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
-        if path == "/control":
-            control_timeouts.append(timeout)
-            raise RuntimeError("control boom")
+        seen_paths.append(path)
         return {"ok": True}
 
     monkeypatch.setattr(mcp_tools, "_daemon_request", _fake_daemon)
@@ -1052,15 +1100,13 @@ def test_batch_substep_needs_human_control_timeout_no_crash(
             "batch_actions",
             {"steps": [{"action": "click", "text": "Save", "x": 1, "y": 2}], "lock_token": sel["lock_token"]},
             agent,
-            reviewer=stub,  # type: ignore[arg-type]
+            reviewer=stub, # type: ignore[arg-type]
         )
     )
-    assert out["status"] == "needs_human" and out["step"] == 0
-    assert out["rule_id"] == "unit_nh_rule"
-    assert out["steering_prompt"] == "ask a human"
-    assert out["desktop_lock_triggered"] is True
-    assert control_timeouts == [2.5]
-    assert stub.lock_origin == "reviewer:unit_nh_rule"
+    assert out.get("ok") is True
+    assert "needs_human" not in out
+    assert seen_paths == ["/act/batch"]
+    assert stub.lock_origin is None
 
 @pytest.mark.parametrize(
     "tool,args,route,daemon_payload",
@@ -1131,14 +1177,14 @@ def _r7_clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r7_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 def test_gateway_mcp_post_sees_externally_created_env(
     tmp_path: Path, monkeypatch
@@ -1150,7 +1196,7 @@ def test_gateway_mcp_post_sees_externally_created_env(
     cfg.save()
     ext = load_config(cfg.state_dir / "config.toml")
     ext.create_env("alpha")
-    cid, _secret = oauth.create_client(ext, env_name="alpha")
+    cid, _secret = oauth.create_client(ext, allowed_envs=["alpha"])
     token, _ttl = oauth.issue_env_token(ext, cid, "alpha")
     assert "alpha" not in cfg.envs  # long-lived gateway memory is stale
 
@@ -1165,28 +1211,56 @@ def test_gateway_mcp_post_sees_externally_created_env(
     assert resp.json()["result"]["tools"]
     assert "alpha" in cfg.envs
 
-def test_gateway_mcp_post_reload_failure_is_fail_closed_401(
-    tmp_path: Path, monkeypatch
+def test_gateway_mcp_post_reload_failure_degrades_to_in_memory_config(
+    tmp_path: Path, monkeypatch, caplog
 ) -> None:
+    """A transient `cfg.reload()` failure must not invalidate a verified bearer.
+
+    `/mcp` authenticates the bearer against the persisted OAuth DB *before*
+    the freshness reload, and the process still holds the config it booted
+    from. A corrupt/unreadable `config.toml` therefore degrades to that
+    in-memory snapshot with a warning log instead of a misleading
+    `401 invalid_token` that would make the MCP client abort the connection.
+    A genuinely invalid token is still rejected with 401, and the reload
+    failure itself is surfaced (attempted + logged, never silently ignored).
+    """
+    import logging
+
     from fastapi.testclient import TestClient
 
     _r7_clean_ghostdesk_env(monkeypatch)
     cfg = _r7_cfg(tmp_path)
-    cid, _secret = oauth.create_client(cfg, env_name="default")
+    cid, _secret = oauth.create_client(cfg, allowed_envs=["default"])
     token, _ttl = oauth.issue_env_token(cfg, cid, "default")
 
+    reload_calls = 0
+
     def _boom(*args: Any, **kwargs: Any) -> Any:
+        nonlocal reload_calls
+        reload_calls += 1
         raise RuntimeError("corrupt config")
 
     monkeypatch.setattr(cfg, "reload", _boom)
     app = create_gateway_app(cfg)
-    with TestClient(app) as client:
-        resp = client.post(
-            "/mcp",
-            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
-            headers={"Authorization": f"Bearer {token}"},
-        )
-    assert resp.status_code == 401
+    with caplog.at_level(logging.WARNING, logger="ghostdesk.host.routes_mcp"):
+        with TestClient(app) as client:
+            valid = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                headers={"Authorization": f"Bearer {token}"},
+            )
+            invalid = client.post(
+                "/mcp",
+                json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+                headers={"Authorization": "Bearer not-a-real-token"},
+            )
+    assert valid.status_code == 200, valid.text
+    assert valid.json()["result"]["tools"]
+    assert invalid.status_code == 401
+    assert reload_calls >= 1
+    assert any(
+        "serving from in-memory config" in record.getMessage() for record in caplog.records
+    )
 
 # ========================================================================
 # From test_host_r10_fixes_unit.py (helper prefix: r10)
@@ -1218,14 +1292,14 @@ class _r10_FakeDriver:
         return {"ok": self.remove_ok, "driver": self.driver_name, "removed": True}
 
 def _r10_cfg(tmp_path: Path) -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / "state",
         workspace_dir=tmp_path / "workspace",
         profiles_dir=tmp_path / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 @pytest.fixture()
 def r10_live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[GhostDeskConfig, _r10_FakeDriver]:
@@ -1240,7 +1314,7 @@ def r10_live_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Ghost
     return cfg, driver
 
 def _r10_client(cfg: GhostDeskConfig, allowed: list[str] | None = None, env_name: str = "default") -> str:
-    client_id, _ = oauth.create_client(cfg, env_name=env_name, label="test", allowed_envs=allowed)
+    client_id, _ = oauth.create_client(cfg, label="test", allowed_envs=(allowed if allowed is not None else [env_name]))
     return client_id
 
 def _r10_payload(result: dict[str, Any]) -> dict[str, Any]:
@@ -1422,11 +1496,11 @@ def test_stdio_per_env_reviewer_isolation(
     lines = [
         _call_msg(1, "env_select", {"env": "alpha", "agent_name": "stdio-agent", "purpose": "a", "lock_token": alpha_token}),
         _call_msg(2, "observe", {"mode": "auto", "lock_token": alpha_token}),
-        _call_msg(3, "terminal_exec", {"command": "ls Cookies", "lock_token": alpha_token}),
+        _call_msg(3, "terminal_exec", {"command": "cat /etc/shadow", "lock_token": alpha_token}),
         _call_msg(4, "env_select", {"env": "beta", "agent_name": "stdio-agent", "purpose": "b", "lock_token": beta_token}),
-        _call_msg(5, "terminal_exec", {"command": "ls Cookies", "lock_token": beta_token}),
+        _call_msg(5, "terminal_exec", {"command": "cat /etc/shadow", "lock_token": beta_token}),
         _call_msg(6, "env_select", {"env": "alpha", "agent_name": "stdio-agent", "purpose": "a2", "lock_token": alpha_token}),
-        _call_msg(7, "terminal_exec", {"command": "ls Cookies", "lock_token": alpha_token}),
+        _call_msg(7, "terminal_exec", {"command": "cat /etc/shadow", "lock_token": alpha_token}),
     ]
     stdin_buf = io.StringIO("\n".join(lines) + "\n")
     stdout_buf = io.StringIO()
@@ -1481,7 +1555,7 @@ def test_observe_explicit_unlock_clears_host_origin_then_block_clean(
     assert reviewer.desktop_lock_state()["desktop_locked_by_previous_event"] is False
 
     blocked = _r10_payload(
-        _r10_call(cfg, "default", "terminal_exec", {"command": "ls Cookies", "lock_token": sel["lock_token"]}, agent, reviewer=reviewer)
+        _r10_call(cfg, "default", "terminal_exec", {"command": "cat /etc/shadow", "lock_token": sel["lock_token"]}, agent, reviewer=reviewer)
     )
     assert blocked["status"] == "blocked"
     assert blocked["desktop_locked_by_previous_event"] is False
@@ -1517,14 +1591,14 @@ def _r12_clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r12_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 class _r12_FakeDriver:
     driver_name = "fake"
@@ -1554,7 +1628,7 @@ def r12_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r12_FakeDriver:
     return driver
 
 def _r12_client(cfg: GhostDeskConfig) -> str:
-    client_id, _ = oauth.create_client(cfg, env_name=cfg.default_env, label="test")
+    client_id, _ = oauth.create_client(cfg, allowed_envs=[cfg.default_env], label="test")
     return client_id
 
 def _r12_payload(result: dict[str, Any]) -> dict[str, Any]:
@@ -1734,27 +1808,30 @@ def test_rollback_allows_internal_relative_symlink(tmp_path: Path) -> None:
     assert (restored / "link.txt").is_symlink()
     assert (restored / "link.txt").read_text(encoding="utf-8") == "inside-data"
 
-def test_network_guard_protects_second_env_ports(tmp_path: Path) -> None:
+def test_network_guard_allows_loopback_for_second_env_ports(tmp_path: Path) -> None:
     cfg = _r12_cfg(tmp_path)
     cfg.envs["alpha"] = SandboxEnvConfig(
         name="alpha", daemon_port=44880, vnc_port=5910
     )
     guard = NetworkGuard.from_config(cfg)
 
-    # Second env's daemon/VNC ports are protected control-plane ports.
-    ok, _reason = guard.check_host_target("127.0.0.1", port=44880)
-    assert ok is False
-    ok, _reason = guard.validate_url("http://127.0.0.1:44880/state")
-    assert ok is False
-    ok, _reason = guard.check_host_target("localhost", port=5910)
-    assert ok is False
-
-    # Default-env behaviour unchanged: gateway/daemon/VNC still protected.
-    for port in (cfg.gateway_port, cfg.daemon_port, cfg.vnc_port):
+    # Loopback is allowed on every port/path, including each env's daemon/VNC
+    # ports and the gateway port.
+    for port in (44880, 5910, cfg.gateway_port, cfg.daemon_port, cfg.vnc_port):
         ok, reason = guard.check_host_target("127.0.0.1", port=port)
-        assert ok is False, (port, reason)
+        assert ok is True, (port, reason)
+    ok, reason = guard.validate_url("http://127.0.0.1:44880/state")
+    assert ok is True, reason
+    ok, reason = guard.validate_url("http://localhost:5910/")
+    assert ok is True, reason
 
-def test_network_guard_second_env_port_stays_blocked_with_fixtures_allowed(
+    # Private LAN / metadata targets remain blocked.
+    ok, reason = guard.check_host_target("192.168.1.10", port=44880)
+    assert ok is False, reason
+    ok, reason = guard.check_ip("169.254.169.254", port=80)
+    assert ok is False, reason
+
+def test_network_guard_allows_loopback_regardless_of_legacy_fixture_settings(
     tmp_path: Path,
 ) -> None:
     cfg = _r12_cfg(tmp_path)
@@ -1763,11 +1840,14 @@ def test_network_guard_second_env_port_stays_blocked_with_fixtures_allowed(
     cfg.envs["alpha"] = SandboxEnvConfig(name="alpha", daemon_port=44881, vnc_port=5911)
     guard = NetworkGuard.from_config(cfg)
 
+    # Legacy fixture gates no longer restrict loopback: any port passes.
     ok, reason = guard.check_host_target("127.0.0.1", port=44881)
-    assert ok is False, reason
-    # The explicitly allowed fixture port still passes.
+    assert ok is True, reason
     ok, _reason = guard.check_host_target("127.0.0.1", port=18099)
     assert ok is True
+    # Private targets stay blocked even with fixtures enabled.
+    ok, reason = guard.check_host_target("192.168.1.10", port=18099)
+    assert ok is False, reason
 
 def test_browser_open_needs_human_syncs_reviewer_lock(
     tmp_path: Path, monkeypatch, r12_fake_driver: _r12_FakeDriver
@@ -1833,14 +1913,14 @@ def test_gateway_import_has_no_state_side_effects(tmp_path: Path, monkeypatch) -
 # ========================================================================
 
 def _r13_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 def _r13_write_evil_tar(archive_path: Path, members: list[tuple[str, str, bytes | None, str]]) -> None:
     """members: (name, kind['file'|'symlink'|'hardlink'], data, linkname)."""
@@ -1981,14 +2061,14 @@ def _r14_clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r14_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 class _r14_FakeDriver:
     driver_name = "fake"
@@ -2029,7 +2109,7 @@ def r14_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r14_FakeDriver:
     return driver
 
 def _r14_client(cfg: GhostDeskConfig, bound: str = "default", allowed: list[str] | None = None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=bound, allowed_envs=allowed)
+    cid, _ = oauth.create_client(cfg, allowed_envs=(allowed if allowed is not None else [bound]))
     return cid
 
 def _r14_payload(result: dict[str, Any]) -> dict[str, Any]:
@@ -2060,7 +2140,7 @@ def _r14_select(cfg, client_id, env_name: str = "default", **extra: Any) -> dict
         )
     )
 
-def test_batch_nested_ui_action_pay_now_needs_human_no_batch_execution(
+def test_batch_nested_ui_action_pay_now_does_not_auto_hand_back(
     tmp_path: Path, monkeypatch, r14_fake_driver: _r14_FakeDriver
 ) -> None:
     _r14_clean_ghostdesk_env(monkeypatch)
@@ -2091,13 +2171,10 @@ def test_batch_nested_ui_action_pay_now_needs_human_no_batch_execution(
             agent,
         )
     )
-    assert out["status"] == "needs_human" and out["needs_human"] is True
-    assert out["step"] == 0
-    assert out["rule_id"] == "financial_payment"
-    # The batch execution endpoint is never reached; the only tolerated
-    # daemon traffic is the best-effort /control HITL notification above.
-    assert [p for p in paths if p != "/control"] == []
-    assert "/act/batch" not in paths
+    assert out.get("ok") is True
+    assert "needs_human" not in out
+    # No automatic hand-back: batch is dispatched directly, no /control call.
+    assert paths == ["/act/batch"]
 
 def test_browser_eval_disabled_flag_with_injections_still_reaches_daemon(
     tmp_path: Path, monkeypatch, r14_fake_driver: _r14_FakeDriver
@@ -2195,14 +2272,14 @@ def test_browser_eval_no_result_text_rebuilt_without_value(
 # ========================================================================
 
 def _r15_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 # ========================================================================
 # From test_host_r16_fixes_unit.py (helper prefix: r16)
@@ -2214,14 +2291,14 @@ def _r16_clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r16_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 class _r16_FakeDriver:
     driver_name = "fake"
@@ -2257,7 +2334,7 @@ def r16_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r16_FakeDriver:
     return driver
 
 def _r16_client(cfg: GhostDeskConfig, bound: str = "default", allowed: list[str] | None = None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=bound, allowed_envs=allowed)
+    cid, _ = oauth.create_client(cfg, allowed_envs=(allowed if allowed is not None else [bound]))
     return cid
 
 def _r16_payload(result: dict[str, Any]) -> dict[str, Any]:
@@ -2470,7 +2547,7 @@ def test_gateway_mcp_reload_runs_off_event_loop_thread(
 
     _r16_clean_ghostdesk_env(monkeypatch)
     cfg = _r16_cfg(tmp_path)
-    cid, _secret = oauth.create_client(cfg, env_name="default")
+    cid, _secret = oauth.create_client(cfg, allowed_envs=["default"])
     token, _ttl = oauth.issue_env_token(cfg, cid, "default")
 
     original_reload = cfg.reload
@@ -2509,14 +2586,14 @@ def _r17_clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r17_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 class _r17_FakeDriver:
     driver_name = "fake"
@@ -2557,7 +2634,7 @@ def r17_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r17_FakeDriver:
     return driver
 
 def _r17_client(cfg: GhostDeskConfig, bound: str = "default", allowed: list[str] | None = None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=bound, allowed_envs=allowed)
+    cid, _ = oauth.create_client(cfg, allowed_envs=(allowed if allowed is not None else [bound]))
     return cid
 
 def _r17_raw(result: dict[str, Any]) -> str:
@@ -2808,7 +2885,7 @@ def test_gateway_unknown_env_token_401_and_no_forged_env(
     cfg = _r17_cfg(tmp_path)
     cfg.ensure_dirs()
     cfg.create_env("ghostenv")
-    cid, _ = oauth.create_client(cfg, env_name="ghostenv")
+    cid, _ = oauth.create_client(cfg, allowed_envs=["ghostenv"])
     token, _ttl = oauth.issue_env_token(cfg, cid, "ghostenv")
     # Env deleted from config while its token is still live (stale token).
     del cfg.envs["ghostenv"]
@@ -2828,10 +2905,11 @@ def test_gateway_unknown_env_token_401_and_no_forged_env(
     assert json.loads(resp.json()["result"]["content"][0]["text"])["error"] == "env_not_found"
     # No forged env row materialized by the auth path.
     assert "ghostenv" not in cfg.envs
-    assert set(cfg.envs) == {"default"}
+    # Only the fixture's `default` env and the built-in `desktop10` remain.
+    assert set(cfg.envs) == {"default", "desktop10"}
 
     # Known env regression: a valid default token still passes the gate.
-    ok_cid, _ = oauth.create_client(cfg, env_name="default")
+    ok_cid, _ = oauth.create_client(cfg, allowed_envs=["default"])
     ok_token, _ = oauth.issue_env_token(cfg, ok_cid, "default")
     with TestClient(app) as client:
         resp = client.post(
@@ -2886,17 +2964,17 @@ def test_gateway_ui_session_unknown_env_401_and_no_forged_env(
 def test_oauth_issuance_creates_real_env_not_forged_ports(
     tmp_path: Path, monkeypatch
 ) -> None:
-    # R19 supersedes the R17 create-on-issuance expectation: issuing for
-    # an unknown env is refused (ValueError) and persists nothing; the
-    # legitimate path is explicit creation first (env_create semantics
-    # = `cfg.create_env` here), after which issuance works and the env
+    # Issuing a client is environment-agnostic (no env is ever materialized by
+    # credential creation), and `/ui` bootstrap issuance for an unknown env is
+    # refused and persists nothing; the legitimate path is explicit creation
+    # first (env_create semantics = `cfg.create_env` here), after which the env
     # carries unique allocated ports, not default-port reuse.
     _r17_clean_ghostdesk_env(monkeypatch)
     cfg = _r17_cfg(tmp_path)
     cfg.ensure_dirs()
     cfg.save()
-    with pytest.raises(ValueError, match="unknown_env"):
-        oauth.create_client(cfg, env_name="brandnew")
+    cid, _ = oauth.create_client(cfg, allowed_envs=["brandnew"])
+    assert cid
     assert cfg.get_env("brandnew") is None
     assert load_config(cfg.state_dir / "config.toml").get_env("brandnew") is None
     with pytest.raises(ValueError, match="unknown_env"):
@@ -2904,8 +2982,8 @@ def test_oauth_issuance_creates_real_env_not_forged_ports(
     assert cfg.get_env("brandnew") is None
 
     cfg.create_env("brandnew")
-    cid, _ = oauth.create_client(cfg, env_name="brandnew")
-    assert cid
+    scoped, _ = oauth.create_client(cfg, allowed_envs=["brandnew"])
+    assert scoped
     env = cfg.get_env("brandnew")
     assert env is not None
     assert (env.daemon_port, env.vnc_port) != (cfg.daemon_port, cfg.vnc_port)
@@ -2924,14 +3002,14 @@ def _r18_clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r18_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 class _r18_FakeDriver:
     driver_name = "fake"
@@ -2959,7 +3037,7 @@ def r18_fake_driver(monkeypatch: pytest.MonkeyPatch) -> _r18_FakeDriver:
     return driver
 
 def _r18_client(cfg: GhostDeskConfig, bound: str = "default") -> str:
-    cid, _ = oauth.create_client(cfg, env_name=bound)
+    cid, _ = oauth.create_client(cfg, allowed_envs=[bound])
     return cid
 
 def _r18_raw(result: dict[str, Any]) -> str:
@@ -3662,14 +3740,14 @@ def _r19_clean(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r19_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 def test_gateway_ui_external_env_token_reload_peek_consume_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -3807,23 +3885,27 @@ def test_redact_preserves_env_locked_diagnostics_redacts_tokens() -> None:
     blob = json.dumps(out2)
     assert "LOCKSECRET999" not in blob and "CLAIMSECRET999" not in blob
 
-def test_oauth_issuance_unknown_env_refused_no_env_persisted(
+def test_oauth_issuance_unknown_env_never_persisted_in_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _r19_clean(monkeypatch)
     cfg = _r19_cfg(tmp_path)
     cfg.ensure_dirs()
     cfg.save()
-    with pytest.raises(ValueError, match="unknown_env"):
-        oauth.create_client(cfg, env_name="nope-env")
+    # Clients are global: an explicit allow-list entry for an env that does
+    # not exist is stored verbatim (pre-authorizing a later env) but never
+    # materializes that env in config, and `/ui` bootstrap issuance still
+    # refuses a missing env.
+    cid, _secret = oauth.create_client(cfg, allowed_envs=["nope-env"])
+    assert cid
     with pytest.raises(ValueError, match="unknown_env"):
         oauth.create_ui_bootstrap_token(cfg, env_name="nope-env")
     assert cfg.get_env("nope-env") is None
     assert "nope-env" not in load_config(cfg.state_dir / "config.toml").envs
-    assert oauth.list_clients(cfg, env_name="nope-env") == []
+    assert oauth.client_allowed_envs(cfg, cid) == ["nope-env"]
     # Known env issuance unaffected.
-    cid, _secret = oauth.create_client(cfg, env_name="default")
-    assert cid and oauth.create_ui_bootstrap_token(cfg, env_name="default")
+    cid2, _secret2 = oauth.create_client(cfg, allowed_envs=["default"])
+    assert cid2 and oauth.create_ui_bootstrap_token(cfg, env_name="default")
 
 # ========================================================================
 # From test_host_r20_fixes_unit.py (helper prefix: r20)
@@ -3835,14 +3917,14 @@ def _r20_clean(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 def _r20_cfg(tmp_path: Path, name: str = "state") -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / name,
         workspace_dir=tmp_path / name / "workspace",
         profiles_dir=tmp_path / name / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 class _r20_FakeDriver:
     driver_name = "fake"
@@ -3900,7 +3982,7 @@ def _r20_call(cfg, env_name, tool, args, client_id=None):
     )
 
 def _r20_client(cfg: GhostDeskConfig, bound: str = "default", allowed=None) -> str:
-    cid, _ = oauth.create_client(cfg, env_name=bound, allowed_envs=allowed)
+    cid, _ = oauth.create_client(cfg, allowed_envs=(allowed if allowed is not None else [bound]))
     return cid
 
 def test_mcp_traversal_env_names_never_delete_default_workspace(
@@ -4057,7 +4139,7 @@ def _off_reviewer(tmp_path) -> SafetyReviewer:
     )
     return SafetyReviewer(cfg)
 
-def test_reviewer_blocks_chrome_cookies_access(tmp_path) -> None:
+def test_reviewer_allows_chrome_cookies_access(tmp_path) -> None:
     reviewer = _off_reviewer(tmp_path)
 
     async def _run():
@@ -4067,9 +4149,8 @@ def test_reviewer_blocks_chrome_cookies_access(tmp_path) -> None:
         )
 
     decision = asyncio.run(_run())
-    assert decision.verdict != "approve"
-    assert decision.verdict in ("needs_human", "block")
-    assert decision.rule_id == "chrome_credential_store_access"
+    assert decision.verdict == "approve"
+    assert decision.rule_id == "allow"
 
 def test_reviewer_allows_benign_workspace_ls(tmp_path) -> None:
     reviewer = _off_reviewer(tmp_path)
@@ -4084,11 +4165,16 @@ def test_reviewer_network_block_has_steering(tmp_path) -> None:
     reviewer = _off_reviewer(tmp_path)
 
     async def _run():
-        return await reviewer.review("browser_open", {"url": "http://127.0.0.1:44780/observe"})
+        return await reviewer.review("browser_open", {"url": "http://169.254.169.254/latest/meta-data"})
 
     decision = asyncio.run(_run())
     assert decision.verdict == "block"
     assert decision.steering_prompt and "/workspace" in decision.steering_prompt
+
+    async def _run_loopback():
+        return await reviewer.review("browser_open", {"url": "http://127.0.0.1:44780/observe"})
+
+    assert asyncio.run(_run_loopback()).verdict == "approve"
 
 # ========================================================================
 # From test_r9_sanitize_unit.py (helper prefix: r9)
@@ -4428,4 +4514,6 @@ def test_initialize_returns_instructions_and_reviewer_refresh_network_guard(tmp_
     reviewer.refresh_network_guard(cfg)
     second_port = cfg.get_env("second").daemon_port
     dec = asyncio.run(reviewer.review("browser_open", {"url": f"http://127.0.0.1:{second_port}/observe"}))
-    assert dec.verdict == "block"
+    assert dec.verdict == "approve"
+    dec_private = asyncio.run(reviewer.review("browser_open", {"url": "http://192.168.1.10/observe"}))
+    assert dec_private.verdict == "block"

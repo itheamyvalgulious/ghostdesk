@@ -403,7 +403,7 @@ def test_mcp_cross_env_credential_rescue_delete_and_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _make_cfg(tmp_path)
-    cid, _ = oauth.create_client(cfg, env_name="default", label="agent", allowed_envs=["*"])
+    cid, _ = oauth.create_client(cfg, label="agent", allowed_envs=["*"])
     bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
 
     # Verify schema placement: list/manage are lockless; save/apply require lock_token
@@ -532,8 +532,8 @@ def test_mcp_cross_env_credential_rescue_delete_and_reuse(
         assert env_stores["worker2"]["payload"]["cookies"][0]["value"] == "SECRET_SESSION_ABC_999"
         assert env_stores["worker2"]["opened_url"] == "https://app.example.com/dashboard"
 
-        # 4. NetworkGuard blocks SSRF target URL on credential_apply
-        bad_apply, err_bad = _rpc_call(
+        # 4. NetworkGuard allows loopback but blocks a private/metadata target on credential_apply
+        loop_apply, err_loop = _rpc_call(
             client,
             bearer,
             "credential_apply",
@@ -541,6 +541,17 @@ def test_mcp_cross_env_credential_rescue_delete_and_reuse(
                 "lock_token": tok_b,
                 "credential_id": cred_id,
                 "url": "http://127.0.0.1:18080/oauth/authorize",
+            },
+        )
+        assert err_loop is False and loop_apply["ok"] is True
+        bad_apply, err_bad = _rpc_call(
+            client,
+            bearer,
+            "credential_apply",
+            {
+                "lock_token": tok_b,
+                "credential_id": cred_id,
+                "url": "http://169.254.169.254/latest/meta-data",
             },
         )
         assert err_bad is True and bad_apply["rule_id"] == "network_guard_ssrf"

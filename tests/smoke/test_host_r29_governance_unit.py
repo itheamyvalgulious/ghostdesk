@@ -19,10 +19,11 @@ Audit items covered:
    ``--keep-lock`` / ``--no-release-lock``.
 7. ``README.md`` uses the ``podman_quadlet`` driver name.
 8. ``env_delete`` strips the env from every client's ``allowed_envs``
-   (``revoke_env_credentials``), ``NetworkGuard`` protects every env's
-   control-plane ports, the gateway file/recording path guard is
-   symlink-safe, snapshot rollback rejects traversal archives, and the
-   deploy shutdown grace is strictly below the container stop timeout.
+   (``revoke_env_credentials``), ``NetworkGuard`` allows loopback on every
+   env's ports while keeping private/metadata targets blocked, the gateway
+   file/recording path guard is symlink-safe, snapshot rollback rejects
+   traversal archives, and the deploy shutdown grace is strictly below the
+   container stop timeout.
 """
 
 from __future__ import annotations
@@ -37,7 +38,7 @@ import pytest
 
 from ghostdesk.host import cli as cli_mod
 from ghostdesk.host import container, env_lock, oauth
-from ghostdesk.host.config import GhostDeskConfig
+from ghostdesk.host.config import GhostDeskConfig, SandboxEnvConfig
 from ghostdesk.host.container import CONTAINER_STOP_TIMEOUT_S, PodmanQuadletDriver
 from ghostdesk.host.gateway import _resolved_within
 from ghostdesk.host.mcp_env_tools import (
@@ -55,15 +56,43 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 ENTRYPOINT_SHUTDOWN_GRACE_S = 16
 
 
+def _materialize_default_env(cfg: GhostDeskConfig) -> GhostDeskConfig:
+    """Add a plain, deletable sandbox env named ``default`` (in memory only).
+
+    ``default`` is no longer fabricated by ``GhostDeskConfig.__post_init__``
+    (the built-in protected env is ``desktop10``). These governance tests pin
+    behaviour on an env literally named ``default``, so the fixtures create it
+    explicitly -- it stays an ordinary, deletable sandbox env.
+    """
+    if "default" not in cfg.envs:
+        cfg.envs["default"] = SandboxEnvConfig(
+            name="default",
+            enabled=True,
+            profile=cfg.default_profile,
+            workspace_dir=cfg.workspace_dir,
+            daemon_host=cfg.daemon_host,
+            daemon_port=cfg.daemon_port,
+            daemon_token=cfg.daemon_token,
+            vnc_host=cfg.vnc_host,
+            vnc_port=cfg.vnc_port,
+            gpu_mode=cfg.gpu_mode,
+            resolution=cfg.resolution,
+            lang=cfg.lang,
+            tz=cfg.tz,
+        )
+    cfg.default_env = "default"
+    return cfg
+
+
 def _cfg(tmp_path: Path) -> GhostDeskConfig:
-    return GhostDeskConfig(
+    return _materialize_default_env(GhostDeskConfig(
         state_dir=tmp_path / "state",
         workspace_dir=tmp_path / "workspace",
         profiles_dir=tmp_path / "profiles",
         daemon_token="test-token",
         reviewer_enabled=True,
         block_private_networks=True,
-    )
+    ))
 
 
 def _payload(result: dict[str, Any]) -> dict[str, Any]:
@@ -147,7 +176,7 @@ def test_session_snapshot_profile_isolation_for_restricted_client(tmp_path: Path
     cfg.ensure_dirs()
     cfg.create_env("alpha")
     cfg.create_env("beta")
-    cid, _secret = oauth.create_client(cfg, env_name="alpha", allowed_envs=["alpha"])
+    cid, _secret = oauth.create_client(cfg, allowed_envs=["alpha"])
 
     assert _profile_forbidden_block(cfg, cid, "alpha") is None
 
@@ -280,7 +309,7 @@ def test_revoke_env_credentials_strips_env_from_allowed_envs(tmp_path: Path) -> 
     cfg.ensure_dirs()
     cfg.create_env("doomed")
     cid, _secret = oauth.create_client(
-        cfg, env_name="default", allowed_envs=["default", "doomed"]
+        cfg, allowed_envs=["default", "doomed"]
     )
     assert "doomed" in (oauth.client_allowed_envs(cfg, cid) or [])
 
@@ -288,16 +317,17 @@ def test_revoke_env_credentials_strips_env_from_allowed_envs(tmp_path: Path) -> 
     assert "doomed" not in (oauth.client_allowed_envs(cfg, cid) or [])
 
 
-# --- item 8b: NetworkGuard protects every configured env --------------------
+# --- item 8b: NetworkGuard allows loopback for every configured env -------
 
 
-def test_network_guard_protects_all_configured_env_ports(tmp_path: Path) -> None:
+def test_network_guard_allows_loopback_for_all_configured_env_ports(tmp_path: Path) -> None:
     cfg = _cfg(tmp_path)
     cfg.ensure_dirs()
     alpha, _ = cfg.create_env("alpha")
     beta, _ = cfg.create_env("beta")
 
     guard = NetworkGuard.from_config(cfg)
+    # Legacy introspection attribute still records every control-plane port.
     for port in (
         cfg.gateway_port,
         cfg.daemon_port,
@@ -309,8 +339,18 @@ def test_network_guard_protects_all_configured_env_ports(tmp_path: Path) -> None
     ):
         assert port in guard.protected_internal_ports
 
-    ok, reason = guard.check_host_target("127.0.0.1", port=beta.daemon_port)
-    assert ok is False and "protected" in reason
+    # Loopback is allowed on every port and path, including secondary env ports.
+    for port in (beta.daemon_port, beta.vnc_port, cfg.gateway_port):
+        ok, reason = guard.check_host_target("127.0.0.1", port=port)
+        assert ok is True, (port, reason)
+        ok, reason = guard.check_host_target("localhost", port=port)
+        assert ok is True, (port, reason)
+
+    # Private LAN / metadata targets remain blocked.
+    ok, reason = guard.check_host_target("192.168.1.10", port=beta.daemon_port)
+    assert ok is False, reason
+    ok, reason = guard.check_ip("169.254.169.254", port=80)
+    assert ok is False, reason
 
 
 # --- item 8c: gateway file-path guard is symlink-safe -----------------------
@@ -462,7 +502,7 @@ def test_oauth_cleanup_prunes_expired_and_revoked_rows(tmp_path: Path) -> None:
 
     cfg = _cfg(tmp_path)
     cfg.ensure_dirs()
-    cid, _ = oauth.create_client(cfg, env_name="default")
+    cid, _ = oauth.create_client(cfg, allowed_envs=["default"])
     live_tok, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
     exp_tok, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=-10)
     live_sess, _ = oauth.create_ui_session(cfg, env_name="default", ttl=3600)

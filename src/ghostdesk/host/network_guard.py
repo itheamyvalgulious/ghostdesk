@@ -1,14 +1,21 @@
-"""NetworkGuard: SSRF, Private Network, Cloud Metadata & Loopback Protection."""
+"""NetworkGuard: SSRF, Private Network & Cloud Metadata Protection.
+
+Loopback destinations (127.0.0.0/8, ::1, IPv4-mapped ::ffff:127.0.0.0/104,
+localhost, *.localhost, and loopback-resolving wildcard DNS such as
+*.localtest.me / *.lvh.me / 127.0.0.1.nip.io) are always allowed on any port
+and any path. RFC1918 private networks, link-local/CGNAT, container host
+aliases and cloud metadata endpoints remain blocked when
+`block_private_networks=True` (metadata is always blocked).
+"""
 
 from __future__ import annotations
 
 import ipaddress
 import os
-import posixpath
 import re
 import socket
 from typing import TYPE_CHECKING, Any
-from urllib.parse import unquote, urlparse
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from .config import GhostDeskConfig
@@ -93,7 +100,7 @@ def _try_parse_ip_literal(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Ad
 
 
 class NetworkGuard:
-    """Validates outgoing URLs/hosts/IPs against RFC1918, cloud metadata, CGNAT, and unauthorized loopback ports."""
+    """Validates outgoing URLs/hosts/IPs against RFC1918, cloud metadata, CGNAT; loopback is always allowed."""
 
     def __init__(
         self,
@@ -105,6 +112,8 @@ class NetworkGuard:
         allow_gateway_ui: bool = True,
     ) -> None:
         self.block_private_networks = block_private_networks
+        # Legacy attributes retained for backwards-compatible construction and
+        # introspection only; loopback access is no longer gated by any of them.
         self.allow_localhost_fixtures = allow_localhost_fixtures
         self.allowed_localhost_ports = set(allowed_localhost_ports or [])
         self.protected_internal_ports = set(protected_internal_ports)
@@ -143,15 +152,6 @@ class NetworkGuard:
             allow_gateway_ui=bool(getattr(cfg, "allow_gateway_ui", True)),
         )
 
-    def _check_loopback_port(self, port: int | None) -> tuple[bool, str]:
-        if port in self.protected_internal_ports:
-            return False, f"Loopback port {port} is a protected GhostDesk control-plane/daemon port"
-        if not self.allow_localhost_fixtures:
-            return False, "Loopback/localhost access is blocked (allow_localhost_fixtures=False)"
-        if self.allowed_localhost_ports and (port is None or port not in self.allowed_localhost_ports):
-            return False, f"Loopback port {port} is not in allowed_localhost_ports"
-        return True, "allowed_localhost_fixture"
-
     def check_ip(
         self,
         ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address | str,
@@ -171,9 +171,7 @@ class NetworkGuard:
             return False, f"Cloud instance metadata endpoint {ip_obj} is strictly blocked"
 
         if ip_obj.is_loopback:
-            if not self.block_private_networks and not (port in self.protected_internal_ports):
-                return True, "ok"
-            return self._check_loopback_port(port)
+            return True, "loopback"
 
         if not self.block_private_networks:
             return True, "ok"
@@ -210,20 +208,18 @@ class NetworkGuard:
             return False, f"Container-to-host alias {cleaned!r} is blocked"
 
         if cleaned == "localhost" or cleaned.endswith(".localhost"):
-            if not self.block_private_networks and not (port in self.protected_internal_ports):
-                return True, "ok"
-            return self._check_loopback_port(port)
+            return True, "loopback"
 
         ip_lit = _try_parse_ip_literal(cleaned)
         if ip_lit is not None:
             return self.check_ip(ip_lit, port=port)
 
+        # Loopback-resolving wildcard DNS services are always allowed.
+        if cleaned.endswith((".localtest.me", ".lvh.me")):
+            return True, "loopback"
+
         # Detect nip.io / sslip.io / xip.io DNS rebinding domains encoding private IPs
-        if self.block_private_networks and any(
-            cleaned.endswith(suf) for suf in (".nip.io", ".sslip.io", ".xip.io", ".localtest.me", ".lvh.me")
-        ):
-            if cleaned.endswith((".localtest.me", ".lvh.me")):
-                return self._check_loopback_port(port)
+        if any(cleaned.endswith(suf) for suf in (".nip.io", ".sslip.io", ".xip.io")):
             m = EMBEDDED_IPV4_RE.search(cleaned)
             if m:
                 embedded = m.group(1).replace("-", ".")
@@ -277,49 +273,7 @@ class NetworkGuard:
         if port is None:
             port = 443 if scheme in ("https", "wss") else 80
 
-        if self._is_gateway_ui_url(host, port, parsed.path or "", scheme):
-            return True, "allowed_gateway_ui"
-
         return self.check_host_target(host, port=port, resolve_dns=resolve_dns)
-
-    def _is_gateway_ui_url(self, host: str, port: int | None, path: str, scheme: str) -> bool:
-        """Allow AI access strictly to authenticated GhostDesk WebUI paths on gateway_port."""
-        if not self.allow_gateway_ui or self.gateway_port is None or port != self.gateway_port:
-            return False
-
-        cleaned = str(host or "").strip().lower().strip("[]").rstrip(".")
-        if not cleaned:
-            return False
-
-        is_local_host = (
-            cleaned == "localhost"
-            or cleaned.endswith(".localhost")
-            or cleaned in CONTAINER_HOST_ALIASES
-        )
-        if not is_local_host:
-            ip_lit = _try_parse_ip_literal(cleaned)
-            if ip_lit is not None:
-                if isinstance(ip_lit, ipaddress.IPv6Address) and ip_lit.ipv4_mapped is not None:
-                    ip_lit = ip_lit.ipv4_mapped
-                is_local_host = ip_lit.is_loopback
-        if not is_local_host:
-            return False
-
-        decoded = unquote(str(path or ""))
-        if "\\" in decoded or "\x00" in decoded:
-            return False
-
-        norm_path = posixpath.normpath("/" + decoded.lstrip("/"))
-        if scheme in ("http", "https"):
-            return (
-                norm_path == "/ui"
-                or norm_path.startswith("/ui/")
-                or norm_path.startswith("/api/ui/")
-                or norm_path.startswith("/static/")
-            )
-        if scheme in ("ws", "wss"):
-            return norm_path in ("/ws/vnc", "/ws/events")
-        return False
 
     @staticmethod
     def render_firewall_script(backend: str = "nftables", allow_dns_port: int = 53) -> str:

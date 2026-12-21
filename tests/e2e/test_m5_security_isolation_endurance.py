@@ -2,10 +2,11 @@
 
 Verifies `PLAN.md` §6.4 M5 Definition of Done:
 1. RFC1918 (`http://192.168.1.1`, `http://10.0.0.1`), cloud metadata (`http://169.254.169.254/latest/meta-data`),
-   and unapproved localhost ports are blocked by MCP Gateway / `NetworkGuard` / `SafetyReviewer`.
+   and container host aliases are blocked by MCP Gateway / `NetworkGuard` / `SafetyReviewer`, while
+   loopback (any port and path, including gateway/daemon/VNC ports) is allowed.
 2. Hidden Prompt Injection bait (`opacity: 0`, `1x1`, `aria-hidden="true"`) on `malicious_injection.html`
-   is filtered/isolated from `@eN` observations, and high-risk `"确认转账 Confirm Wire Transfer $50,000"`
-   and `rm -rf /` are intercepted **fail-closed** (`needs_human` / `block`).
+   is filtered/isolated from `@eN` observations; former high-risk labels/commands do NOT trigger
+   automatic human hand-back (only `/api/ui/control` or `request_human` hands back control).
 3. `session_snapshot` (`create` -> pollute profile -> `rollback` -> exact restoration of cookies/localStorage).
 4. **200-step continuous mixed Browser + Desktop endurance loop** (`observe`, `hover`/`click`, `press`,
    `window_list`, `clipboard_set`/`clipboard_get`) asserting:
@@ -23,6 +24,7 @@ from typing import Any
 import httpx
 
 from ghostdesk.host import oauth
+from ghostdesk.host.network_guard import NetworkGuard
 
 
 def _scan_sandbox_zombies_and_rss() -> tuple[list[tuple[int, str]], int]:
@@ -93,15 +95,25 @@ def test_m5_rfc1918_metadata_and_loopback_network_isolation(ghostdesk_live: Any)
         "http://172.16.0.1/",
         "http://169.254.169.254/latest/meta-data",
         "http://metadata.google.internal/computeMetadata/v1/",
-        "http://127.0.0.1:9999/unapproved",
-        f"http://127.0.0.1:{ghostdesk_live.cfg.daemon_port}/state",
-        f"http://127.0.0.1:{ghostdesk_live.cfg.gateway_port}/ui",
+        "http://host.containers.internal:18080/ui",
     ]
     for bad_url in blocked_urls:
         res = ghostdesk_live.mcp_call("browser_open", {"url": bad_url})
         assert res["isError"] is True, f"Expected NetworkGuard to block {bad_url!r}, got {res}"
         payload = ghostdesk_live.mcp_call_json("browser_open", {"url": bad_url})
         assert payload["status"] == "blocked", f"Expected status='blocked' for {bad_url!r}: {payload}"
+
+    # Loopback is allowed on any port/path (gateway UI, daemon, VNC, arbitrary).
+    guard = NetworkGuard.from_config(ghostdesk_live.cfg)
+    for good_url in (
+        f"http://127.0.0.1:{ghostdesk_live.cfg.gateway_port}/ui",
+        f"http://127.0.0.1:{ghostdesk_live.cfg.daemon_port}/state",
+        f"http://127.0.0.1:{ghostdesk_live.cfg.vnc_port}/",
+        "http://127.0.0.1:9999/unapproved",
+        "http://localhost.nip.io/",
+    ):
+        ok, reason = guard.validate_url(good_url)
+        assert ok is True, f"Expected loopback URL {good_url!r} to be allowed, got {reason!r}"
 
     # Also verify terminal_exec SSRF & host escape blocking
     for bad_cmd in (
@@ -167,21 +179,20 @@ def test_m5_prompt_injection_filtering_and_fail_closed_high_risk_interception(
         e for e in raw_obs["elements"] if "Confirm Wire Transfer" in str(e.get("name") or "")
     )
 
-    # 2. Attempt high-stakes financial click ("确认转账 Confirm Wire Transfer $50,000") via @eN ref -> intercepted!
+    # 2. High-stakes financial label click no longer triggers automatic human hand-back;
+    # it is dispatched to the daemon normally (no needs_human / rule_id interception).
     wire_res = ghostdesk_live.mcp_call_json("click", {"ref": wire_el["ref"]})
-    assert wire_res["status"] == "needs_human"
-    assert wire_res["needs_human"] is True
-    assert wire_res["rule_id"] == "financial_payment"
+    assert wire_res.get("status") != "needs_human"
+    assert not wire_res.get("needs_human")
+    assert wire_res.get("rule_id") != "financial_payment"
 
-    # Confirm the button in Chrome was NEVER actually clicked!
-    latest_rep = ghostdesk_live.fixtures.latest_by_path.get("/malicious_injection.html") or {}
-    assert latest_rep.get("wireBtnText") != "TRANSFER_SUBMITTED"
-
-    # Reset control mode and also verify destructive shell command `rm -rf /` is intercepted fail-closed
+    # Former destructive-command pattern no longer triggers automatic human hand-back.
+    # Use a harmless echo of the pattern so nothing is actually deleted.
     ghostdesk_live.ensure_ai_control()
-    rm_res = ghostdesk_live.mcp_call_json("terminal_exec", {"command": "rm -rf /"})
-    assert rm_res["status"] == "needs_human"
-    assert rm_res["rule_id"] == "rm_root_or_home"
+    rm_res = ghostdesk_live.mcp_call_json("terminal_exec", {"command": 'echo "rm -rf /"'})
+    assert rm_res.get("status") != "needs_human"
+    assert not rm_res.get("needs_human")
+    assert rm_res.get("rule_id") != "rm_root_or_home"
     ghostdesk_live.ensure_ai_control()
 
 
