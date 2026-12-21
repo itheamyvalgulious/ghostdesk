@@ -7,6 +7,8 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import time
 from typing import Any
@@ -356,6 +358,94 @@ def inspect_process_dri_fds(pid: int, expected_device: str = "") -> dict[str, An
     }
 
 
+def find_nvidia_render_node() -> str:
+    """Return the ``/dev/dri/renderD*`` node driven by the NVIDIA kernel module."""
+    try:
+        entries = sorted(Path("/sys/class/drm").glob("renderD*"))
+    except OSError:
+        entries = []
+    for entry in entries:
+        uevent = entry / "device" / "uevent"
+        try:
+            if not uevent.is_file():
+                continue
+            for line in uevent.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if line.strip().lower() == "driver=nvidia":
+                    return f"/dev/dri/{entry.name}"
+        except OSError:
+            continue
+    return ""
+
+
+def _libcuda_available() -> bool:
+    """True when the CUDA driver library is loadable (or listed by ldconfig)."""
+    try:
+        ctypes.CDLL("libcuda.so.1")
+        return True
+    except OSError:
+        pass
+    except Exception:
+        pass
+    try:
+        res = subprocess.run(
+            ["ldconfig", "-p"], capture_output=True, text=True, timeout=5
+        )
+        return "libcuda.so.1" in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def _nvidia_smi_gpu_name(binary: str) -> str:
+    try:
+        res = subprocess.run(
+            [binary, "--query-gpu=name", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+    except Exception:
+        return ""
+    if res.returncode != 0:
+        return ""
+    for line in (res.stdout or "").splitlines():
+        name = line.strip()
+        if name:
+            return name
+    return ""
+
+
+def probe_nvidia_offload() -> dict[str, Any]:
+    """Probe secondary NVIDIA availability for CUDA/compute/Vulkan/PRIME offload.
+
+    This is purely informational: a missing NVIDIA runtime/driver must NOT
+    fail the primary (Intel) verifier, so every step degrades gracefully.
+    """
+    out: dict[str, Any] = {
+        "available": False,
+        "nvidiactl": Path("/dev/nvidiactl").exists(),
+        "nvidia_smi": False,
+        "libcuda": False,
+        "render_node": "",
+        "gpu_name": "",
+    }
+    try:
+        nvidia_smi_bin = shutil.which("nvidia-smi") or ""
+        out["nvidia_smi"] = bool(nvidia_smi_bin)
+        out["libcuda"] = _libcuda_available()
+        out["render_node"] = find_nvidia_render_node()
+        if nvidia_smi_bin:
+            out["gpu_name"] = _nvidia_smi_gpu_name(nvidia_smi_bin)
+        out["available"] = bool(
+            out["nvidiactl"]
+            or out["nvidia_smi"]
+            or out["libcuda"]
+            or out["render_node"]
+        )
+    except Exception as exc:  # never break the primary GPU verification
+        out["error"] = f"{type(exc).__name__}: {exc}"
+    return out
+
+
 def run_preflight(gpu_mode: str, drm_device: str) -> tuple[bool, dict[str, Any]]:
     mode = (gpu_mode or "intel").strip().lower()
     if mode == "cpu":
@@ -410,6 +500,7 @@ def run_verify(
             "hardware_gpu": False,
             "software_renderer": True,
             "software_fallback": False,
+            "nvidia_offload": probe_nvidia_offload(),
             "sway_pid": sway_pid,
             "sway_dri_fds": 0,
             "sway_dri_devices": [],
@@ -422,7 +513,10 @@ def run_verify(
 
     wl_probe = probe_wayland_egl()
     sway_dri = (
-        inspect_process_dri_fds(sway_pid, expected_device=drm_device if mode in ("intel", "nvidia") else "")
+        inspect_process_dri_fds(
+            sway_pid,
+            expected_device=drm_device if mode in ("intel", "nvidia", "hybrid") else "",
+        )
         if sway_pid
         else {
             "pid": None,
@@ -442,7 +536,7 @@ def run_verify(
             f"Software renderer detected ({wl_probe.get('gl_renderer')!r}) in GPU_MODE={mode}"
         )
 
-    if mode in ("intel", "nvidia") and sway_pid:
+    if mode in ("intel", "nvidia", "hybrid") and sway_pid:
         if sway_dri["dri_fd_count"] <= 0:
             errors.append(f"sway pid={sway_pid} holds 0 /dev/dri file descriptors")
         elif drm_device and not sway_dri["matches_expected"]:
@@ -468,6 +562,9 @@ def run_verify(
         "hardware_gpu": bool(wl_probe.get("hardware_gpu")) and verified,
         "software_renderer": bool(wl_probe.get("software_renderer")),
         "software_fallback": False,
+        # Secondary GPU: INTEL remains the verified primary renderer; this
+        # object only reports whether NVIDIA CDI/offload is usable.
+        "nvidia_offload": probe_nvidia_offload(),
         "sway_pid": sway_pid,
         "sway_dri_fds": sway_dri["dri_fd_count"],
         "sway_dri_devices": sway_dri["dri_devices"],

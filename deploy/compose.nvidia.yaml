@@ -1,10 +1,22 @@
-# Linux NVIDIA dGPU overlay (CDI / nvidia-container-toolkit + /dev/dri/renderD129)
+# Linux NVIDIA dGPU overlay (NVIDIA CDI + /dev/dri/renderD129)
+#
+# Device attachment uses CDI syntax (`nvidia.com/gpu=all`) instead of the
+# legacy `deploy.resources.reservations.devices: driver: nvidia` block. The
+# legacy form needs Docker's deprecated `nvidia` runtime/driver entry (no
+# longer present on Docker 29.8) and is not supported by Podman 4.9, while
+# CDI works on both. Prepare the host once with nvidia-container-toolkit:
+#   sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+#   nvidia-ctk cdi list            # expect nvidia.com/gpu=0 (and =all)
+# On Podman < 5 also run deploy/nvidia-cdi-podman-fix once (downgrades CDI
+# 0.7.0 specs from nvidia-ctk >= 1.17 to the 0.5.0 form Podman 4.9 can read).
+#
 # Usage:
 #   docker compose -f deploy/compose.yaml -f deploy/compose.nvidia.yaml up -d
 
 services:
   ghostdesk:
     devices:
+      - "nvidia.com/gpu=all"
       - "/dev/dri/renderD129:/dev/dri/renderD129"
     group_add:
       - "video"
@@ -16,10 +28,3 @@ services:
       WLR_RENDER_DRM_DEVICE: "/dev/dri/renderD129"
       NVIDIA_VISIBLE_DEVICES: "all"
       NVIDIA_DRIVER_CAPABILITIES: "graphics,utility,video,compute"
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities: [gpu, graphics, utility, video]

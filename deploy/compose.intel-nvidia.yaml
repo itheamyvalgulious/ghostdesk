@@ -1,0 +1,48 @@
+# Linux dual-GPU overlay: Intel iGPU renders the desktop (Sway/Mesa/iHD),
+# NVIDIA dGPU is attached via CDI for CUDA / compute / Vulkan / PRIME offload.
+#
+# Why this exists: on a hybrid laptop/desktop the correct default is NOT to
+# render the desktop on the dGPU (extra VRAM, extra power, PRIME sync copies)
+# nor to leave NVIDIA out of the container (no CUDA, no `nvidia-offload`).
+# This overlay mounts the Intel render node as the primary renderer and
+# exposes NVIDIA through CDI at the same time.
+#
+# NVIDIA user space comes from CDI, so it always matches the host kernel
+# driver (no nvidia-driver-* packages are baked into the image). Prepare the
+# host once with nvidia-container-toolkit:
+#   sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+#   nvidia-ctk cdi list            # expect nvidia.com/gpu=0 (and =all)
+# On Podman < 5 also run deploy/nvidia-cdi-podman-fix once.
+#
+# Rendering stays on Intel even though NVIDIA's glvnd 10_nvidia.json has a
+# higher priority than Mesa's 50_mesa.json: the two __*_VENDOR_* variables
+# below (and the same pinning in image/entrypoint.sh) force Mesa as the
+# default EGL/GLX vendor. Any single app can still use the dGPU via
+#   nvidia-offload <cmd>        (installed at /usr/local/bin/nvidia-offload)
+#   or `vulkaninfo`, `nvidia-smi`, CUDA directly.
+#
+# Usage:
+#   docker compose -f deploy/compose.yaml -f deploy/compose.intel-nvidia.yaml up -d
+
+services:
+  ghostdesk:
+    devices:
+      - "/dev/dri/renderD128:/dev/dri/renderD128"
+      - "nvidia.com/gpu=all"
+    group_add:
+      - "video"
+      - "render"
+    environment:
+      GPU_MODE: "hybrid"
+      WLR_BACKENDS: "headless"
+      WLR_RENDERER: "gles2"
+      # Intel iGPU drives the headless Sway output.
+      WLR_RENDER_DRM_DEVICE: "/dev/dri/renderD128"
+      # Intel VA-API media driver (hardware decode/encode).
+      LIBVA_DRIVER_NAME: "iHD"
+      # NVIDIA CDI visibility for compute/Vulkan/PRIME offload.
+      NVIDIA_VISIBLE_DEVICES: "all"
+      NVIDIA_DRIVER_CAPABILITIES: "all"
+      # Pin DEFAULT GL/EGL/GLX to Mesa so NVIDIA cannot hijack Sway/Chrome.
+      __EGL_VENDOR_LIBRARY_FILENAMES: "/usr/share/glvnd/egl_vendor.d/50_mesa.json"
+      __GLX_VENDOR_LIBRARY_NAME: "mesa"

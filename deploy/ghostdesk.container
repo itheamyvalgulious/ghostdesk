@@ -64,17 +64,42 @@ PodmanArgs=--cpus=4 --memory=6g --userns=keep-id --group-add=keep-groups
 Volume=%h/.local/share/ghostdesk/workspace:/workspace
 Volume=%h/.local/share/ghostdesk/profiles/default:/profiles
 
-# Default GPU_MODE=intel: passthrough Intel UHD 630 render node (zero GTX 1650 VRAM footprint)
-# For NVIDIA mode instead, comment renderD128 and uncomment:
-#   AddDevice=nvidia.com/gpu=all
-#   AddDevice=/dev/dri/renderD129
+# Dual-GPU (Intel iGPU renders + NVIDIA dGPU offload) — default setup.
+#
+# Rendering defaults to Intel (Mesa/iHD) so the desktop stays off the dGPU
+# VRAM; NVIDIA user space is injected at container start through CDI, which
+# always matches the host kernel driver (no nvidia-driver-* packages are
+# baked into the image). Prepare the host once with nvidia-container-toolkit:
+#   sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+#   nvidia-ctk cdi list          # expect nvidia.com/gpu=0 (and =all)
+# and on Podman < 5 run deploy/nvidia-cdi-podman-fix once (CDI 0.7 -> 0.5).
+# Without a CDI spec, drop the `AddDevice=nvidia.com/gpu=all` line below and
+# the NVIDIA_*/__*_VENDOR_* environment lines: Intel-only rendering still works.
+#
+# Any single GUI/Vulkan/GL/CUDA app can then use the dGPU on demand via the
+# baked helper: `nvidia-offload <cmd>` (/usr/local/bin/nvidia-offload).
+#
+# Intel-only alternative: comment out AddDevice=nvidia.com/gpu=all and the
+# NVIDIA_* / __*_VENDOR_* lines (GPU_MODE=intel stays as is).
 AddDevice=/dev/dri/renderD128
+AddDevice=nvidia.com/gpu=all
 
 Environment=GPU_MODE=intel
 Environment=WLR_BACKENDS=headless
 Environment=WLR_RENDERER=gles2
 Environment=WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128
 Environment=WLR_LIBINPUT_NO_DEVICES=1
+# Intel VA-API media driver (hardware decode/encode) and the glvnd pin that
+# keeps DEFAULT GL/EGL/GLX on Mesa: NVIDIA CDI injects
+# /usr/share/glvnd/egl_vendor.d/10_nvidia.json, whose glvnd priority is higher
+# than Mesa's 50_mesa.json, so without these two lines Sway/Chrome would start
+# rendering on the dGPU.
+Environment=LIBVA_DRIVER_NAME=iHD
+Environment=__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json
+Environment=__GLX_VENDOR_LIBRARY_NAME=mesa
+# NVIDIA CDI visibility for CUDA/compute/Vulkan/PRIME offload.
+Environment=NVIDIA_VISIBLE_DEVICES=all
+Environment=NVIDIA_DRIVER_CAPABILITIES=all
 Environment=XDG_RUNTIME_DIR=/run/xdg
 Environment=LANG=zh_CN.UTF-8
 Environment=TZ=Asia/Shanghai

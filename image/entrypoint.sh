@@ -207,6 +207,57 @@ _ghostdesk_pin_vulkan_icds() {
   fi
 }
 
+# Dynamic DRM render-node discovery (dual-GPU hosts): kernel render nodes
+# are not guaranteed to keep renderD128=Intel / renderD129=NVIDIA across
+# reboots or extra GPUs, so when the caller did not pin
+# WLR_RENDER_DRM_DEVICE explicitly, resolve it from sysfs by kernel
+# driver name. Usage: _ghostdesk_find_drm_render '<driver regex>' <fallback>
+# e.g. _ghostdesk_find_drm_render 'i915|xe' /dev/dri/renderD128
+#      _ghostdesk_find_drm_render 'nvidia' /dev/dri/renderD129
+# No sysfs entry (or unreadable uevent) -> print the fallback unchanged.
+_ghostdesk_find_drm_render() {
+  local _driver_regex="$1" _fallback="$2" _uevent _driver _name
+  for _uevent in /sys/class/drm/renderD*/device/uevent; do
+    [ -r "${_uevent}" ] || continue
+    _driver="$(sed -n 's/^DRIVER=//p' "${_uevent}" 2>/dev/null | head -n 1)"
+    [ -n "${_driver}" ] || continue
+    if [[ "${_driver}" =~ ^(${_driver_regex})$ ]]; then
+      _name="${_uevent#/sys/class/drm/}"
+      _name="${_name%%/device/*}"
+      printf '/dev/dri/%s\n' "${_name}"
+      return 0
+    fi
+  done
+  printf '%s\n' "${_fallback}"
+  return 0
+}
+
+# NVIDIA user-space presence inside this container. With NVIDIA CDI
+# attached, the host driver stack injects /dev/nvidiactl plus
+# /usr/share/glvnd/egl_vendor.d/10_nvidia.json, whose glvnd priority is
+# HIGHER than Mesa's 50_mesa.json. Default GL/EGL rendering must stay on
+# Intel, so pin the Mesa vendor JSON whenever NVIDIA user space is
+# visible (an explicit caller override always wins).
+_ghostdesk_nvidia_userspace_present() {
+  [ -e /dev/nvidiactl ] && return 0
+  [ -f /usr/share/glvnd/egl_vendor.d/10_nvidia.json ] && return 0
+  return 1
+}
+
+# Pin default GL/EGL/GLX to Intel (Mesa) so CDI-injected NVIDIA libraries
+# cannot hijack Sway/Chrome rendering. Only effective when NVIDIA user
+# space is actually present; explicit env overrides are preserved.
+_ghostdesk_pin_mesa_gl() {
+  if _ghostdesk_nvidia_userspace_present; then
+    # Only pin the vendor JSON when Mesa actually ships it (libegl-mesa0);
+    # pointing glvnd at a missing file would break EGL initialization.
+    if [ -f /usr/share/glvnd/egl_vendor.d/50_mesa.json ]; then
+      export __EGL_VENDOR_LIBRARY_FILENAMES="${__EGL_VENDOR_LIBRARY_FILENAMES:-/usr/share/glvnd/egl_vendor.d/50_mesa.json}"
+    fi
+    export __GLX_VENDOR_LIBRARY_NAME="${__GLX_VENDOR_LIBRARY_NAME:-mesa}"
+  fi
+}
+
 _ghostdesk_reject_software_overrides() {
   if [ "${WLR_RENDERER:-}" = "pixman" ]; then
     echo "[ghostdesk-entrypoint] FATAL: WLR_RENDERER=pixman is incompatible with GPU_MODE=${GPU_MODE} (no software fallback); set GPU_MODE=cpu explicitly to force software rendering" >&2
@@ -221,13 +272,24 @@ _ghostdesk_reject_software_overrides() {
 }
 
 case "${GPU_MODE}" in
-  intel)
+  intel|hybrid)
     unset LIBGL_ALWAYS_SOFTWARE || true
     _ghostdesk_reject_software_overrides
     export WLR_RENDERER="${WLR_RENDERER:-gles2}"
-    export WLR_RENDER_DRM_DEVICE="${WLR_RENDER_DRM_DEVICE:-/dev/dri/renderD128}"
+    if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
+      WLR_RENDER_DRM_DEVICE="$(_ghostdesk_find_drm_render 'i915|xe' /dev/dri/renderD128)"
+      export WLR_RENDER_DRM_DEVICE
+      echo "[ghostdesk-entrypoint] GPU_MODE=${GPU_MODE}: discovered Intel render node ${WLR_RENDER_DRM_DEVICE}" >&2
+    fi
+    # Intel VA-API media driver (iHD) for hardware video decode/encode.
+    export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-iHD}"
+    # Dual-GPU: NVIDIA CDI may be attached alongside Intel. Keep default
+    # GL/EGL on Intel/Mesa (see _ghostdesk_pin_mesa_gl) so Sway and Chrome
+    # keep rendering on the iGPU while CUDA/Vulkan/PRIME offload stays
+    # reachable through /usr/local/bin/nvidia-offload.
+    _ghostdesk_pin_mesa_gl
     if [ ! -c "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -r "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -w "${WLR_RENDER_DRM_DEVICE}" ]; then
-      echo "[ghostdesk-entrypoint] FATAL: GPU_MODE=intel requires accessible DRM render device '${WLR_RENDER_DRM_DEVICE}' (refusing software fallback)." >&2
+      echo "[ghostdesk-entrypoint] FATAL: GPU_MODE=${GPU_MODE} requires accessible DRM render device '${WLR_RENDER_DRM_DEVICE}' (refusing software fallback)." >&2
       echo "[ghostdesk-entrypoint] Diagnostic: id=$(id) dri=$(ls -la /dev/dri 2>&1 || true)" >&2
       echo "[ghostdesk-entrypoint] Fix: pass --device /dev/dri/renderD128 and --group-add=keep-groups, or explicitly set GPU_MODE=cpu" >&2
       exit 1
@@ -236,7 +298,9 @@ case "${GPU_MODE}" in
       /usr/share/vulkan/icd.d/intel_icd.*.json \
       /usr/share/vulkan/icd.d/intel_icd.json \
       /usr/share/vulkan/icd.d/intel_hasvk_icd.*.json \
-      /usr/share/vulkan/icd.d/intel_hasvk_icd.json
+      /usr/share/vulkan/icd.d/intel_hasvk_icd.json \
+      /etc/vulkan/icd.d/nvidia_icd*.json \
+      /usr/share/vulkan/icd.d/nvidia_icd*.json
     if [ -x "${_GPU_PROBE_PY}" ] && [ "${GHOSTDESK_SKIP_GPU_PROBE:-0}" != "1" ]; then
       if ! _preflight_out="$("${_GPU_PROBE_PY}" -m ghostdesk.sandbox.gpu_probe --stage preflight --gpu-mode "${GPU_MODE}" --drm-device "${WLR_RENDER_DRM_DEVICE}" 2>&1)"; then
         echo "[ghostdesk-entrypoint] FATAL: Intel GPU preflight probe failed (refusing software fallback): ${_preflight_out}" >&2
@@ -248,7 +312,10 @@ case "${GPU_MODE}" in
     unset LIBGL_ALWAYS_SOFTWARE || true
     _ghostdesk_reject_software_overrides
     export WLR_RENDERER="${WLR_RENDERER:-gles2}"
-    export WLR_RENDER_DRM_DEVICE="${WLR_RENDER_DRM_DEVICE:-/dev/dri/renderD129}"
+    if [ -z "${WLR_RENDER_DRM_DEVICE:-}" ]; then
+      WLR_RENDER_DRM_DEVICE="$(_ghostdesk_find_drm_render 'nvidia' /dev/dri/renderD129)"
+      export WLR_RENDER_DRM_DEVICE
+    fi
     if [ ! -c "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -r "${WLR_RENDER_DRM_DEVICE}" ] || [ ! -w "${WLR_RENDER_DRM_DEVICE}" ]; then
       echo "[ghostdesk-entrypoint] FATAL: GPU_MODE=nvidia requires accessible DRM render device '${WLR_RENDER_DRM_DEVICE}' (refusing software fallback)." >&2
       echo "[ghostdesk-entrypoint] Diagnostic: id=$(id) dri=$(ls -la /dev/dri 2>&1 || true)" >&2
@@ -282,7 +349,7 @@ case "${GPU_MODE}" in
     export LIBGL_ALWAYS_SOFTWARE=1
     ;;
   *)
-    echo "[ghostdesk-entrypoint] ERROR: Unsupported GPU_MODE='${GPU_MODE}' (expected intel|nvidia|wsl2|cpu)" >&2
+    echo "[ghostdesk-entrypoint] ERROR: Unsupported GPU_MODE='${GPU_MODE}' (expected intel|hybrid|nvidia|wsl2|cpu)" >&2
     exit 1
     ;;
 esac
@@ -795,10 +862,13 @@ rm -f "${XDG_RUNTIME_DIR}"/wayland-* "${XDG_RUNTIME_DIR}"/sway-ipc.*.sock 2>/dev
 
 # sway 通过扫描 /proc/modules 判断专有 NVIDIA 驱动并直接退出。容器与宿主共享内核，
 # 只要宿主加载了 nvidia 模块就会误判，即使实际渲染设备是 Intel (i915) / Mesa。
-# 非 nvidia 模式下显式传入官方逃生参数 --unsupported-gpu，保留误判告警但不阻断启动。
+# 非 nvidia（主渲染）模式下显式传入官方逃生参数 --unsupported-gpu，保留误判告警但不阻断启动。
+# Dual-GPU（GPU_MODE=intel/hybrid + NVIDIA CDI）下 /dev/nvidiactl 也可能存在而模块
+# 表尚未出现在 /proc/modules 里，所以两处都检查。
 SWAY_EXTRA_ARGS=()
-if [ "${GPU_MODE}" != "nvidia" ] && grep -qE '^nvidia ' /proc/modules 2>/dev/null; then
-  echo "[ghostdesk-entrypoint] host proprietary nvidia module detected but GPU_MODE=${GPU_MODE};" \
+if [ "${GPU_MODE}" != "nvidia" ] \
+  && { grep -qE '^nvidia ' /proc/modules 2>/dev/null || [ -e /dev/nvidiactl ]; }; then
+  echo "[ghostdesk-entrypoint] host proprietary nvidia module/device detected but GPU_MODE=${GPU_MODE};" \
     "passing --unsupported-gpu to sway (requested_renderer=${WLR_RENDERER}, requested_drm_device=${WLR_RENDER_DRM_DEVICE:-none})" >&2
   SWAY_EXTRA_ARGS+=("--unsupported-gpu")
 fi

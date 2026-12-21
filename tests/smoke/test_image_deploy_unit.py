@@ -68,7 +68,7 @@ from pathlib import Path
 import pytest
 
 from ghostdesk.host import container
-from ghostdesk.host.config import GhostDeskConfig, load_config
+from ghostdesk.host.config import GhostDeskConfig, SandboxEnvConfig, load_config
 from ghostdesk.host.container import (
     CONTAINER_STOP_TIMEOUT_S,
     ComposeDriver,
@@ -111,14 +111,45 @@ def _clean_ghostdesk_env(monkeypatch: pytest.MonkeyPatch) -> None:
             monkeypatch.delenv(key, raising=False)
 
 
+def _materialize_default_env(cfg: GhostDeskConfig) -> GhostDeskConfig:
+    """Add a plain, deletable sandbox env named ``default`` and make it the default env.
+
+    ``default`` is no longer fabricated by ``GhostDeskConfig.__post_init__``
+    (the built-in protected env is ``desktop10``). These deploy-rendering tests
+    render the env literally named ``default`` against the config's global
+    workspace/ports, so the fixture creates it explicitly as an ordinary
+    (deletable) sandbox env.
+    """
+    if "default" not in cfg.envs:
+        cfg.envs["default"] = SandboxEnvConfig(
+            name="default",
+            enabled=True,
+            profile=cfg.default_profile,
+            workspace_dir=cfg.workspace_dir,
+            daemon_host=cfg.daemon_host,
+            daemon_port=cfg.daemon_port,
+            daemon_token=cfg.daemon_token,
+            vnc_host=cfg.vnc_host,
+            vnc_port=cfg.vnc_port,
+            gpu_mode=cfg.gpu_mode,
+            resolution=cfg.resolution,
+            lang=cfg.lang,
+            tz=cfg.tz,
+        )
+    cfg.default_env = "default"
+    return cfg
+
+
 def _cfg(tmp_path: Path, *, restore: bool = False, name: str = "state") -> GhostDeskConfig:
-    cfg = GhostDeskConfig(
-        state_dir=tmp_path / name,
-        workspace_dir=tmp_path / name / "workspace",
-        profiles_dir=tmp_path / name / "profiles",
-        daemon_token="test-token",
-        reviewer_enabled=True,
-        block_private_networks=True,
+    cfg = _materialize_default_env(
+        GhostDeskConfig(
+            state_dir=tmp_path / name,
+            workspace_dir=tmp_path / name / "workspace",
+            profiles_dir=tmp_path / name / "profiles",
+            daemon_token="test-token",
+            reviewer_enabled=True,
+            block_private_networks=True,
+        )
     )
     cfg.chrome_restore_on_startup = restore
     return cfg
