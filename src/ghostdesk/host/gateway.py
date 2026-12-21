@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from contextlib import asynccontextmanager
 import html
+import math
 from pathlib import Path
-from typing import Any
+import re
+import threading
+import time
+from typing import Any, Callable
 
 from fastapi import FastAPI, Request, WebSocket
 from fastapi.responses import JSONResponse
@@ -27,6 +32,7 @@ from .mcp_tools import (
     handle_jsonrpc_message,
 )
 from .reviewer import SafetyReviewer
+from .routes_files import router as files_router
 from .routes_mcp import router as mcp_router
 from .routes_oauth import router as oauth_router
 from .routes_ui_api import router as ui_api_router
@@ -39,18 +45,150 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 _resolved_within = resolved_within
 _scrub_error_text = _scrub_token_text
 
+# Peers allowed to assert `X-Forwarded-*`. Tailscale Funnel / Cloudflare Tunnel
+# terminate TLS on the local machine, so the immediate peer is loopback; any
+# remote peer sending forwarding headers is spoofing and is ignored.
+LOOPBACK_PEER_HOSTS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient"})
+FORWARDED_HOST_RE = re.compile(r"^[A-Za-z0-9._\-:\[\]]+$")
+
+# Per-bucket `(max_events, window_seconds)` defaults for the in-memory limiter.
+DEFAULT_RATE_LIMITS: dict[str, tuple[int, float]] = {
+    "oauth_token": (30, 60.0),
+    "oauth_token_failed": (10, 60.0),
+    "oauth_authorize": (30, 60.0),
+    "ui_bootstrap": (20, 60.0),
+}
+
+
+class RateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter.
+
+    State lives on `app.state.rate_limiter` (one instance per gateway app) so
+    tests can `reset()` it or swap in a deterministic clock. Keys are arbitrary
+    strings (`"<bucket>:<client ip>"`); `check()` returns
+    `(allowed, retry_after_seconds)` and records the hit only when allowed.
+    """
+
+    __slots__ = ("_lock", "_events", "_clock", "_max_keys")
+
+    def __init__(self, clock: Callable[[], float] | None = None, max_keys: int = 4096) -> None:
+        self._lock = threading.Lock()
+        self._events: dict[str, deque[float]] = {}
+        self._clock = clock or time.monotonic
+        self._max_keys = max(16, int(max_keys))
+
+    def check(self, key: str, limit: int, window_s: float = 60.0) -> tuple[bool, float]:
+        """Record a hit for `key`; `(False, retry_after_s)` when the window is full."""
+        if limit <= 0 or window_s <= 0:  # limiter disabled for this bucket
+            return True, 0.0
+        now = self._clock()
+        with self._lock:
+            self._sweep_locked(now)
+            events = self._events.setdefault(str(key), deque())
+            cutoff = now - window_s
+            while events and events[0] <= cutoff:
+                events.popleft()
+            if len(events) >= limit:
+                return False, max(0.0, events[0] + window_s - now)
+            events.append(now)
+            return True, 0.0
+
+    def reset(self, prefix: str | None = None) -> None:
+        """Forget every key (or every key starting with `prefix`)."""
+        with self._lock:
+            if prefix is None:
+                self._events.clear()
+                return
+            for key in [k for k in self._events if k.startswith(prefix)]:
+                self._events.pop(key, None)
+
+    def _sweep_locked(self, now: float) -> None:
+        """Bound memory: drop keys whose events are all older than an hour."""
+        if len(self._events) < self._max_keys:
+            return
+        stale_before = now - 3600.0
+        for key, events in list(self._events.items()):
+            while events and events[0] <= stale_before:
+                events.popleft()
+            if not events:
+                self._events.pop(key, None)
+
+
+def rate_limited_response(retry_after_s: float) -> JSONResponse:
+    """Build an HTTP 429 response with a `Retry-After` header."""
+    retry_after = max(1, int(math.ceil(float(retry_after_s))))
+    return JSONResponse(
+        {
+            "ok": False,
+            "error": "rate_limited",
+            "error_description": f"Too many requests; retry in {retry_after}s.",
+        },
+        status_code=429,
+        headers={"Retry-After": str(retry_after), "Cache-Control": "no-store"},
+    )
+
+
+def _rate_limit_config(app: FastAPI) -> dict[str, tuple[int, float]]:
+    overrides = getattr(app.state, "rate_limits", None)
+    if isinstance(overrides, dict) and overrides:
+        return {**DEFAULT_RATE_LIMITS, **overrides}
+    return DEFAULT_RATE_LIMITS
+
+
+def enforce_rate_limit(request: Request, bucket: str) -> JSONResponse | None:
+    """Consume one hit for `bucket`; return an HTTP 429 response when exhausted."""
+    limiter = getattr(request.app.state, "rate_limiter", None)
+    if not isinstance(limiter, RateLimiter):
+        return None
+    limit, window_s = _rate_limit_config(request.app).get(bucket, (60, 60.0))
+    allowed, retry_after = limiter.check(f"{bucket}:{_client_ip(request)}", limit, window_s)
+    return None if allowed else rate_limited_response(retry_after)
+
+
+def _peer_host(request: Request) -> str:
+    client = getattr(request, "client", None)
+    return str(getattr(client, "host", "") or "").strip().lower()
+
+
+def _trusts_forwarded_headers(request: Request) -> bool:
+    """True only for loopback peers (plus `testclient`), i.e. real TLS terminators."""
+    host = _peer_host(request)
+    if not host:
+        return False
+    return host in LOOPBACK_PEER_HOSTS or host.startswith("127.")
+
+
+def _client_ip(request: Request) -> str:
+    """Client identity for rate limiting; forwarding headers only from loopback peers."""
+    if _trusts_forwarded_headers(request):
+        forwarded_for = request.headers.get("x-forwarded-for") or ""
+        for part in forwarded_for.split(","):
+            candidate = part.strip()
+            if candidate:
+                return candidate
+    return _peer_host(request) or "unknown"
+
 
 def _origin(request: Request) -> str:
     """Resolve public origin respecting `X-Forwarded-Proto` / `X-Forwarded-Host` (Cloudflare Tunnel / Tailscale Funnel)."""
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip()
-    host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
-    scheme = proto or request.url.scheme
-    return f"{scheme}://{host or request.url.netloc}"
+    scheme = (request.url.scheme or "http").lower()
+    host = request.url.netloc
+    if _trusts_forwarded_headers(request):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        forwarded_host = (request.headers.get("x-forwarded-host") or "").split(",")[0].strip()
+        if proto in ("http", "https"):
+            scheme = proto
+        if forwarded_host and FORWARDED_HOST_RE.fullmatch(forwarded_host):
+            host = forwarded_host
+    return f"{scheme}://{host}"
 
 
 def _is_https(request: Request) -> bool:
-    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
-    return (proto or request.url.scheme.lower()) == "https"
+    if _trusts_forwarded_headers(request):
+        proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+        if proto in ("http", "https"):
+            return proto == "https"
+    return (request.url.scheme or "").lower() == "https"
 
 
 def _extract_bearer(request: Request) -> str:
@@ -207,9 +345,15 @@ async def _reload_cfg_or_false(app: FastAPI) -> bool:
 
 def _get_reviewer(app: FastAPI, env_name: str) -> SafetyReviewer:
     revs: dict[str, SafetyReviewer] = app.state.reviewers
-    if env_name not in revs:
-        revs[env_name] = SafetyReviewer(app.state.cfg)
-    return revs[env_name]
+    # Global clients resolve their token env to `""`; fall back to the
+    # configured default env (then the literal "default") instead of keying
+    # a reviewer on an empty name.
+    key = str(env_name or "").strip() or str(
+        getattr(app.state.cfg, "default_env", "") or ""
+    ) or "default"
+    if key not in revs:
+        revs[key] = SafetyReviewer(app.state.cfg)
+    return revs[key]
 
 
 def _evict_reviewer_on_env_delete(
@@ -348,10 +492,14 @@ def create_gateway_app(cfg: GhostDeskConfig | None = None) -> FastAPI:
     gateway.state.cfg = active_cfg
     gateway.state.reviewers = {}
     gateway.state.daemon_client = None
+    # One limiter per app instance (tests may `reset()` or swap it wholesale).
+    gateway.state.rate_limiter = RateLimiter()
+    gateway.state.rate_limits = dict(DEFAULT_RATE_LIMITS)
 
     gateway.include_router(oauth_router)
     gateway.include_router(mcp_router)
     gateway.include_router(ui_api_router)
+    gateway.include_router(files_router)
     return gateway
 
 
@@ -367,11 +515,13 @@ def __getattr__(name: str) -> Any:
 create_app = create_gateway_app
 
 __all__ = [
+    "DEFAULT_RATE_LIMITS",
     "PROTOCOL_VERSIONS",
     "STATIC_DIR",
     "TOOLS",
     "UI_SESSION_COOKIE",
     "VALID_RESOLUTION_PRESETS",
+    "RateLimiter",
     "SafetyReviewer",
     "_daemon_request",
     "_host_stage_file",
@@ -381,7 +531,9 @@ __all__ = [
     "create_app",
     "create_gateway_app",
     "dispatch_mcp_tool",
+    "enforce_rate_limit",
     "handle_jsonrpc_message",
     "oauth",
+    "rate_limited_response",
     "websockets",
 ]

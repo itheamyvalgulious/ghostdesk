@@ -38,7 +38,7 @@ const MODE_LABELS = {
 };
 
 const state = {
-  activeEnv: initialEnv || 'default',
+  activeEnv: initialEnv || '',
   environments: [],
   envSwitchEpoch: 0,
   rfb: null,
@@ -148,7 +148,9 @@ function wsUrl(pathname) {
  * ------------------------------------------------------------------ */
 
 function updateTabEnvMetadata(envName) {
-  state.activeEnv = envName || 'default';
+  const next = String(envName || '').trim();
+  if (!next) return;
+  state.activeEnv = next;
   syncUrlEnv(state.activeEnv);
   document.title = `GhostDesk — ${state.activeEnv}`;
   if (elExpandEnvLabel) {
@@ -198,7 +200,7 @@ function renderEnvSelector() {
   if (!elSelectEnv) return;
   const list = Array.isArray(state.environments) && state.environments.length
     ? state.environments
-    : [{ name: state.activeEnv, daemon_online: false }];
+    : (state.activeEnv ? [{ name: state.activeEnv, daemon_online: false }] : []);
 
   const seen = new Set();
   elSelectEnv.replaceChildren();
@@ -214,7 +216,10 @@ function renderEnvSelector() {
       : `${item.name} (离线)`;
     elSelectEnv.appendChild(opt);
   }
-  if (!seen.has(state.activeEnv)) {
+  if (!state.activeEnv && list.length && list[0].name) {
+    updateTabEnvMetadata(list[0].name);
+  }
+  if (state.activeEnv && !seen.has(state.activeEnv)) {
     const opt = document.createElement('option');
     opt.value = state.activeEnv;
     opt.textContent = `○ ${state.activeEnv}`;
@@ -369,7 +374,7 @@ function applyControlMode(mode, reason = '') {
 
   if (normalized === 'needs_human') {
     elNhReason.textContent =
-      reason || 'AI 请求人工协助（登录验证 / 2FA / 高危确认），已自动解除画面只读。';
+      reason || 'AI 请求人工协助，已自动解除画面只读。';
     elNhBanner.classList.remove('hidden');
   } else {
     elNhBanner.classList.add('hidden');
@@ -1384,7 +1389,7 @@ elCredForm?.addEventListener('submit', async (ev) => {
 
 async function initConsole() {
   const epoch = state.envSwitchEpoch;
-  updateTabEnvMetadata(state.activeEnv);
+  if (state.activeEnv) updateTabEnvMetadata(state.activeEnv);
   await Promise.all([loadActiveEnvState(epoch), refreshEnvs()]);
   connectVnc(epoch);
   connectEventsWs(epoch);

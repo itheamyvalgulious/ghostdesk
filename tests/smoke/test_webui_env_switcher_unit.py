@@ -116,6 +116,7 @@ def test_ui_entry_injects_meta_env_and_supports_per_tab_env_without_cookie_clobb
         assert envs_data["ok"] is True
         assert envs_data["active_env"] == "interiorpost"
         names = [e["name"] for e in envs_data["environments"]]
+        # `default_env` is listed first; no environment name is hardcoded.
         assert names == ["default", "interiorpost"]
         assert envs_data["environments"][1]["chrome_running"] is True
         assert envs_data["environments"][0]["gpu"]["verified"] is True
@@ -181,3 +182,33 @@ def test_ws_vnc_respects_per_tab_env_query_param(
     assert ("interiorpost", "/wayvnc/acquire") in daemon_calls
     assert ("interiorpost", "/wayvnc/release") in daemon_calls
     assert connect_targets == [("127.0.0.1", 5910)]
+
+
+def test_ws_vnc_closes_cleanly_when_acquire_reports_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _make_cfg(tmp_path)
+    sess_tok, _ = oauth.create_ui_session(cfg, env_name="default")
+
+    async def _fake_daemon(env: SandboxEnvConfig, method: str, path: str, json_body: Any = None, timeout: float = 65.0, client: Any = None) -> dict[str, Any]:
+        if path == "/wayvnc/acquire":
+            return {"ok": False, "error": "wayvnc_missing", "detail": "wayvnc binary not found"}
+        return {"ok": True}
+
+    connect_called: list[Any] = []
+
+    async def _fake_open_connection(*args: Any, **kwargs: Any):
+        connect_called.append((args, kwargs))
+        raise AssertionError("must not connect when acquire fails")
+
+    monkeypatch.setattr(gw_mod, "_daemon_request", _fake_daemon)
+    monkeypatch.setattr(asyncio, "open_connection", _fake_open_connection)
+
+    app = create_gateway_app(cfg)
+    with TestClient(app) as client:
+        client.cookies.set(gw_mod.UI_SESSION_COOKIE, sess_tok)
+        with pytest.raises(Exception):
+            with client.websocket_connect("/ws/vnc?env=default", subprotocols=["binary"]) as ws:
+                ws.receive_bytes()
+
+    assert connect_called == []

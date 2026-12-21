@@ -25,7 +25,6 @@
       <div id="env-switcher" class="env-pill" title="当前标签页绑定的沙箱环境（多标签互不覆盖）">
         <span id="env-dot" class="env-dot offline" title="容器状态"></span>
         <select id="select-env" class="env-select" aria-label="切换沙箱环境" title="切换当前标签页查看的容器环境">
-          <option value="default">default</option>
         </select>
         <button id="btn-env-new-tab" class="env-new-tab" type="button" title="在新标签页打开当前环境">↗</button>
       </div>
@@ -104,7 +103,7 @@
   <!-- Floating Dynamic Pill when topbar is collapsed -->
   <button id="btn-expand-bar" class="expand-pill hidden" type="button" title="展开 GhostDesk 控制栏">
     <span class="expand-dot"></span>
-    <span id="expand-env-label" class="expand-env">default</span>
+    <span id="expand-env-label" class="expand-env"></span>
     <span>· GhostDesk 控制台 ▼</span>
   </button>
 
@@ -112,7 +111,7 @@
   <div id="needs-human-banner" class="needs-human-banner hidden" role="alert">
     <div class="nh-content">
       <span class="nh-badge">需人工协助 (HITL)</span>
-      <span id="needs-human-reason" class="nh-reason">检测到登录验证或高危确认动作，已自动解除只读供您直接操作桌面。</span>
+      <span id="needs-human-reason" class="nh-reason">AI 请求人工协助，已自动解除只读供您直接操作桌面。</span>
     </div>
     <div class="nh-actions">
       <button id="btn-nh-takeover" class="btn btn-warn" type="button">确认接管处理</button>

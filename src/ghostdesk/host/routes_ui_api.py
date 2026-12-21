@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import html
+import logging
 import mimetypes
 from pathlib import Path
 import secrets
@@ -18,6 +19,7 @@ from ..text_sanitize import resolved_within
 from .mcp_format import _scrub_token_text
 
 router = APIRouter()
+logger = logging.getLogger(__name__)
 
 
 def _failure_status(res: dict[str, Any]) -> int:
@@ -50,14 +52,27 @@ def _render_ui_index(index_path: Path, env_name: str) -> str:
 
 
 def _ordered_env_names(cfg: Any) -> list[str]:
+    """Enabled env names: `default_env` and host desktops first, then alphabetical.
+
+    No environment is special-cased by literal name; ordering is derived from
+    the configured `default_env` and each env's `backend`.
+    """
     names = sorted(
         name for name, e in getattr(cfg, "envs", {}).items() if getattr(e, "enabled", True)
     )
-    default_env = str(getattr(cfg, "default_env", "default") or "default")
+    priority: list[str] = []
+    default_env = str(getattr(cfg, "default_env", "") or "").strip()
     if default_env in names:
-        names.remove(default_env)
-        names.insert(0, default_env)
-    return names
+        priority.append(default_env)
+    for name in names:
+        if name in priority:
+            continue
+        backend = str(
+            getattr(getattr(cfg, "envs", {}).get(name), "backend", "sandbox") or "sandbox"
+        ).strip().lower()
+        if backend in ("host_x11", "host_wayland"):
+            priority.append(name)
+    return priority + [n for n in names if n not in priority]
 
 
 @router.get("/ui")
@@ -70,6 +85,11 @@ async def ui_entry(request: Request) -> Response:
     index_path = _gw.STATIC_DIR / "index.html"
 
     if q_tok:
+        # One-time bootstrap tokens are secrets reachable from a public Funnel
+        # host: cap redemption attempts per client IP before consuming.
+        limited = _gw.enforce_rate_limit(request, "ui_bootstrap")
+        if limited is not None:
+            return limited
         if not await _gw._reload_cfg_or_false(request.app):
             return HTMLResponse(
                 _gw._ui_login_html("配置重载失败，请稍后重试；一次性令牌未被消费。"),
@@ -225,6 +245,7 @@ async def ws_vnc_bridge(websocket: WebSocket) -> None:
     # Wake/ref-count wayvnc on-demand in the sandbox daemon, but keep host-mapped
     # env.vnc_host/env.vnc_port when set so multi-env sessions never connect to
     # container-internal 0.0.0.0:5900.
+    acquire_error = ""
     try:
         acq = await _gw._daemon_request(
             env,
@@ -234,13 +255,37 @@ async def ws_vnc_bridge(websocket: WebSocket) -> None:
             timeout=8.0,
             client=daemon_client,
         )
-        if isinstance(acq, dict) and "_http_error" not in acq:
-            if not vnc_host:
-                vnc_host = str(acq.get("host") or "").strip()
-            if vnc_port <= 0:
-                vnc_port = int(acq.get("port") or 0)
-    except Exception:
-        pass
+        if isinstance(acq, dict):
+            if "_http_error" in acq:
+                acquire_error = str(
+                    acq.get("error") or acq.get("detail") or "VNC acquire request failed"
+                )
+            elif not acq.get("ok"):
+                acquire_error = str(
+                    acq.get("detail")
+                    or acq.get("error")
+                    or "VNC server unavailable for this environment"
+                )
+            else:
+                if not vnc_host:
+                    vnc_host = str(acq.get("host") or "").strip()
+                if vnc_port <= 0:
+                    vnc_port = int(acq.get("port") or 0)
+    except Exception as exc:
+        acquire_error = str(exc) or "VNC acquire request failed"
+
+    if acquire_error:
+        safe_reason = _scrub_token_text(acquire_error, env.daemon_token)
+        logger.warning(
+            "ws/vnc acquire failed for env %s: %s", env.name, safe_reason
+        )
+        try:
+            await websocket.close(code=1011, reason=safe_reason[:120])
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        return
 
     vnc_host = vnc_host or "127.0.0.1"
     vnc_port = vnc_port or 5900
@@ -257,7 +302,12 @@ async def ws_vnc_bridge(websocket: WebSocket) -> None:
                 last_err = exc
                 await asyncio.sleep(0.15)
         if reader is None or writer is None:
-            await websocket.close(code=1011, reason=f"wayvnc unreachable: {last_err}")
+            try:
+                await websocket.close(code=1011, reason=f"VNC unreachable: {last_err}")
+            except WebSocketDisconnect:
+                pass
+            except Exception:
+                pass
             return
 
         async def ws_to_tcp() -> None:
@@ -311,6 +361,8 @@ async def ws_vnc_bridge(websocket: WebSocket) -> None:
             pass
         try:
             await websocket.close()
+        except WebSocketDisconnect:
+            pass
         except Exception:
             pass
 
@@ -417,6 +469,10 @@ async def api_ui_envs(request: Request) -> Response:
         entry: dict[str, Any] = {
             "name": target.name,
             "profile": target.profile,
+            "backend": str(getattr(target, "backend", "sandbox") or "sandbox"),
+            "display": str(getattr(target, "display", "") or ""),
+            "wayland_display": str(getattr(target, "wayland_display", "") or ""),
+            "protected": bool(getattr(target, "protected", False)),
             "gpu_mode": target.gpu_mode,
             "resolution": target.resolution,
             "daemon_port": target.daemon_port,
