@@ -480,6 +480,10 @@ class GhostDeskConfig:
 
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 18080
+    # Direct HTTPS mode: PEM certificate chain + private key. Empty means
+    # plain HTTP behind a TLS-terminating tunnel (Tailscale/Cloudflare).
+    gateway_ssl_certfile: str = ""
+    gateway_ssl_keyfile: str = ""
 
     # Tunnel intranet penetration (`ghostdesk tunnel ...`): Tailscale Funnel
     # or Cloudflare Tunnel.
@@ -572,6 +576,8 @@ class GhostDeskConfig:
             )
 
         self.gateway_port = int(self.gateway_port)
+        self.gateway_ssl_certfile = str(self.gateway_ssl_certfile or "").strip()
+        self.gateway_ssl_keyfile = str(self.gateway_ssl_keyfile or "").strip()
         self.daemon_port = int(self.daemon_port)
         self.vnc_port = int(self.vnc_port)
         self.chrome_restore_on_startup = _parse_bool(self.chrome_restore_on_startup, False)
@@ -1255,6 +1261,8 @@ class GhostDeskConfig:
             f"project_root = {_path(self.project_root)}",
             f"gateway_host = {_q(self.gateway_host)}",
             f"gateway_port = {int(self.gateway_port)}",
+            f"gateway_ssl_certfile = {_q(self.gateway_ssl_certfile)}",
+            f"gateway_ssl_keyfile = {_q(self.gateway_ssl_keyfile)}",
             f"tunnel_mode = {_q(self.tunnel_mode)}",
             f"tunnel_hostname = {_q(self.tunnel_hostname)}",
             f"tunnel_proxy = {_q(self.tunnel_proxy)}",
@@ -1499,6 +1507,8 @@ def _load_config_and_raw(
 
     str_env_map = {
         "GHOSTDESK_GATEWAY_HOST": "gateway_host",
+        "GHOSTDESK_GATEWAY_SSL_CERTFILE": "gateway_ssl_certfile",
+        "GHOSTDESK_GATEWAY_SSL_KEYFILE": "gateway_ssl_keyfile",
         "GHOSTDESK_TUNNEL_MODE": "tunnel_mode",
         "GHOSTDESK_TUNNEL_HOSTNAME": "tunnel_hostname",
         "GHOSTDESK_TUNNEL_PROXY": "tunnel_proxy",

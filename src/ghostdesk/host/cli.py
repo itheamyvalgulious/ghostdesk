@@ -120,6 +120,51 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional TLS private key for direct HTTPS mode (requires --ssl-certfile)",
     )
 
+    # ghostdesk api-key {create,list,revoke,rotate}
+    p_key = sub.add_parser(
+        "api-key",
+        help="Manage Ed25519 HTTPS API keys (public keys live in state_dir/api_keys.json)",
+    )
+    k_sub = p_key.add_subparsers(dest="api_key_action", required=True)
+    k_create = k_sub.add_parser(
+        "create",
+        help="Generate a keypair, register the public key and write the 0600 private PEM",
+    )
+    k_create.add_argument("--label", default="", help="Human label; also the key-id prefix (default gd)")
+    k_create.add_argument(
+        "--allowed-envs",
+        default="",
+        help="Comma-separated environment allowlist (default: * = every env)",
+    )
+    k_create.add_argument(
+        "--key-out",
+        default="",
+        help="Private key PEM path (default ~/.config/ghostdesk/keys/<key_id>.pem)",
+    )
+    k_create.add_argument(
+        "--keys-dir",
+        default="",
+        help="Directory for the default private key path (overrides ~/.config/ghostdesk/keys)",
+    )
+    k_sub.add_parser("list", help="List registered API keys with their status")
+    k_revoke = k_sub.add_parser("revoke", help="Disable an API key by id (kept for audit)")
+    k_revoke.add_argument("key_id", help="Key id, e.g. gd-20260101-deadbeef")
+    k_rotate = k_sub.add_parser(
+        "rotate",
+        help="Disable a key and register a fresh one with the same envs/label",
+    )
+    k_rotate.add_argument("key_id", help="Key id to rotate")
+    k_rotate.add_argument(
+        "--key-out",
+        default="",
+        help="Private key PEM path for the NEW key (default ~/.config/ghostdesk/keys/<new_id>.pem)",
+    )
+    k_rotate.add_argument(
+        "--keys-dir",
+        default="",
+        help="Directory for the default private key path (overrides ~/.config/ghostdesk/keys)",
+    )
+
     # ghostdesk config {path,show}
     p_config = sub.add_parser(
         "config", help="Show the resolved config file path or the effective config"
@@ -642,10 +687,21 @@ def _handle_status(cfg: Any, args: argparse.Namespace) -> int:
 def _handle_gateway(cfg: Any, args: argparse.Namespace) -> int:
     host = args.host or cfg.gateway_host
     port = args.port or cfg.gateway_port
-    ssl_certfile = getattr(args, "ssl_certfile", None)
-    ssl_keyfile = getattr(args, "ssl_keyfile", None)
+    # Explicit CLI flags win; otherwise fall back to the persisted config
+    # (`gateway_ssl_certfile` / `gateway_ssl_keyfile`), so a host serving
+    # direct HTTPS does not need the flags on every start.
+    ssl_certfile = getattr(args, "ssl_certfile", None) or str(
+        getattr(cfg, "gateway_ssl_certfile", "") or ""
+    )
+    ssl_keyfile = getattr(args, "ssl_keyfile", None) or str(
+        getattr(cfg, "gateway_ssl_keyfile", "") or ""
+    )
     if bool(ssl_certfile) != bool(ssl_keyfile):
-        print("--ssl-certfile and --ssl-keyfile must be given together", file=sys.stderr)
+        print(
+            "--ssl-certfile and --ssl-keyfile must be given together "
+            "(or set gateway_ssl_certfile / gateway_ssl_keyfile in config.toml)",
+            file=sys.stderr,
+        )
         return 1
     cfg.gateway_host = host
     cfg.gateway_port = port
@@ -674,6 +730,113 @@ def _handle_gateway(cfg: Any, args: argparse.Namespace) -> int:
         uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
     uvicorn.run(app, **uvicorn_kwargs)
     return 0
+
+
+def _print_key_report(payload: dict[str, Any]) -> None:
+    _print_json(payload)
+
+
+def _handle_api_key(cfg: Any, args: argparse.Namespace) -> int:
+    """`ghostdesk api-key {create,list,revoke,rotate}`.
+
+    Private keys are written to the operator's home (0600) and are never
+    part of the registry or of any config file.
+    """
+    from . import api_keys
+
+    action = getattr(args, "api_key_action", "") or ""
+    store = api_keys.ApiKeyStore(cfg.state_dir)
+    keys_dir = str(getattr(args, "keys_dir", "") or "").strip() or None
+
+    if action == "create":
+        allowed = _parse_env_list(str(getattr(args, "allowed_envs", "") or "")) or [
+            api_keys.ALL_ENVS
+        ]
+        label = str(getattr(args, "label", "") or "").strip()
+        priv, pub_b64 = api_keys.generate_keypair()
+        key_id = api_keys.make_key_id(pub_b64, label)
+        key_path = str(getattr(args, "key_out", "") or "").strip()
+        target = (
+            Path(key_path).expanduser()
+            if key_path
+            else api_keys.default_private_key_path(key_id, keys_dir)
+        )
+        api_keys.write_private(target, priv)
+        record = store.add_key(key_id, pub_b64, allowed_envs=allowed, label=label)
+        _print_key_report(
+            {
+                "ok": True,
+                "key_id": record.id,
+                "private_key_path": str(target),
+                "public_key": record.public_key,
+                "allowed_envs": list(record.allowed_envs),
+                "label": record.label,
+                "created_at": record.created_at,
+                "usage": (
+                    "Sign requests with headers X-Client-Id / X-Timestamp / X-Nonce / X-Sig "
+                    "(see ghostdesk.api_client.GhostDeskClient)"
+                ),
+            }
+        )
+        return 0
+
+    if action == "list":
+        records = store.list_keys()
+        _print_key_report(
+            {
+                "ok": True,
+                "registry": str(store.path),
+                "count": len(records),
+                "keys": [r.to_dict() for r in records],
+            }
+        )
+        return 0
+
+    if action == "revoke":
+        key_id = str(getattr(args, "key_id", "") or "").strip()
+        if not key_id:
+            print("revoke requires a key id", file=sys.stderr)
+            return 1
+        if not store.revoke_key(key_id):
+            _print_key_report({"ok": False, "error": "unknown_key", "key_id": key_id})
+            return 1
+        _print_key_report({"ok": True, "key_id": key_id, "enabled": False})
+        return 0
+
+    if action == "rotate":
+        key_id = str(getattr(args, "key_id", "") or "").strip()
+        if not key_id:
+            print("rotate requires a key id", file=sys.stderr)
+            return 1
+        try:
+            record, priv = store.rotate_key(key_id)
+        except KeyError:
+            _print_key_report({"ok": False, "error": "unknown_key", "key_id": key_id})
+            return 1
+        key_path = str(getattr(args, "key_out", "") or "").strip()
+        target = (
+            Path(key_path).expanduser()
+            if key_path
+            else api_keys.default_private_key_path(record.id, keys_dir)
+        )
+        api_keys.write_private(target, priv)
+        _print_key_report(
+            {
+                "ok": True,
+                "old_key_id": key_id,
+                "old_enabled": False,
+                "key_id": record.id,
+                "private_key_path": str(target),
+                "public_key": record.public_key,
+                "allowed_envs": list(record.allowed_envs),
+                "label": record.label,
+                "created_at": record.created_at,
+            }
+        )
+        return 0
+
+    print(f"unknown api-key action: {action}", file=sys.stderr)
+    return 1
 
 
 def _handle_tunnel(cfg: Any, args: argparse.Namespace) -> int:
@@ -1737,6 +1900,7 @@ def main(argv: list[str] | None = None) -> int:
         "down": lambda: _handle_down(cfg, args),
         "status": lambda: _handle_status(cfg, args),
         "gateway": lambda: _handle_gateway(cfg, args),
+        "api-key": lambda: _handle_api_key(cfg, args),
         "tunnel": lambda: _handle_tunnel(cfg, args),
         "ui": lambda: _handle_ui(cfg, args),
         "mcp-client": lambda: _handle_mcp_client(cfg, args, parser),
