@@ -110,7 +110,7 @@ def test_probe_app_id_quote_is_escaped_no_second_command():
 @pytest.mark.parametrize(
     "title",
     [
-        "foo\\",  # trailing backslash would escape the closing quote
+        "foo\\", # trailing backslash would escape the closing quote
         "foo\\bar\\",
         "\\",
         'say "hi"',

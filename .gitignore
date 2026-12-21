@@ -17,3 +17,7 @@ native/wlr-inputd/*-client-protocol.h
 *.db
 *.db-shm
 *.db-wal
+# Local host-specific GhostDesk config/secrets (may contain host paths/tokens)
+ghostdesk.toml
+ghostdesk.toml.*
+*.token

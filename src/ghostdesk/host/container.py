@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shutil
 import signal
 import stat
@@ -75,24 +77,177 @@ def _local_pid_exited(pid: int) -> bool:
     return False
 
 
-def build_gpu_env(gpu_mode: str) -> dict[str, str]:
-    """Return wlroots/Mesa GPU environment variables per `PLAN.md` §3.1.2."""
+_DRM_DRIVER_GPU_KIND = {"i915": "intel", "xe": "intel", "nvidia": "nvidia"}
+_DRM_DEFAULT_RENDER_NODE = {"intel": "/dev/dri/renderD128", "nvidia": "/dev/dri/renderD129"}
+
+
+def _read_drm_uevent_driver(uevent_path: Path) -> str:
+    try:
+        if not uevent_path.is_file():
+            return ""
+        for line in uevent_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("DRIVER="):
+                return line.split("=", 1)[1].strip().lower()
+    except OSError:
+        pass
+    return ""
+
+
+def _card_sort_key(path: Path) -> tuple[int, str]:
+    digits = "".join(ch for ch in path.name if ch.isdigit())
+    return (int(digits) if digits else 10**6, path.name)
+
+
+def discover_drm_nodes(sys_drm_root: Path | str = Path("/sys/class/drm")) -> dict[str, dict[str, str]]:
+    """Discover Intel/NVIDIA DRM render + card nodes from sysfs.
+
+    Scans ``renderD*`` and ``card*`` under ``sys_drm_root`` and maps the
+    kernel DRM driver (``i915``/``xe`` -> intel, ``nvidia`` -> nvidia) to
+    the corresponding ``/dev/dri/<node>`` path. Missing vendors always
+    keep their conventional fallback render node (``renderD128`` for
+    Intel, ``renderD129`` for NVIDIA) so callers can still perform an
+    explicit existence check and fail loudly instead of falling back to
+    CPU rendering.
+    """
+    root = Path(sys_drm_root)
+    found: dict[str, dict[str, str]] = {
+        "intel": {"render": "", "card": ""},
+        "nvidia": {"render": "", "card": ""},
+    }
+    if root.is_dir():
+        try:
+            render_entries = sorted(root.glob("renderD*"), key=_card_sort_key)
+        except OSError:
+            render_entries = []
+        for entry in render_entries:
+            kind = _DRM_DRIVER_GPU_KIND.get(_read_drm_uevent_driver(entry / "device" / "uevent"))
+            if kind and not found[kind]["render"]:
+                found[kind]["render"] = f"/dev/dri/{entry.name}"
+        try:
+            card_entries = sorted(root.glob("card*"), key=_card_sort_key)
+        except OSError:
+            card_entries = []
+        for entry in card_entries:
+            # Skip connector nodes such as card0-DP-1.
+            if not entry.name[4:].isdigit():
+                continue
+            kind = _DRM_DRIVER_GPU_KIND.get(_read_drm_uevent_driver(entry / "device" / "uevent"))
+            if kind and not found[kind]["card"]:
+                found[kind]["card"] = f"/dev/dri/{entry.name}"
+    for kind, fallback in _DRM_DEFAULT_RENDER_NODE.items():
+        if not found[kind]["render"]:
+            found[kind]["render"] = fallback
+    return found
+
+
+def has_nvidia_cdi(
+    cdi_dirs: tuple[Path | str, ...] | list[Path | str] | None = None,
+) -> bool:
+    """Return True when an NVIDIA CDI specification is installed on the host.
+
+    Checks the conventional nvidia-ctk output paths and then any
+    ``*.yaml`` / ``*.json`` CDI spec under the standard CDI directories
+    mentioning the ``nvidia.com/gpu`` device class (so a renamed spec
+    still enables out-of-the-box NVIDIA offload).
+    """
+    dirs = (
+        [Path(d) for d in cdi_dirs]
+        if cdi_dirs is not None
+        else [Path("/etc/cdi"), Path("/var/run/cdi"), Path("/run/cdi")]
+    )
+    for cdi_dir in dirs:
+        for explicit in ("nvidia.yaml", "nvidia.json"):
+            try:
+                if (cdi_dir / explicit).is_file():
+                    return True
+            except OSError:
+                continue
+        try:
+            candidates = [*cdi_dir.glob("*.yaml"), *cdi_dir.glob("*.json")]
+        except OSError:
+            continue
+        for spec in candidates:
+            try:
+                if not spec.is_file():
+                    continue
+                if "nvidia.com/gpu" in spec.read_text(encoding="utf-8", errors="ignore"):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def nvidia_offload_disabled() -> bool:
+    """True when the operator explicitly opts out of automatic NVIDIA CDI attachment."""
+    return os.environ.get("GHOSTDESK_DISABLE_NVIDIA_OFFLOAD", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def nvidia_offload_attached(gpu_mode: str, attach_nvidia: bool | None = None) -> bool:
+    """Decide whether NVIDIA CDI should accompany the primary GPU renderer.
+
+    * ``hybrid`` -> always attach (explicit dual-GPU request).
+    * ``intel`` -> attach automatically when an NVIDIA CDI spec exists on
+      the host, unless ``GHOSTDESK_DISABLE_NVIDIA_OFFLOAD=1``.
+    * ``nvidia``/``wsl2``/``cpu`` -> this helper is about secondary
+      offload; those modes keep their own explicit device handling.
+    """
     mode = (gpu_mode or "intel").strip().lower()
-    if mode == "intel":
-        return {
-            "GPU_MODE": "intel",
+    if mode not in ("intel", "hybrid"):
+        return False
+    if attach_nvidia is not None:
+        return bool(attach_nvidia)
+    if nvidia_offload_disabled():
+        return False
+    if mode == "hybrid":
+        return True
+    return has_nvidia_cdi()
+
+
+def build_gpu_env(gpu_mode: str, *, attach_nvidia: bool | None = None) -> dict[str, str]:
+    """Return wlroots/Mesa GPU environment variables per `PLAN.md` §3.1.2.
+
+    On dual-GPU hosts the primary rendering stays pinned to Intel (Mesa
+    EGL/GLX + iHD VA-API) while NVIDIA CDI is made visible to the
+    container for CUDA/compute/Vulkan/PRIME offload. Because NVIDIA's
+    glvnd ``10_nvidia.json`` outranks Mesa's ``50_mesa.json``, default
+    GL/EGL selection is explicitly pinned back to Mesa whenever NVIDIA
+    CDI is attached.
+    """
+    mode = (gpu_mode or "intel").strip().lower()
+    if mode in ("intel", "hybrid"):
+        nodes = discover_drm_nodes()
+        attached = nvidia_offload_attached(mode, attach_nvidia=attach_nvidia)
+        env: dict[str, str] = {
+            "GPU_MODE": mode,
             "WLR_BACKENDS": "headless",
             "WLR_LIBINPUT_NO_DEVICES": "1",
             "WLR_RENDERER": "gles2",
-            "WLR_RENDER_DRM_DEVICE": "/dev/dri/renderD128",
+            "WLR_RENDER_DRM_DEVICE": nodes["intel"]["render"] or "/dev/dri/renderD128",
+            "LIBVA_DRIVER_NAME": "iHD",
         }
+        if attached:
+            env.update(
+                {
+                    "NVIDIA_VISIBLE_DEVICES": "all",
+                    "NVIDIA_DRIVER_CAPABILITIES": "all",
+                    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
+                    "__GLX_VENDOR_LIBRARY_NAME": "mesa",
+                }
+            )
+        return env
     if mode == "nvidia":
+        nvidia_nodes = discover_drm_nodes()
         return {
             "GPU_MODE": "nvidia",
             "WLR_BACKENDS": "headless",
             "WLR_LIBINPUT_NO_DEVICES": "1",
             "WLR_RENDERER": "gles2",
-            "WLR_RENDER_DRM_DEVICE": "/dev/dri/renderD129",
+            "WLR_RENDER_DRM_DEVICE": nvidia_nodes["nvidia"]["render"] or "/dev/dri/renderD129",
         }
     if mode == "wsl2":
         return {
@@ -473,13 +628,30 @@ class PodmanQuadletDriver(RuntimeDriver):
         if policy_host_dir is not None:
             lines.append(f"Volume={policy_host_dir}:{policy_container_dir}:ro,Z")
 
-        if env.gpu_mode == "intel":
-            lines.append("AddDevice=/dev/dri/renderD128")
-            if Path("/dev/dri/card0").exists():
-                lines.append("AddDevice=/dev/dri/card0")
+        if env.gpu_mode in ("intel", "hybrid"):
+            # Dual-GPU: Intel keeps the primary render node (Mesa/iHD) and
+            # NVIDIA CDI is attached alongside it when available, so CUDA /
+            # compute / Vulkan / PRIME offload work without a re-deploy.
+            drm_nodes = discover_drm_nodes()
+            intel_render = drm_nodes["intel"]["render"] or "/dev/dri/renderD128"
+            lines.append(f"AddDevice={intel_render}")
+            intel_card = drm_nodes["intel"]["card"]
+            if intel_card and Path(intel_card).exists():
+                lines.append(f"AddDevice={intel_card}")
+            if nvidia_offload_attached(env.gpu_mode):
+                # Podman < 5 cannot read nvidia-ctk >= 1.17 CDI 0.7.0 specs:
+                # downgrade them in place before a unit referencing
+                # nvidia.com/gpu=all starts (idempotent; root-only no-op
+                # otherwise). up() runs it as well.
+                self.apply_nvidia_cdi_fix()
+                # The CDI spec itself injects the NVIDIA /dev/nvidia* nodes
+                # plus its own /dev/dri/cardN/renderD* pair, so no explicit
+                # NVIDIA node is listed here (that would duplicate it).
+                lines.append("AddDevice=nvidia.com/gpu=all")
         elif env.gpu_mode == "nvidia":
             lines.append("AddDevice=nvidia.com/gpu=all")
-            lines.append("AddDevice=/dev/dri/renderD129")
+            nvidia_render = discover_drm_nodes()["nvidia"]["render"] or "/dev/dri/renderD129"
+            lines.append(f"AddDevice={nvidia_render}")
         elif env.gpu_mode == "wsl2":
             lines.append("AddDevice=/dev/dxg")
             lines.append("Volume=/usr/lib/wsl/lib:/usr/lib/wsl/lib:ro")
@@ -539,7 +711,7 @@ class PodmanQuadletDriver(RuntimeDriver):
         if self.cfg.chrome_restore_on_startup:
             _ensure_chrome_restore_policy_file(self.cfg, env.name)
         ProfileManager(self.cfg).clean_singleton_locks(env.profile, terminate_active=False)
-        if env.gpu_mode == "nvidia":
+        if env.gpu_mode == "nvidia" or nvidia_offload_attached(env.gpu_mode):
             self.apply_nvidia_cdi_fix()
 
         qpath = self.quadlet_path(env_name)
@@ -728,7 +900,14 @@ class ComposeDriver(RuntimeDriver):
         mode = (gpu_mode or self.cfg.gpu_mode).strip().lower()
         deploy_dir = self.cfg.project_root / "deploy"
         files = [deploy_dir / "compose.yaml"]
-        if mode in ("intel", "nvidia", "wsl2"):
+        if mode == "hybrid" or (
+            mode == "intel" and nvidia_offload_attached(mode)
+        ):
+            # Dual-GPU: Intel keeps rendering, NVIDIA CDI is attached for
+            # CUDA/compute/Vulkan/PRIME offload. On a single-GPU Intel host
+            # (no CDI spec) the plain intel overlay is used instead.
+            files.append(deploy_dir / "compose.intel-nvidia.yaml")
+        elif mode in ("intel", "nvidia", "wsl2"):
             overlay = deploy_dir / f"compose.{mode}.yaml"
             files.append(overlay)
         elif mode == "cpu" and (deploy_dir / "compose.cpu.yaml").is_file():
@@ -1092,10 +1271,15 @@ class LocalProcessDriver(RuntimeDriver):
 
         effective_gpu = env.gpu_mode
         missing_gpu_dev = ""
-        if effective_gpu == "intel" and not Path("/dev/dri/renderD128").exists():
-            missing_gpu_dev = "/dev/dri/renderD128"
-        elif effective_gpu == "nvidia" and not Path("/dev/dri/renderD129").exists():
-            missing_gpu_dev = "/dev/dri/renderD129"
+        drm_nodes = discover_drm_nodes()
+        if effective_gpu in ("intel", "hybrid"):
+            intel_node = drm_nodes["intel"]["render"] or "/dev/dri/renderD128"
+            if not Path(intel_node).exists():
+                missing_gpu_dev = intel_node
+        elif effective_gpu == "nvidia":
+            nvidia_node = drm_nodes["nvidia"]["render"] or "/dev/dri/renderD129"
+            if not Path(nvidia_node).exists():
+                missing_gpu_dev = nvidia_node
         elif effective_gpu == "wsl2" and not Path("/dev/dxg").exists():
             missing_gpu_dev = "/dev/dxg"
         if missing_gpu_dev:
@@ -1506,8 +1690,829 @@ class LocalProcessDriver(RuntimeDriver):
         }
 
 
-def resolve_driver(cfg: GhostDeskConfig, override: str | None = None) -> RuntimeDriver:
-    """Instantiate the selected `RuntimeDriver` (`podman_quadlet` | `compose` | `local`)."""
+# ---------------------------------------------------------------------------
+# 4. HostX11Driver (real host X11 desktop, e.g. `desktop10` -> DISPLAY=:10)
+# ---------------------------------------------------------------------------
+
+_X11_DISPLAY_NUM_RE = re.compile(r"^:(\d+)(?:\.\d+)?$")
+_HOST_X11_SESSION_ENV_KEYS = (
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "AT_SPI_BUS_ADDRESS",
+)
+# Process names whose environment is a good source of the live desktop
+# session's XAUTHORITY / DBUS / AT-SPI addresses.
+_HOST_X11_SESSION_HINTS = ("xfce4-session", "xfce4-panel", "xfdesktop", "xfwm4", "xrdp")
+
+
+def _display_socket_present(display: str) -> bool:
+    """True when `/tmp/.X11-unix/X<n>` exists for `display` (e.g. `:10`)."""
+    m = _X11_DISPLAY_NUM_RE.match((display or "").strip())
+    if not m:
+        return False
+    return Path(f"/tmp/.X11-unix/X{m.group(1)}").exists()
+
+
+def _xdpyinfo_ok(
+    display: str, extra_env: dict[str, str] | None = None, *, drop_auth: bool = False
+) -> bool:
+    """True when `xdpyinfo -display <display>` succeeds under `extra_env`.
+
+    `drop_auth` removes every `XAUTHORITY` (inherited and in `extra_env`) so
+    libXau falls back to the user's default `~/.Xauthority`.
+    """
+    xdpyinfo_bin = shutil.which("xdpyinfo")
+    if not xdpyinfo_bin or not (display or "").strip():
+        return False
+    probe_env = dict(os.environ)
+    if drop_auth:
+        probe_env.pop("XAUTHORITY", None)
+    for key, val in (extra_env or {}).items():
+        if val and not (drop_auth and key == "XAUTHORITY"):
+            probe_env[key] = val
+    try:
+        probe = subprocess.run(
+            [xdpyinfo_bin, "-display", display],
+            capture_output=True,
+            timeout=3.0,
+            env=probe_env,
+        )
+        return probe.returncode == 0
+    except Exception:
+        return False
+
+
+def _x11_display_reachable(
+    display: str, extra_env: dict[str, str] | None = None
+) -> bool:
+    """Check a real X display is reachable (socket present or `xdpyinfo` succeeds).
+
+    `extra_env` (e.g. the discovered `XAUTHORITY`) is passed to the `xdpyinfo`
+    probe so a display that requires session auth is not reported unreachable.
+    An `XAUTHORITY` inherited from an unrelated process (e.g. a Flatpak app that
+    merely shares this `DISPLAY`) is *not* authoritative, so a failed probe is
+    retried without any `XAUTHORITY` (libXau then reads `~/.Xauthority`): a
+    display reachable with the default authority must never be reported
+    unreachable just because a stray authority file was discovered first.
+    """
+    display = (display or "").strip()
+    if not display:
+        return False
+    xdpyinfo_bin = shutil.which("xdpyinfo")
+    if not _display_socket_present(display) and not xdpyinfo_bin:
+        # Non-local display hosts (`host:0`) or unusual socket dirs need a probe.
+        return False
+    if xdpyinfo_bin:
+        if _xdpyinfo_ok(display, extra_env):
+            return True
+        return _xdpyinfo_ok(display, extra_env, drop_auth=True)
+    return _display_socket_present(display)
+
+
+def _discover_x11_session_env(display: str) -> dict[str, str]:
+    """Best-effort discovery of the host X11 session's bus/auth environment.
+
+    Scans `/proc/<pid>/environ` of the current uid for processes attached to
+    `display` (or an obvious XFCE session process), then probes well-known
+    per-user paths, and finally falls back to `os.environ`. Never fails; only
+    returns non-empty strings for keys in `_HOST_X11_SESSION_ENV_KEYS`.
+    """
+    display = (display or "").strip()
+    normalized = display.split(".")[0] if display.startswith(":") else display
+    found: dict[str, str] = {}
+    uid = os.getuid()
+
+    def _absorb(raw_env: dict[str, str], *, force_display: bool = False) -> None:
+        proc_display = (raw_env.get("DISPLAY") or "").strip()
+        proc_norm = proc_display.split(".")[0] if proc_display.startswith(":") else proc_display
+        matches = force_display or proc_norm == normalized
+        if not matches:
+            return
+        for key in _HOST_X11_SESSION_ENV_KEYS:
+            if key in found:
+                continue
+            val = (raw_env.get(key) or "").strip()
+            if val:
+                found[key] = val
+
+    # 1. /proc/<pid>/environ of the current user's session processes.
+    try:
+        proc_root = Path("/proc")
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            if len(found) == len(_HOST_X11_SESSION_ENV_KEYS):
+                break
+            try:
+                st = entry.stat()
+                if st.st_uid != uid:
+                    continue
+                raw = (entry / "environ").read_bytes()
+                if not raw:
+                    continue
+                env_map: dict[str, str] = {}
+                for chunk in raw.split(b"\0"):
+                    if b"=" not in chunk:
+                        continue
+                    k, _, v = chunk.partition(b"=")
+                    env_map[k.decode("utf-8", "ignore")] = v.decode("utf-8", "ignore")
+                if not env_map:
+                    continue
+                is_session_hint = False
+                try:
+                    cmdline = (entry / "cmdline").read_bytes().decode("utf-8", "ignore")
+                    if any(hint in cmdline for hint in _HOST_X11_SESSION_HINTS):
+                        is_session_hint = True
+                except OSError:
+                    pass
+                _absorb(env_map, force_display=is_session_hint)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+    # 2. Well-known paths.
+    home = Path.home()
+    xauth = home / ".Xauthority"
+    if "XAUTHORITY" not in found and xauth.is_file():
+        found["XAUTHORITY"] = str(xauth)
+    runtime_dir = Path(f"/run/user/{uid}")
+    if "XDG_RUNTIME_DIR" not in found and runtime_dir.is_dir():
+        found["XDG_RUNTIME_DIR"] = str(runtime_dir)
+    if "AT_SPI_BUS_ADDRESS" not in found:
+        disp_num = normalized.lstrip(":")
+        for candidate in (
+            runtime_dir / "xfce-rdp" / "at-spi" / f"bus_{disp_num}.0",
+            runtime_dir / "at-spi" / f"bus_{disp_num}.0",
+            runtime_dir / "at-spi" / "bus",
+            runtime_dir / f"bus_{disp_num}.0",
+        ):
+            if not disp_num and candidate.name.startswith("bus_"):
+                continue
+            if candidate.exists():
+                found["AT_SPI_BUS_ADDRESS"] = f"unix:path={candidate}"
+                break
+
+    # 3. Graceful fallback to the caller's own environment.
+    for key in _HOST_X11_SESSION_ENV_KEYS:
+        if key not in found:
+            val = (os.environ.get(key) or "").strip()
+            if val:
+                found[key] = val
+    return found
+
+
+def _prefer_working_xauthority(
+    display: str, discovered: dict[str, str]
+) -> dict[str, str]:
+    """Replace a discovered `XAUTHORITY` that does not authorize `display`.
+
+    A process may merely *share* `DISPLAY` (e.g. a Flatpak app exporting
+    `/run/flatpak/Xauthority`), in which case its authority file is useless for
+    the real session and every child (daemon, Chrome) would fail with
+    "Authorization required". Prefer the per-user default `~/.Xauthority` when
+    that one actually works; otherwise keep what was discovered.
+    """
+    found = dict(discovered)
+    auth = str(found.get("XAUTHORITY") or "")
+    if not auth or _xdpyinfo_ok(display, {"XAUTHORITY": auth}):
+        return found
+    default = Path.home() / ".Xauthority"
+    if default.is_file() and _xdpyinfo_ok(display, {"XAUTHORITY": str(default)}):
+        found["XAUTHORITY"] = str(default)
+    return found
+
+
+class HostX11Driver(RuntimeDriver):
+    """Non-destructive driver for a REAL host X11 desktop (e.g. `desktop10`).
+
+    It ONLY manages the `ghostdesk-daemon` process pointed at the already
+    running host display. It never starts or stops Xorg, XFCE, xrdp, sway,
+    dbus, pipewire or wlr-inputd, and it never deletes host files/workspace.
+    """
+
+    driver_name = "host_x11"
+    # Class-level tracking of daemons spawned by this process (mirrors
+    # LocalProcessDriver._live_popens for a clean wait() on shutdown).
+    _live_popens: dict[int, subprocess.Popen[bytes]] = {}
+
+    def runtime_dir(self, env_name: str = "default") -> Path:
+        rdir = self.cfg.state_dir / "run" / env_name
+        rdir.mkdir(parents=True, exist_ok=True)
+        try:
+            rdir.chmod(0o700)
+        except OSError:
+            pass
+        return rdir
+
+    def pid_file(self, env_name: str = "default") -> Path:
+        return self.runtime_dir(env_name) / "daemon.pid"
+
+    def _read_pid(self, env_name: str) -> int:
+        pfile = self.pid_file(env_name)
+        try:
+            text = pfile.read_text(encoding="utf-8").strip()
+            pid = int(text.splitlines()[0]) if text else 0
+        except (OSError, ValueError):
+            return 0
+        return pid if pid > 1 and pid != os.getpid() else 0
+
+    def _pid_alive(self, pid: int) -> bool:
+        if pid <= 1:
+            return False
+        p_obj = HostX11Driver._live_popens.get(pid)
+        if p_obj is not None and p_obj.poll() is not None:
+            return False
+        return not _local_pid_exited(pid)
+
+    def _env_token(self, env: SandboxEnvConfig) -> str:
+        token = str(env.daemon_token or self.cfg.daemon_token or "").strip()
+        if not token:
+            token = secrets.token_urlsafe(32)
+        env.daemon_token = token
+        if not self.cfg.daemon_token:
+            self.cfg.daemon_token = token
+        return token
+
+    def _vnc_proc_env(self, env: SandboxEnvConfig) -> dict[str, str]:
+        out: dict[str, str] = {
+            "GHOSTDESK_VNC_HOST": str(env.vnc_host or "127.0.0.1"),
+            "GHOSTDESK_VNC_PORT": str(int(env.vnc_port)),
+        }
+        if env.vnc_backend:
+            out["GHOSTDESK_VNC_BACKEND"] = str(env.vnc_backend)
+        if env.vnc_command:
+            out["GHOSTDESK_VNC_COMMAND"] = str(env.vnc_command)
+        return out
+
+    def _build_proc_env(
+        self,
+        env: SandboxEnvConfig,
+        display: str,
+        token: str,
+        discovered: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        if discovered is None:
+            discovered = _discover_x11_session_env(display)
+        proc_env: dict[str, str] = {
+            **os.environ,
+            **discovered,
+            "DISPLAY": display,
+            "GHOSTDESK_BACKEND": "x11",
+            "GHOSTDESK_HOST_NATIVE": "1",
+            "GHOSTDESK_DAEMON_HOST": env.daemon_host or "127.0.0.1",
+            "GHOSTDESK_DAEMON_PORT": str(env.daemon_port),
+            "GHOSTDESK_DAEMON_TOKEN": token,
+            "GHOSTDESK_WORKSPACE_DIR": str(env.workspace_dir or Path.home()),
+            "GHOSTDESK_PROFILES_DIR": str(self.cfg.profiles_dir),
+            **self._vnc_proc_env(env),
+        }
+        if env.xauthority:
+            proc_env["XAUTHORITY"] = str(env.xauthority)
+        repo_src = self.cfg.project_root / "src"
+        if repo_src.is_dir():
+            existing_pp = proc_env.get("PYTHONPATH", "")
+            proc_env["PYTHONPATH"] = (
+                f"{repo_src}:{existing_pp}" if existing_pp else str(repo_src)
+            )
+        return proc_env
+
+    def up(self, env_name: str = "default") -> dict[str, Any]:
+        self.cfg.ensure_dirs()
+        env = self.cfg.ensure_env(env_name)
+        display = str(env.effective_display or os.environ.get("DISPLAY") or "").strip()
+        if not display:
+            return {
+                "ok": False,
+                "driver": self.driver_name,
+                "env": env.name,
+                "display": display,
+                "error": "display_unreachable",
+                "detail": (
+                    f"Environment {env.name!r} (backend=host_x11) has no display "
+                    "configured; set display = \":<N>\" in the environment config."
+                ),
+            }
+        discovered = _discover_x11_session_env(display)
+        if env.xauthority:
+            discovered["XAUTHORITY"] = str(env.xauthority)
+        reachability_env = {
+            key: val for key, val in discovered.items() if key == "XAUTHORITY"
+        }
+
+        if not _x11_display_reachable(display, reachability_env):
+            return {
+                "ok": False,
+                "driver": self.driver_name,
+                "env": env.name,
+                "display": display,
+                "error": "display_unreachable",
+                "detail": (
+                    f"Host X display {display!r} is not reachable; refusing to start. "
+                    "This driver never starts Xorg/XFCE/xrdp."
+                ),
+            }
+
+        # Reachable, so the display's authority is known-good: drop a stray
+        # `XAUTHORITY` inherited from an unrelated process before it reaches
+        # the daemon (otherwise the daemon can't open the display at all).
+        if not env.xauthority:
+            discovered = _prefer_working_xauthority(display, discovered)
+
+        existing_pid = self._read_pid(env.name)
+        if existing_pid and self._pid_alive(existing_pid):
+            health = _probe_daemon_health(env)
+            if health is not None:
+                return {
+                    "ok": True,
+                    "driver": self.driver_name,
+                    "env": env.name,
+                    "display": display,
+                    "already_running": True,
+                    "pid": existing_pid,
+                    "daemon_health": health,
+                }
+            # Recorded daemon is alive but unhealthy: replace it (only it).
+            self._terminate_pid(env.name, existing_pid)
+
+        token = self._env_token(env)
+        proc_env = self._build_proc_env(env, display, token, discovered)
+        rdir = self.runtime_dir(env.name)
+        log_dir = rdir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "ghostdesk-daemon.log"
+        try:
+            if log_path.is_file() and log_path.stat().st_size > _MAX_LOCAL_LOG_BYTES:
+                os.replace(log_path, log_dir / "ghostdesk-daemon.log.1")
+        except OSError:
+            pass
+
+        argv = [sys.executable, "-m", "ghostdesk.sandbox.daemon"]
+        log_fp = log_path.open("ab")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                env=proc_env,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        finally:
+            log_fp.close()
+        HostX11Driver._live_popens[proc.pid] = proc
+        self.pid_file(env.name).write_text(f"{proc.pid}\n", encoding="utf-8")
+
+        health: dict[str, Any] | None = None
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            health = _probe_daemon_health(env, timeout=1.0)
+            if health is not None:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+
+        ok = health is not None
+        return {
+            "ok": ok,
+            "driver": self.driver_name,
+            "env": env.name,
+            "display": display,
+            "pid": proc.pid,
+            "log": str(log_path),
+            "daemon_health": health,
+            **(
+                {}
+                if ok
+                else {
+                    "error": "daemon_start_failed",
+                    "detail": (
+                        f"ghostdesk-daemon for {env.name!r} did not become healthy on "
+                        f"display {display!r}; see {log_path}"
+                    ),
+                }
+            ),
+        }
+
+    def _terminate_pid(self, env_name: str, pid: int) -> bool:
+        """Stop ONLY the recorded daemon pid (SIGTERM -> wait -> SIGKILL)."""
+        if pid <= 1 or pid == os.getpid():
+            return False
+        stopped = False
+        try:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
+        except OSError:
+            stopped = False
+        p_obj = HostX11Driver._live_popens.get(pid)
+        if stopped:
+            deadline = time.monotonic() + _local_daemon_stop_wait_timeout_s()
+            while time.monotonic() < deadline:
+                if p_obj is not None:
+                    if p_obj.poll() is not None:
+                        break
+                elif _local_pid_exited(pid):
+                    break
+                time.sleep(0.05)
+            if self._pid_alive(pid):
+                try:
+                    # Single-pid SIGKILL only -- never killpg on a host desktop.
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+                try:
+                    if p_obj is not None:
+                        p_obj.wait(timeout=1.0)
+                except Exception:
+                    pass
+        if p_obj is not None:
+            HostX11Driver._live_popens.pop(pid, None)
+            try:
+                p_obj.wait(timeout=1.0)
+            except Exception:
+                pass
+        return stopped
+
+    def down(self, env_name: str = "default") -> dict[str, Any]:
+        pid = self._read_pid(env_name)
+        stopped_pids: list[int] = []
+        if pid:
+            if self._terminate_pid(env_name, pid):
+                stopped_pids.append(pid)
+        try:
+            self.pid_file(env_name).unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "ok": True,
+            "driver": self.driver_name,
+            "env": env_name,
+            "stopped_pids": stopped_pids,
+            # Host desktop processes (Xorg/XFCE/xrdp) are never touched.
+        }
+
+    def remove(self, env_name: str = "default") -> dict[str, Any]:
+        """Stops the daemon only; never deletes host home or workspace files."""
+        res = self.down(env_name)
+        return {
+            "ok": True,
+            "driver": self.driver_name,
+            "env": env_name,
+            "removed": False,
+            "detail": f"{self.driver_name} driver never deletes host workspace/profile files",
+            "down": res,
+        }
+
+    def status(self, env_name: str = "default") -> dict[str, Any]:
+        env = self.cfg.ensure_env(env_name)
+        display = str(env.effective_display or "").strip()
+        pid = self._read_pid(env_name)
+        alive = bool(pid and self._pid_alive(pid))
+        health = _probe_daemon_health(env) if alive else None
+        return {
+            "driver": self.driver_name,
+            "env": env.name,
+            "backend": env.backend,
+            "protected": bool(env.protected),
+            "display": display,
+            "display_reachable": _x11_display_reachable(display) if display else False,
+            "runtime_dir": str(self.runtime_dir(env_name)),
+            "daemon_pid": pid or None,
+            "daemon_alive": alive,
+            "daemon_reachable": health is not None,
+            "daemon_health": health,
+        }
+
+    def doctor(self, env_name: str = "default") -> dict[str, Any]:
+        env = self.cfg.ensure_env(env_name)
+        display = str(env.effective_display or "").strip()
+        discovered = _discover_x11_session_env(display)
+        if env.xauthority:
+            discovered["XAUTHORITY"] = str(env.xauthority)
+        xauth = discovered.get("XAUTHORITY", "")
+        clipboard = shutil.which("xclip") or shutil.which("xsel")
+        clipboard_gi = False
+        if not clipboard:
+            try:
+                clipboard_gi = importlib.util.find_spec("gi") is not None
+            except Exception:
+                clipboard_gi = False
+        binaries = {
+            "xdpyinfo": shutil.which("xdpyinfo"),
+            "xdotool": shutil.which("xdotool"),
+            "xprop": shutil.which("xprop"),
+            "xrandr": shutil.which("xrandr"),
+            "xclip": shutil.which("xclip"),
+            "xsel": shutil.which("xsel"),
+        }
+        display_reachable = _x11_display_reachable(display)
+        xauth_ok = bool(xauth) and Path(xauth).exists()
+        checks = {
+            "display_reachable": display_reachable,
+            "xauth_present": xauth_ok,
+            "xdpyinfo": bool(binaries["xdpyinfo"]),
+            "xdotool": bool(binaries["xdotool"]),
+            "xprop": bool(binaries["xprop"]),
+            "xrandr": bool(binaries["xrandr"]),
+            "clipboard_tool": bool(clipboard or clipboard_gi),
+        }
+        return {
+            "ok": all(checks.values()),
+            "driver": self.driver_name,
+            "env": env.name,
+            "backend": env.backend,
+            "protected": bool(env.protected),
+            "display": display,
+            "display_reachable": display_reachable,
+            "xauth_present": xauth_ok,
+            "binaries": binaries,
+            "clipboard_tool": clipboard or ("gi" if clipboard_gi else None),
+            "session_env": sorted(discovered.keys()),
+            "checks": checks,
+            "non_destructive": True,
+        }
+
+
+def _wayland_socket_path(wayland_display: str, runtime_dir: str) -> Path:
+    wdisp = str(wayland_display or "").strip()
+    if not wdisp:
+        return Path("")
+    if wdisp.startswith("/"):
+        return Path(wdisp)
+    rdir = str(runtime_dir or "").strip() or f"/run/user/{os.getuid()}"
+    return Path(rdir) / wdisp
+
+
+def _wayland_display_reachable(wayland_display: str, runtime_dir: str) -> bool:
+    """True when the host Wayland compositor socket exists."""
+    wdisp = str(wayland_display or "").strip()
+    if not wdisp:
+        return False
+    try:
+        return _wayland_socket_path(wdisp, runtime_dir).exists()
+    except OSError:
+        return False
+
+
+class HostWaylandDriver(HostX11Driver):
+    """Non-destructive driver for a REAL host Wayland desktop (e.g. COSMIC).
+
+    Manages only the env's `ghostdesk-daemon` process pointed at the already
+    running host compositor (`wayland_display` + `xdg_runtime_dir`); it never
+    starts/stops the compositor and never deletes host workspace files.
+    """
+
+    driver_name = "host_wayland"
+
+    def _resolve_wayland_display(self, env: SandboxEnvConfig) -> str:
+        return str(
+            env.wayland_display or os.environ.get("WAYLAND_DISPLAY") or ""
+        ).strip()
+
+    def _resolve_runtime_dir(self, env: SandboxEnvConfig) -> str:
+        return str(
+            env.xdg_runtime_dir
+            or os.environ.get("XDG_RUNTIME_DIR")
+            or f"/run/user/{os.getuid()}"
+        ).strip()
+
+    def _discover_session_env(
+        self, env: SandboxEnvConfig, wayland_display: str, runtime_dir: str
+    ) -> dict[str, str]:
+        found: dict[str, str] = {}
+        for key in ("DBUS_SESSION_BUS_ADDRESS", "AT_SPI_BUS_ADDRESS", "XAUTHORITY", "DISPLAY"):
+            val = str(os.environ.get(key) or "").strip()
+            if val:
+                found[key] = val
+        if env.xauthority:
+            found["XAUTHORITY"] = str(env.xauthority)
+        if env.display:
+            found["DISPLAY"] = str(env.display)
+        found["WAYLAND_DISPLAY"] = wayland_display
+        found["XDG_RUNTIME_DIR"] = runtime_dir
+        return found
+
+    def _build_proc_env(
+        self,
+        env: SandboxEnvConfig,
+        wayland_display: str,
+        token: str,
+        runtime_dir: str = "",
+        discovered: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        if discovered is None:
+            discovered = self._discover_session_env(env, wayland_display, runtime_dir)
+        proc_env: dict[str, str] = {
+            **os.environ,
+            **discovered,
+            "WAYLAND_DISPLAY": wayland_display,
+            "XDG_RUNTIME_DIR": runtime_dir,
+            "GHOSTDESK_BACKEND": "wayland",
+            "GHOSTDESK_HOST_NATIVE": "1",
+            "GHOSTDESK_DAEMON_HOST": env.daemon_host or "127.0.0.1",
+            "GHOSTDESK_DAEMON_PORT": str(env.daemon_port),
+            "GHOSTDESK_DAEMON_TOKEN": token,
+            "GHOSTDESK_WORKSPACE_DIR": str(env.workspace_dir or Path.home()),
+            "GHOSTDESK_PROFILES_DIR": str(self.cfg.profiles_dir),
+            **self._vnc_proc_env(env),
+        }
+        if env.display:
+            proc_env["DISPLAY"] = str(env.display)
+        if env.xauthority:
+            proc_env["XAUTHORITY"] = str(env.xauthority)
+        repo_src = self.cfg.project_root / "src"
+        if repo_src.is_dir():
+            existing_pp = proc_env.get("PYTHONPATH", "")
+            proc_env["PYTHONPATH"] = (
+                f"{repo_src}:{existing_pp}" if existing_pp else str(repo_src)
+            )
+        return proc_env
+
+    def up(self, env_name: str = "default") -> dict[str, Any]:
+        self.cfg.ensure_dirs()
+        env = self.cfg.ensure_env(env_name)
+        wayland_display = self._resolve_wayland_display(env)
+        runtime_dir = self._resolve_runtime_dir(env)
+        if not wayland_display or not _wayland_display_reachable(wayland_display, runtime_dir):
+            return {
+                "ok": False,
+                "driver": self.driver_name,
+                "env": env.name,
+                "wayland_display": wayland_display,
+                "xdg_runtime_dir": runtime_dir,
+                "error": "display_unreachable",
+                "detail": (
+                    f"Host Wayland display {wayland_display!r} is not reachable under "
+                    f"{runtime_dir!r}; refusing to start. This driver never starts the "
+                    "host Wayland compositor."
+                ),
+            }
+
+        existing_pid = self._read_pid(env.name)
+        if existing_pid and self._pid_alive(existing_pid):
+            health = _probe_daemon_health(env)
+            if health is not None:
+                return {
+                    "ok": True,
+                    "driver": self.driver_name,
+                    "env": env.name,
+                    "wayland_display": wayland_display,
+                    "xdg_runtime_dir": runtime_dir,
+                    "already_running": True,
+                    "pid": existing_pid,
+                    "daemon_health": health,
+                }
+            self._terminate_pid(env.name, existing_pid)
+
+        token = self._env_token(env)
+        discovered = self._discover_session_env(env, wayland_display, runtime_dir)
+        proc_env = self._build_proc_env(
+            env, wayland_display, token, runtime_dir=runtime_dir, discovered=discovered
+        )
+        rdir = self.runtime_dir(env.name)
+        log_dir = rdir / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = log_dir / "ghostdesk-daemon.log"
+        try:
+            if log_path.is_file() and log_path.stat().st_size > _MAX_LOCAL_LOG_BYTES:
+                os.replace(log_path, log_dir / "ghostdesk-daemon.log.1")
+        except OSError:
+            pass
+
+        argv = [sys.executable, "-m", "ghostdesk.sandbox.daemon"]
+        log_fp = log_path.open("ab")
+        try:
+            proc = subprocess.Popen(
+                argv,
+                env=proc_env,
+                stdout=log_fp,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+        finally:
+            log_fp.close()
+        HostX11Driver._live_popens[proc.pid] = proc
+        self.pid_file(env.name).write_text(f"{proc.pid}\n", encoding="utf-8")
+
+        health: dict[str, Any] | None = None
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            health = _probe_daemon_health(env, timeout=1.0)
+            if health is not None:
+                break
+            if proc.poll() is not None:
+                break
+            time.sleep(0.2)
+
+        ok = health is not None
+        return {
+            "ok": ok,
+            "driver": self.driver_name,
+            "env": env.name,
+            "wayland_display": wayland_display,
+            "xdg_runtime_dir": runtime_dir,
+            "pid": proc.pid,
+            "log": str(log_path),
+            "daemon_health": health,
+            **(
+                {}
+                if ok
+                else {
+                    "error": "daemon_start_failed",
+                    "detail": (
+                        f"ghostdesk-daemon for {env.name!r} did not become healthy on "
+                        f"Wayland display {wayland_display!r}; see {log_path}"
+                    ),
+                }
+            ),
+        }
+
+    def status(self, env_name: str = "default") -> dict[str, Any]:
+        env = self.cfg.ensure_env(env_name)
+        wayland_display = self._resolve_wayland_display(env)
+        runtime_dir = self._resolve_runtime_dir(env)
+        pid = self._read_pid(env_name)
+        alive = bool(pid and self._pid_alive(pid))
+        health = _probe_daemon_health(env) if alive else None
+        return {
+            "driver": self.driver_name,
+            "env": env.name,
+            "backend": env.backend,
+            "protected": bool(env.protected),
+            "display": str(env.effective_display or ""),
+            "wayland_display": wayland_display,
+            "xdg_runtime_dir": runtime_dir,
+            "display_reachable": _wayland_display_reachable(wayland_display, runtime_dir),
+            "runtime_dir": str(self.runtime_dir(env_name)),
+            "daemon_pid": pid or None,
+            "daemon_alive": alive,
+            "daemon_reachable": health is not None,
+            "daemon_health": health,
+        }
+
+    def doctor(self, env_name: str = "default") -> dict[str, Any]:
+        env = self.cfg.ensure_env(env_name)
+        wayland_display = self._resolve_wayland_display(env)
+        runtime_dir = self._resolve_runtime_dir(env)
+        reachable = _wayland_display_reachable(wayland_display, runtime_dir)
+        binaries = {
+            "wayvnc": shutil.which("wayvnc"),
+            "wl-copy": shutil.which("wl-copy"),
+            "wl-paste": shutil.which("wl-paste"),
+            "wtype": shutil.which("wtype"),
+        }
+        vnc_available = bool(
+            env.vnc_command or env.vnc_backend == "custom" or binaries["wayvnc"]
+        )
+        checks = {
+            "display_reachable": reachable,
+            "wayland_display": bool(wayland_display),
+            "vnc_server": vnc_available,
+        }
+        return {
+            "ok": all(checks.values()),
+            "driver": self.driver_name,
+            "env": env.name,
+            "backend": env.backend,
+            "protected": bool(env.protected),
+            "display": str(env.effective_display or ""),
+            "wayland_display": wayland_display,
+            "xdg_runtime_dir": runtime_dir,
+            "display_reachable": reachable,
+            "binaries": binaries,
+            "vnc_backend": env.vnc_backend or "auto",
+            "checks": checks,
+            "non_destructive": True,
+        }
+
+
+def resolve_driver(
+    cfg: GhostDeskConfig,
+    override: str | None = None,
+    env_name: str | None = None,
+) -> RuntimeDriver:
+    """Instantiate the selected `RuntimeDriver` (`podman_quadlet` | `compose` | `local` | `host_x11`).
+
+    When `env_name` resolves to an environment with a host desktop backend
+    (`host_x11` or `host_wayland`), the matching non-destructive host driver
+    is returned regardless of the container runtime selection.
+    """
+    if env_name:
+        try:
+            target_env = cfg.get_env(env_name)
+        except Exception:
+            target_env = None
+        if target_env is not None:
+            env_backend = str(
+                getattr(target_env, "backend", "sandbox") or "sandbox"
+            ).strip().lower()
+            if env_backend == "host_x11":
+                return HostX11Driver(cfg)
+            if env_backend == "host_wayland":
+                return HostWaylandDriver(cfg)
     name = (override or detect_runtime_driver(cfg)).strip().lower()
     if name == "auto":
         name = detect_runtime_driver(cfg)
@@ -1517,6 +2522,10 @@ def resolve_driver(cfg: GhostDeskConfig, override: str | None = None) -> Runtime
         return ComposeDriver(cfg)
     if name == "local":
         return LocalProcessDriver(cfg)
+    if name == "host_x11":
+        return HostX11Driver(cfg)
+    if name == "host_wayland":
+        return HostWaylandDriver(cfg)
     raise ValueError(f"Unknown runtime driver: {name!r}")
 
 
@@ -1531,7 +2540,7 @@ def run_system_doctor(
     driver: RuntimeDriver | None = None,
 ) -> dict[str, Any]:
     """Comprehensive readiness diagnostics across binaries, `/dev/shm`, userns, GPU nodes, OCR, and static UI."""
-    resolved_driver = driver or resolve_driver(cfg)
+    resolved_driver = driver or resolve_driver(cfg, env_name=env_name)
 
     chrome_bin = (
         ("/opt/google/chrome/chrome" if Path("/opt/google/chrome/chrome").is_file() else None)
@@ -1613,10 +2622,18 @@ def run_system_doctor(
         pass
     userns_ok = (max_userns is None or max_userns > 0) and (apparmor_restrict in (None, 0))
 
+    drm_nodes = discover_drm_nodes()
+    nvidia_cdi_present = has_nvidia_cdi()
     gpu_nodes = {
-        "intel_renderD128": Path("/dev/dri/renderD128").exists(),
-        "nvidia_renderD129": Path("/dev/dri/renderD129").exists(),
+        "intel_render": drm_nodes["intel"]["render"],
+        "intel_render_present": Path(drm_nodes["intel"]["render"]).exists(),
+        "intel_card": drm_nodes["intel"]["card"],
+        "nvidia_render": drm_nodes["nvidia"]["render"],
+        "nvidia_render_present": Path(drm_nodes["nvidia"]["render"]).exists(),
+        "nvidia_card": drm_nodes["nvidia"]["card"],
+        "nvidia_cdi": nvidia_cdi_present,
         "nvidia_cdi_yaml": Path("/etc/cdi/nvidia.yaml").exists() or Path("/var/run/cdi/nvidia.yaml").exists(),
+        "nvidia_offload_attached": nvidia_offload_attached(cfg.gpu_mode),
         "wsl2_dxg": Path("/dev/dxg").exists(),
     }
 
@@ -1631,6 +2648,7 @@ def run_system_doctor(
             "compose.yaml",
             "compose.restore.yaml",
             "compose.intel.yaml",
+            "compose.intel-nvidia.yaml",
             "compose.nvidia.yaml",
             "compose.wsl2.yaml",
         )

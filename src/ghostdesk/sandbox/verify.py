@@ -7,7 +7,7 @@ action completes:
    (`settled = True`).
 2. Computes total pre-vs-post `frame_diff_ratio`, structural deltas (`url_after`, `title_after`,
    `active_window_after`, `focused_after`, `added_summary`, `removed_summary`), modal/popup
-   occlusion warnings, and HITL `needs_human` checks.
+   occlusion warnings, and `needs_human` reporting.
 """
 
 from __future__ import annotations

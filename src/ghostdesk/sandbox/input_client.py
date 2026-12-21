@@ -27,6 +27,7 @@ import math
 import os
 import random
 import shutil
+import sys
 from collections.abc import Callable
 from typing import Any
 
@@ -694,9 +695,258 @@ def sample_inter_key_delay_ms(
     return int(max(18.0, min(320.0, val)))
 
 
+# ---------------------------------------------------------------------------
+# Native X11 execution mode (`xdotool` + X11 clipboard).
+#
+# The same humanization planner is reused: only the *transport* of each planned
+# pointer/key event changes (X11 helpers instead of `wlr-inputd` RPC).
+# ---------------------------------------------------------------------------
+
+X11_BACKEND = "x11"
+
+# X11 core pointer button numbers.
+X11_BUTTON_IDS: dict[str, int] = {"left": 1, "middle": 2, "right": 3}
+X11_BUTTON_NAMES: dict[int, str] = {v: k for k, v in X11_BUTTON_IDS.items()}
+
+# X11 wheel "buttons": 4/5 vertical, 6/7 horizontal (one click == one notch).
+X11_WHEEL_BUTTONS: dict[str, int] = {"up": 4, "down": 5, "left": 6, "right": 7}
+
+# Other names X clipboard tooling (`xclip`/`xsel`) and GTK accept for text.
+X11_TEXT_MIME_ALIASES = frozenset(
+    {"text/plain", "text/plain;charset=utf-8", "utf8_string", "string", "text"}
+)
+
+# `xdotool` modifier spellings for chord strings (`ctrl+shift+a`).
+_X11_MODIFIER_CHORD_NAMES: dict[str, str] = {
+    "Control_L": "ctrl",
+    "Control_R": "ctrl",
+    "Shift_L": "shift",
+    "Shift_R": "shift",
+    "Alt_L": "alt",
+    "Alt_R": "alt",
+    "Super_L": "super",
+    "Super_R": "super",
+}
+
+# Exact X11 keysym spellings for single key down/up events. `Control_L` is sent
+# as `ctrl` (xdotool's alias for the same keysym); the right-hand variants keep
+# their exact keysym so a `Control_R` release never releases `Control_L`.
+_X11_KEY_EVENT_NAMES: dict[str, str] = {
+    "Control_L": "ctrl",
+    "Control_R": "Control_R",
+    "Shift_L": "shift",
+    "Shift_R": "Shift_R",
+    "Alt_L": "alt",
+    "Alt_R": "Alt_R",
+    "Super_L": "super",
+    "Super_R": "Super_R",
+    "Meta_L": "Meta_L",
+    "Meta_R": "Meta_R",
+    # A literal `+` cannot appear inside an `xdotool` chord (`ctrl++` splits on
+    # `+`); the `plus` keysym is the same physical key.
+    "+": "plus",
+}
+
+
+def x11_backend_enabled(backend: str | None = None) -> bool:
+    """Whether GhostDesk should drive real X11 input instead of `wlr-inputd`."""
+    explicit = str(backend or "").strip().lower()
+    if explicit:
+        return explicit == X11_BACKEND
+    return os.environ.get("GHOSTDESK_BACKEND", "").strip().lower() == X11_BACKEND
+
+
+def x11_key_event_name(keysym: str) -> str:
+    """Map a GhostDesk/XKB keysym onto the `xdotool keydown`/`keyup` name."""
+    raw = str(keysym or "").strip() or "space"
+    return _X11_KEY_EVENT_NAMES.get(raw, raw)
+
+
+def x11_chord_name(modifiers: list[str], main_keysym: str | None) -> str:
+    """Build an `xdotool key` chord (`ctrl+shift+a`) from parsed keysyms."""
+    parts: list[str] = []
+    for mod in modifiers or []:
+        name = _X11_MODIFIER_CHORD_NAMES.get(str(mod), x11_key_event_name(str(mod)))
+        if name and name not in parts:
+            parts.append(name)
+    if main_keysym:
+        chords: str = x11_key_event_name(main_keysym)
+        # A literal `+` key must survive chord joining (`ctrl++` is not valid).
+        parts.append(chords)
+    return "+".join(parts)
+
+
+def parse_x11_mouselocation(text: str) -> tuple[float, float] | None:
+    """Parse `xdotool getmouselocation --shell` output into `(x, y)` (pure)."""
+    found: dict[str, float] = {}
+    for raw_line in str(text or "").splitlines():
+        key, _, value = raw_line.strip().partition("=")
+        key = key.strip().upper()
+        if key not in ("X", "Y"):
+            continue
+        try:
+            found[key] = float(value.strip())
+        except ValueError:
+            continue
+    if "X" in found and "Y" in found:
+        return (found["X"], found["Y"])
+    return None
+
+
+# X11 selection protocol atoms that are bookkeeping, not clipboard content.
+# Filtering them out of the offered-target list keeps clipboard backup/restore
+# from trying to read `TIMESTAMP`/`TARGETS` as if it were user content.
+_X11_CLIPBOARD_PROTOCOL_ATOMS = frozenset(
+    {
+        "TIMESTAMP",
+        "TARGETS",
+        "SAVE_TARGETS",
+        "MULTIPLE",
+        "DELETE",
+        "INSERT_SELECTION",
+        "INSERT_PROPERTY",
+    }
+)
+
+
+def filter_x11_clipboard_targets(names: list[str]) -> list[str]:
+    """Drop X11 selection-protocol atoms, keeping only real content targets (pure)."""
+    out: list[str] = []
+    for raw in names or []:
+        name = str(raw or "").strip()
+        if not name or name.upper() in _X11_CLIPBOARD_PROTOCOL_ATOMS:
+            continue
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def is_x11_text_mime(mime_type: str | None) -> bool:
+    """Whether a MIME type carries text that can be read/written as a string."""
+    norm = str(mime_type or "").strip().lower().split(";")[0].strip()
+    if not norm:
+        return False
+    return norm.startswith("text/") or norm in X11_TEXT_MIME_ALIASES
+
+
+# Small GTK3 clipboard helper used when neither `xclip` nor `xsel` is installed.
+# It is executed through `python3 -c` (never in-process) so the asyncio event
+# loop is never blocked by an X11 selection round-trip, and writes keep a
+# process alive to own the selection (X11 selections die with their owner).
+_X11_CLIPBOARD_HELPER = r'''
+import os
+import sys
+
+
+def fail(code, msg=""):
+    if msg:
+        sys.stderr.write(str(msg) + "\n")
+    raise SystemExit(code)
+
+
+mode = sys.argv[1] if len(sys.argv) > 1 else "read-text"
+mime = sys.argv[2] if len(sys.argv) > 2 else "text/plain;charset=utf-8"
+try:
+    hold_s = float(sys.argv[3]) if len(sys.argv) > 3 else 0.0
+except ValueError:
+    hold_s = 0.0
+
+display_name = (
+    os.environ.get("GHOSTDESK_CLIPBOARD_DISPLAY")
+    or os.environ.get("DISPLAY")
+    or ":0"
+)
+
+try:
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk
+except Exception as exc:
+    fail(3, "gtk-unavailable: %s" % (exc,))
+
+try:
+    Gtk.init_check([])
+    display = Gdk.Display.open(display_name)
+except Exception as exc:
+    fail(4, "display-open-failed: %s" % (exc,))
+if display is None:
+    fail(4, "display-open-failed: %s" % (display_name,))
+
+clipboard = Gtk.Clipboard.get_for_display(display, Gdk.SELECTION_CLIPBOARD)
+
+if mode == "targets":
+    try:
+        ok, atoms = clipboard.wait_for_targets()
+    except Exception:
+        ok, atoms = False, ()
+    names = []
+    for atom in atoms or ():
+        try:
+            names.append(atom.name())
+        except Exception:
+            pass
+    if not ok:
+        fail(5)
+    sys.stdout.write("\n".join(names))
+    raise SystemExit(0)
+
+if mode == "read-text":
+    text = clipboard.wait_for_text()
+    if text is None:
+        fail(5)
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    raise SystemExit(0)
+
+if mode == "read":
+    atom = Gdk.Atom.intern(mime, False)
+    selection = clipboard.wait_for_contents(atom)
+    if selection is None:
+        fail(5)
+    payload = selection.get_data()
+    if payload is None:
+        fail(5)
+    sys.stdout.buffer.write(bytes(payload))
+    raise SystemExit(0)
+
+if mode == "write":
+    payload = sys.stdin.buffer.read()
+    text_targets = ("UTF8_STRING", "STRING", "TEXT")
+    if mime.split(";")[0].strip().lower().startswith("text/") or mime in text_targets:
+        try:
+            text = payload.decode("utf-8")
+        except UnicodeDecodeError:
+            text = payload.decode("utf-8", "replace")
+        clipboard.set_text(text, -1)
+    else:
+        atom = Gdk.Atom.intern(mime, False)
+
+        def _provide(clip, selection, info, data):
+            selection.set(atom, 8, payload)
+
+        def _clear(clip, data):
+            return None
+
+        clipboard.set_with_data([atom], _provide, _clear, payload)
+    clipboard.store()
+    if hold_s > 0:
+        GLib.timeout_add(int(max(0.05, hold_s) * 1000), Gtk.main_quit)
+    else:
+        GLib.timeout_add_seconds(3600, Gtk.main_quit)
+    Gtk.main()
+    raise SystemExit(0)
+
+if mode == "clear":
+    clipboard.clear()
+    clipboard.store()
+    raise SystemExit(0)
+
+fail(2, "unknown-mode")
+'''
+
+
 class HumanizedInputClient(ChildTrackerMixin):
     """Async humanized pointer & keyboard client driving `wlr-inputd` over Unix domain socket."""
-
     def __init__(
         self,
         socket_path: str | None = None,
@@ -704,11 +954,15 @@ class HumanizedInputClient(ChildTrackerMixin):
         trajectory_callback: Callable[[dict[str, Any]], Any] | None = None,
         rng_seed: int | None = None,
         child_tracker: Any = None,
+        backend: str | None = None,
+        display: str | None = None,
     ) -> None:
         xdg_dir = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
         self.socket_path = socket_path or os.environ.get(
             "GHOSTDESK_INPUTD_SOCK", os.path.join(xdg_dir, "wlr-inputd.sock")
         )
+        self.backend = X11_BACKEND if x11_backend_enabled(backend) else "wayland"
+        self.display = str(display or os.environ.get("DISPLAY") or ":10").strip() or ":10"
         self.screen_w, self.screen_h = int(screen_size[0]), int(screen_size[1])
         self._cur_x: float = round(self.screen_w * 0.5, 2)
         self._cur_y: float = round(self.screen_h * 0.5, 2)
@@ -725,6 +979,14 @@ class HumanizedInputClient(ChildTrackerMixin):
         self._inflight_child_pids: set[int] = set()
         self._held_buttons: set[str] = set()
         self._held_keys: list[str] = []
+        # X11 mode state: the helper process that currently owns CLIPBOARD and
+        # the cached GTK-capable interpreter probe ("" = none found).
+        self._x11_clipboard_proc: asyncio.subprocess.Process | None = None
+        self._x11_gtk_python_cached: str | None = None
+
+    @property
+    def is_x11(self) -> bool:
+        return self.backend == X11_BACKEND
 
     @property
     def held_buttons(self) -> list[str]:
@@ -747,7 +1009,368 @@ class HumanizedInputClient(ChildTrackerMixin):
         except Exception as exc:  # pragma: no cover - defensive
             logger.debug("trajectory_callback error ignored: %s", exc)
 
+    # ------------------------------------------------------------------
+    # Native X11 transport (`xdotool` + X11 clipboard)
+    # ------------------------------------------------------------------
+
+    def _x11_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        env["XDG_SESSION_TYPE"] = "x11"
+        env.pop("WAYLAND_DISPLAY", None)
+        env.pop("SWAYSOCK", None)
+        return env
+
+    async def _run_xdotool(self, args: list[str], timeout: float = 5.0) -> tuple[int, str, str]:
+        """Run one `xdotool` invocation against `DISPLAY` (single choke point for tests)."""
+        xdo = shutil.which("xdotool")
+        if not xdo:
+            return (127, "", "xdotool binary not found")
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                xdo,
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._x11_env(),
+            )
+            self._track_child_proc(proc)
+            out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            return (
+                proc.returncode or 0,
+                out_b.decode("utf-8", errors="replace"),
+                err_b.decode("utf-8", errors="replace"),
+            )
+        except asyncio.CancelledError:
+            await asyncio.shield(self._kill_and_reap(proc))
+            raise
+        except asyncio.TimeoutError:
+            await self._kill_and_reap(proc)
+            return (124, "", "xdotool timed out")
+        except Exception as exc:
+            await self._kill_and_reap(proc)
+            return (1, "", str(exc))
+        finally:
+            self._untrack_child_proc(proc)
+
+    async def _x11_move_path(
+        self,
+        points: list[list[float | int]],
+        duration_ms: float,
+    ) -> bool:
+        """Replay a planned pointer trajectory through chained `xdotool mousemove --sync` steps."""
+        args: list[str] = []
+        last: tuple[int, int] | None = None
+        for point in points:
+            px = int(round(float(point[0])))
+            py = int(round(float(point[1])))
+            dt_ms = float(point[2]) if len(point) > 2 else 10.0
+            if (px, py) != last:
+                args.extend(["mousemove", "--sync", str(px), str(py)])
+                last = (px, py)
+            if dt_ms > 0:
+                args.extend(["sleep", f"{min(max(dt_ms, 1.0), 200.0) / 1000.0:.3f}"])
+        if not args:
+            return True
+        timeout = max(5.0, float(duration_ms) / 1000.0 + 6.0)
+        rc, _, err = await self._run_xdotool(args, timeout=timeout)
+        if rc != 0:
+            logger.warning("xdotool pointer path failed rc=%s: %s", rc, (err or "").strip()[:200])
+        return rc == 0
+
+    async def _x11_key_chord(self, chord: str, timeout: float = 4.0) -> bool:
+        """Send one atomic key chord (`ctrl+c`) via `xdotool key --clearmodifiers`."""
+        if not chord:
+            return False
+        rc, _, err = await self._run_xdotool(
+            ["key", "--clearmodifiers", chord], timeout=timeout
+        )
+        if rc != 0:
+            logger.warning("xdotool key %r failed rc=%s: %s", chord, rc, (err or "").strip()[:200])
+        return rc == 0
+
+    async def _x11_scroll_chain(self, steps: list[list[float | int]]) -> int:
+        """Replay planned inertial scroll steps as X11 wheel button clicks."""
+        args: list[str] = []
+        acc_x = 0.0
+        acc_y = 0.0
+        clicks = 0
+        max_clicks = 120
+        for step in steps:
+            acc_x += float(step[0]) / WAYLAND_AXIS_UNITS_PER_NOTCH
+            acc_y += float(step[1]) / WAYLAND_AXIS_UNITS_PER_NOTCH
+            dt_ms = float(step[2]) if len(step) > 2 else 12.0
+
+            ticks_y = int(acc_y) if acc_y > 0 else -int(-acc_y)
+            acc_y -= ticks_y
+            ticks_x = int(acc_x) if acc_x > 0 else -int(-acc_x)
+            acc_x -= ticks_x
+
+            for _ in range(min(abs(ticks_y), max(0, max_clicks - clicks))):
+                args.extend(["click", str(X11_WHEEL_BUTTONS["down" if ticks_y > 0 else "up"])])
+                clicks += 1
+            for _ in range(min(abs(ticks_x), max(0, max_clicks - clicks))):
+                args.extend(["click", str(X11_WHEEL_BUTTONS["right" if ticks_x > 0 else "left"])])
+                clicks += 1
+            if dt_ms > 0:
+                args.extend(["sleep", f"{min(max(dt_ms, 1.0), 400.0) / 1000.0:.3f}"])
+
+        if not args:
+            return 0
+        rc, _, err = await self._run_xdotool(args, timeout=max(5.0, 0.02 * clicks + 6.0))
+        if rc != 0:
+            logger.warning("xdotool scroll failed rc=%s: %s", rc, (err or "").strip()[:200])
+        return clicks
+
+    @staticmethod
+    def _x11_clipboard_tool() -> str | None:
+        for name in ("xclip", "xsel"):
+            path = shutil.which(name)
+            if path:
+                return path
+        return None
+
+    async def _run_clipboard_cmd(
+        self,
+        argv: list[str],
+        *,
+        stdin_data: bytes | None = None,
+        timeout: float = 4.0,
+    ) -> tuple[int, bytes, str]:
+        """Run one clipboard helper command, always off the event loop thread."""
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE if stdin_data is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._x11_env(),
+            )
+            self._track_child_proc(proc)
+            out_b, err_b = await asyncio.wait_for(
+                proc.communicate(input=stdin_data), timeout=timeout
+            )
+            return (
+                proc.returncode or 0,
+                out_b or b"",
+                (err_b or b"").decode("utf-8", errors="replace"),
+            )
+        except asyncio.CancelledError:
+            await asyncio.shield(self._kill_and_reap(proc))
+            raise
+        except asyncio.TimeoutError:
+            await self._kill_and_reap(proc)
+            return (124, b"", "clipboard helper timed out")
+        except Exception as exc:
+            await self._kill_and_reap(proc)
+            return (1, b"", str(exc))
+        finally:
+            self._untrack_child_proc(proc)
+
+    async def _x11_gtk_python(self) -> str | None:
+        """Resolve a Python interpreter that can import GTK3 for the clipboard helper."""
+        cached = getattr(self, "_x11_gtk_python_cached", None)
+        if cached is not None:
+            return cached or None
+
+        candidates: list[str] = []
+        for cand in (sys.executable, "/usr/bin/python3", shutil.which("python3")):
+            if cand and cand not in candidates:
+                candidates.append(cand)
+        probe = (
+            "import gi;gi.require_version('Gtk','3.0');"
+            "from gi.repository import Gtk,Gdk;"
+            "print('ok')"
+        )
+        resolved = ""
+        for cand in candidates:
+            rc, out, _ = await self._run_clipboard_cmd(
+                [cand, "-c", probe], timeout=8.0
+            )
+            if rc == 0 and b"ok" in out:
+                resolved = cand
+                break
+        self._x11_gtk_python_cached = resolved
+        if not resolved:
+            logger.warning("No GTK3-capable python3 found for the X11 clipboard helper")
+        return resolved or None
+
+    async def _x11_kill_clipboard_holder(self) -> None:
+        """Release the helper process that currently owns the X11 selection."""
+        proc = getattr(self, "_x11_clipboard_proc", None)
+        if proc is None:
+            return
+        self._x11_clipboard_proc = None
+        try:
+            self._untrack_child_proc(proc)
+        except Exception:
+            pass
+        try:
+            if getattr(proc, "returncode", None) is None:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=1.5)
+        except Exception:
+            pass
+
+    async def _x11_clipboard_targets(self) -> list[str]:
+        tool = self._x11_clipboard_tool()
+        if tool and os.path.basename(tool) == "xclip":
+            rc, out, _ = await self._run_clipboard_cmd(
+                [tool, "-selection", "clipboard", "-o", "-t", "TARGETS"], timeout=3.0
+            )
+            if rc == 0:
+                return filter_x11_clipboard_targets(
+                    [line.strip() for line in out.decode("utf-8", "replace").splitlines() if line.strip()]
+                )
+            return []
+        if tool:  # xsel
+            rc, out, _ = await self._run_clipboard_cmd(
+                [tool, "--clipboard", "--output"], timeout=3.0
+            )
+            return ["text/plain"] if rc == 0 and out else []
+
+        py = await self._x11_gtk_python()
+        if not py:
+            return []
+        rc, out, _ = await self._run_clipboard_cmd(
+            [py, "-c", _X11_CLIPBOARD_HELPER, "targets"], timeout=5.0
+        )
+        if rc != 0:
+            return []
+        return filter_x11_clipboard_targets(
+            [line.strip() for line in out.decode("utf-8", "replace").splitlines() if line.strip()]
+        )
+
+    async def _x11_clipboard_read(self, mime_type: str | None = None) -> tuple[bool, bytes]:
+        """Read the X11 CLIPBOARD selection (`xclip`/`xsel`, else a GTK helper)."""
+        tool = self._x11_clipboard_tool()
+        if tool and os.path.basename(tool) == "xclip":
+            argv = [tool, "-selection", "clipboard", "-o"]
+            if mime_type:
+                argv += ["-t", str(mime_type)]
+            rc, out, _ = await self._run_clipboard_cmd(argv, timeout=3.0)
+            return (rc == 0, out if rc == 0 else b"")
+        if tool:  # xsel
+            rc, out, _ = await self._run_clipboard_cmd(
+                [tool, "--clipboard", "--output"], timeout=3.0
+            )
+            return (rc == 0, out if rc == 0 else b"")
+
+        py = await self._x11_gtk_python()
+        if not py:
+            return (False, b"")
+        if mime_type and not is_x11_text_mime(mime_type):
+            rc, out, _ = await self._run_clipboard_cmd(
+                [py, "-c", _X11_CLIPBOARD_HELPER, "read", str(mime_type)], timeout=5.0
+            )
+            return (rc == 0, out if rc == 0 else b"")
+        rc, out, _ = await self._run_clipboard_cmd(
+            [py, "-c", _X11_CLIPBOARD_HELPER, "read-text"], timeout=5.0
+        )
+        return (rc == 0, out if rc == 0 else b"")
+
+    async def _x11_clipboard_write(self, data: bytes | None, mime_type: str | None = None) -> bool:
+        """Write/clear the X11 CLIPBOARD selection and verify the write landed."""
+        mime = str(mime_type or "text/plain;charset=utf-8")
+
+        if data is None:
+            await self._x11_kill_clipboard_holder()
+            tool = self._x11_clipboard_tool()
+            if tool and os.path.basename(tool) == "xclip":
+                rc, _, _ = await self._run_clipboard_cmd(
+                    [tool, "-selection", "clipboard", "-i"], stdin_data=b"", timeout=3.0
+                )
+                return rc == 0
+            if tool:  # xsel
+                rc, _, _ = await self._run_clipboard_cmd(
+                    [tool, "--clipboard", "--input"], stdin_data=b"", timeout=3.0
+                )
+                return rc == 0
+            py = await self._x11_gtk_python()
+            if not py:
+                return False
+            rc, _, _ = await self._run_clipboard_cmd(
+                [py, "-c", _X11_CLIPBOARD_HELPER, "clear"], timeout=5.0
+            )
+            return rc == 0
+
+        tool = self._x11_clipboard_tool()
+        if tool and os.path.basename(tool) == "xclip":
+            rc, _, _ = await self._run_clipboard_cmd(
+                [tool, "-selection", "clipboard", "-i", "-t", mime],
+                stdin_data=data,
+                timeout=4.0,
+            )
+            return rc == 0
+        if tool:  # xsel: text only
+            rc, _, _ = await self._run_clipboard_cmd(
+                [tool, "--clipboard", "--input"], stdin_data=data, timeout=4.0
+            )
+            return rc == 0
+
+        py = await self._x11_gtk_python()
+        if not py:
+            return False
+        await self._x11_kill_clipboard_holder()
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                py,
+                "-c",
+                _X11_CLIPBOARD_HELPER,
+                "write",
+                mime,
+                "0",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                env=self._x11_env(),
+                start_new_session=True,
+            )
+            self._track_child_proc(proc)
+            assert proc.stdin is not None
+            proc.stdin.write(data)
+            await proc.stdin.drain()
+            proc.stdin.close()
+            # The helper owns the selection for as long as it lives; give it a
+            # moment to take ownership and fail fast if GTK refused to start.
+            await asyncio.sleep(0.12)
+            if proc.returncode is not None:
+                err_b = b""
+                try:
+                    if proc.stderr is not None:
+                        err_b = await asyncio.wait_for(proc.stderr.read(), timeout=1.0)
+                except Exception:
+                    pass
+                logger.warning(
+                    "GTK clipboard helper exited early rc=%s: %s",
+                    proc.returncode,
+                    err_b.decode("utf-8", errors="replace").strip()[:200],
+                )
+                self._untrack_child_proc(proc)
+                return False
+            self._x11_clipboard_proc = proc
+        except Exception as exc:
+            logger.debug("GTK clipboard write failed: %s", exc)
+            await self._kill_and_reap(proc)
+            self._untrack_child_proc(proc)
+            return False
+
+        expect = data if is_x11_text_mime(mime) else None
+        for _ in range(12):
+            ok, cur = await self._x11_clipboard_read(mime)
+            if ok and (expect is None or cur == expect):
+                return True
+            await asyncio.sleep(0.04)
+        return False
+
+
     async def _ensure_connected(self) -> bool:
+        if self.is_x11:
+            # X11 has no `wlr-inputd` socket: every X11 code path uses `xdotool`.
+            return False
         if self._writer is not None and not self._writer.is_closing():
             return True
         self._reader = None
@@ -767,6 +1390,9 @@ class HumanizedInputClient(ChildTrackerMixin):
             return False
 
     async def close(self) -> None:
+        if self.is_x11:
+            await self._x11_kill_clipboard_holder()
+            return
         async with self._sock_lock:
             if self._writer is not None:
                 try:
@@ -813,6 +1439,17 @@ class HumanizedInputClient(ChildTrackerMixin):
             return None
 
     async def ping(self) -> dict[str, Any]:
+        if self.is_x11:
+            await self.get_pos()
+            return {
+                "ok": True,
+                "backend": X11_BACKEND,
+                "display": self.display,
+                "x": self._cur_x,
+                "y": self._cur_y,
+                "width": self.screen_w,
+                "height": self.screen_h,
+            }
         resp = await self._rpc({"op": "ping"}, timeout=2.0)
         if resp and resp.get("ok"):
             return resp
@@ -827,6 +1464,12 @@ class HumanizedInputClient(ChildTrackerMixin):
 
     async def get_pos(self) -> tuple[float, float]:
         """Query live cursor coordinates from `wlr-inputd` (never resets or teleports cursor)."""
+        if self.is_x11:
+            rc, out, _ = await self._run_xdotool(["getmouselocation", "--shell"], timeout=2.0)
+            pos = parse_x11_mouselocation(out) if rc == 0 else None
+            if pos is not None:
+                self._cur_x, self._cur_y = float(pos[0]), float(pos[1])
+            return (self._cur_x, self._cur_y)
         resp = await self._rpc({"op": "get_pos"}, timeout=2.0)
         if resp and resp.get("ok") and "x" in resp and "y" in resp:
             self._cur_x = float(resp["x"])
@@ -836,6 +1479,19 @@ class HumanizedInputClient(ChildTrackerMixin):
     async def set_extent(self, width: int, height: int) -> dict[str, Any]:
         self.screen_w = max(1, int(width))
         self.screen_h = max(1, int(height))
+        if self.is_x11:
+            rc, out, _ = await self._run_xdotool(["getdisplaygeometry"], timeout=3.0)
+            parts = out.split() if rc == 0 else []
+            if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+                self.screen_w = max(1, int(parts[0]))
+                self.screen_h = max(1, int(parts[1]))
+            return {
+                "ok": True,
+                "backend": X11_BACKEND,
+                "display": self.display,
+                "width": self.screen_w,
+                "height": self.screen_h,
+            }
         resp = await self._rpc({"op": "set_extent", "width": self.screen_w, "height": self.screen_h})
         return resp or {"ok": True, "fallback": True, "width": self.screen_w, "height": self.screen_h}
 
@@ -932,21 +1588,31 @@ class HumanizedInputClient(ChildTrackerMixin):
         )
 
         timeout_s = max(5.0, plan["duration_ms"] / 1000.0 + 4.0)
-        resp = await self._rpc({"op": "path", "points": points}, timeout=timeout_s)
-        if resp is None:
-            # Fallback to paced swaymsg cursor moves if wlr-inputd is temporarily down
-            stride = max(1, len(points) // 10)
-            for idx in range(0, len(points), stride):
-                px, py, dt = points[idx]
-                await self._sway_cursor_fallback(["set", str(int(round(px))), str(int(round(py)))])
-                await asyncio.sleep(min(0.05, (dt * stride) / 1000.0))
-            await self._sway_cursor_fallback(["set", str(int(round(target_x))), str(int(round(target_y)))])
+        if self.is_x11:
+            await self._x11_move_path(points, plan["duration_ms"])
+        else:
+            resp = await self._rpc({"op": "path", "points": points}, timeout=timeout_s)
+            if resp is None:
+                # Fallback to paced swaymsg cursor moves if wlr-inputd is temporarily down
+                stride = max(1, len(points) // 10)
+                for idx in range(0, len(points), stride):
+                    px, py, dt = points[idx]
+                    await self._sway_cursor_fallback(["set", str(int(round(px))), str(int(round(py)))])
+                    await asyncio.sleep(min(0.05, (dt * stride) / 1000.0))
+                await self._sway_cursor_fallback(["set", str(int(round(target_x))), str(int(round(target_y)))])
 
         self._cur_x = round(float(target_x), 2)
         self._cur_y = round(float(target_y), 2)
         return plan
 
     async def _button_event(self, button: str, state: str) -> None:
+        if self.is_x11:
+            btn_id = X11_BUTTON_IDS.get(str(button or "left").strip().lower(), 1)
+            sub = "mousedown" if state == "down" else "mouseup"
+            rc, _, err = await self._run_xdotool([sub, str(btn_id)], timeout=3.0)
+            if rc != 0:
+                logger.warning("xdotool %s %s failed rc=%s: %s", sub, btn_id, rc, (err or "").strip()[:200])
+            return
         resp = await self._rpc({"op": "button", "button": button, "state": state}, timeout=3.0)
         if resp is None:
             btn_map = {"left": "button1", "middle": "button2", "right": "button3"}
@@ -954,6 +1620,13 @@ class HumanizedInputClient(ChildTrackerMixin):
             await self._sway_cursor_fallback([action, btn_map.get(button, "button1")])
 
     async def _key_event(self, keysym: str, state: str) -> None:
+        if self.is_x11:
+            name = x11_key_event_name(keysym)
+            sub = "keydown" if state == "down" else "keyup"
+            rc, _, err = await self._run_xdotool([sub, name], timeout=3.0)
+            if rc != 0:
+                logger.warning("xdotool %s %s failed rc=%s: %s", sub, name, rc, (err or "").strip()[:200])
+            return
         resp = await self._rpc({"op": "key", "key": keysym, "state": state}, timeout=3.0)
         if resp is None and state == "down":
             # Fallback single press via wtype when socket unavailable
@@ -1037,9 +1710,17 @@ class HumanizedInputClient(ChildTrackerMixin):
                     drift_ang = self._rng.uniform(0.0, 2.0 * math.pi)
                     dx_m = max(0.0, min(float(self.screen_w - 1), tx + math.cos(drift_ang) * drift_r))
                     dy_m = max(0.0, min(float(self.screen_h - 1), ty + math.sin(drift_ang) * drift_r))
-                    resp = await self._rpc({"op": "move_abs", "x": round(dx_m, 2), "y": round(dy_m, 2)}, timeout=2.0)
-                    if resp is None:
-                        await self._sway_cursor_fallback(["set", str(int(round(dx_m))), str(int(round(dy_m)))])
+                    if self.is_x11:
+                        await self._run_xdotool(
+                            ["mousemove", "--sync", str(int(round(dx_m))), str(int(round(dy_m)))],
+                            timeout=2.0,
+                        )
+                    else:
+                        resp = await self._rpc(
+                            {"op": "move_abs", "x": round(dx_m, 2), "y": round(dy_m, 2)}, timeout=2.0
+                        )
+                        if resp is None:
+                            await self._sway_cursor_fallback(["set", str(int(round(dx_m))), str(int(round(dy_m)))])
                     self._cur_x, self._cur_y = round(dx_m, 2), round(dy_m, 2)
                     await asyncio.sleep((dwell_ms * 0.45) / 1000.0)
                 else:
@@ -1334,18 +2015,21 @@ class HumanizedInputClient(ChildTrackerMixin):
             }
 
         total_ms = sum(int(s[2]) for s in steps)
-        resp = await self._rpc(
-            {"op": "scroll_steps", "steps": steps},
-            timeout=max(5.0, total_ms / 1000.0 + 4.0),
-        )
-        if resp is None:
-            # Fallback discrete wheel taps via swaymsg seat cursor
-            ticks_y = max(1, round(abs(axis_dy) / WAYLAND_AXIS_UNITS_PER_NOTCH)) if abs(axis_dy) >= 1 else 0
-            btn = "button5" if axis_dy > 0 else "button4"
-            for _ in range(min(ticks_y, 30)):
-                await self._sway_cursor_fallback(["press", btn])
-                await self._sway_cursor_fallback(["release", btn])
-                await asyncio.sleep(0.018)
+        if self.is_x11:
+            await self._x11_scroll_chain(steps)
+        else:
+            resp = await self._rpc(
+                {"op": "scroll_steps", "steps": steps},
+                timeout=max(5.0, total_ms / 1000.0 + 4.0),
+            )
+            if resp is None:
+                # Fallback discrete wheel taps via swaymsg seat cursor
+                ticks_y = max(1, round(abs(axis_dy) / WAYLAND_AXIS_UNITS_PER_NOTCH)) if abs(axis_dy) >= 1 else 0
+                btn = "button5" if axis_dy > 0 else "button4"
+                for _ in range(min(ticks_y, 30)):
+                    await self._sway_cursor_fallback(["press", btn])
+                    await self._sway_cursor_fallback(["release", btn])
+                    await asyncio.sleep(0.018)
 
         return {
             "steps": len(steps),
@@ -1538,6 +2222,25 @@ class HumanizedInputClient(ChildTrackerMixin):
         assert main_keysym is not None
         dwell = float(hold_ms) if hold_ms is not None else self._rng.uniform(50.0, 110.0)
 
+        if self.is_x11 and hold_ms is None:
+            # One atomic X11 chord: `xdotool key --clearmodifiers ctrl+c` never
+            # leaves a modifier stuck (physical/latched modifiers are cleared
+            # for the duration of the event and restored afterwards).
+            chord = x11_chord_name(modifiers, main_keysym)
+            await asyncio.sleep(self._rng.uniform(0.020, 0.045))
+            ok = await self._x11_key_chord(chord)
+            await asyncio.sleep(self._rng.uniform(0.025, 0.055))
+            return {
+                "keys": raw,
+                "modifiers": modifiers,
+                "key": main_keysym,
+                "hold_ms": round(dwell, 1),
+                "implied_shift_suppressed": implied_shift_suppressed,
+                "chord": chord,
+                "atomic": True,
+                "ok": ok,
+            }
+
         for mod in modifiers:
             await self._key_event(mod, "down")
             await asyncio.sleep(self._rng.uniform(0.030, 0.065))
@@ -1579,6 +2282,8 @@ class HumanizedInputClient(ChildTrackerMixin):
         `mime_type` pins the read to one offered type (`wl-paste --type`);
         `None` keeps the default (source-preferred) representation.
         """
+        if self.is_x11:
+            return await self._x11_clipboard_read(mime_type)
         wl_paste = shutil.which("wl-paste")
         if not wl_paste:
             return (False, b"")
@@ -1619,6 +2324,8 @@ class HumanizedInputClient(ChildTrackerMixin):
         Returns `[]` when wl-paste is unavailable or fails; callers then
         restore without a pinned type (plain-text口径, exactly as before).
         """
+        if self.is_x11:
+            return await self._x11_clipboard_targets()
         wl_paste = shutil.which("wl-paste")
         if not wl_paste:
             return []
@@ -1751,6 +2458,8 @@ class HumanizedInputClient(ChildTrackerMixin):
         the same pinned type so typed restores verify against their own
         representation.
         """
+        if self.is_x11:
+            return await self._x11_clipboard_write(data, mime_type)
         wl_copy = shutil.which("wl-copy")
         if not wl_copy:
             return False
@@ -1850,8 +2559,21 @@ class HumanizedInputClient(ChildTrackerMixin):
             return {"strategy_used": "none", "length": 0, "submitted": submit}
 
         chosen = self.select_text_strategy(text, requested=strategy)
+        if self.is_x11 and chosen == "unicode":
+            # No `wlr-inputd` unicode op on X11 and `xdotool type` only reaches
+            # keysyms present in the keymap: CJK/emoji goes through the X11
+            # clipboard + Ctrl+V paste instead.
+            chosen = "clipboard"
 
-        if chosen == "key":
+        if chosen == "key" and self.is_x11:
+            delay_ms = 26 if cadence == CadenceMode.FAST.value else (38 if cadence == CadenceMode.NORMAL.value else 54)
+            rc, _, err = await self._run_xdotool(
+                ["type", "--clearmodifiers", "--delay", str(delay_ms), "--", text],
+                timeout=max(6.0, len(text) * delay_ms / 1000.0 + 5.0),
+            )
+            if rc != 0:
+                logger.warning("xdotool type failed rc=%s: %s", rc, (err or "").strip()[:200])
+        elif chosen == "key":
             prev_ch: str | None = None
             for ch in text:
                 if prev_ch is not None:
@@ -1921,12 +2643,18 @@ class HumanizedInputClient(ChildTrackerMixin):
                         await asyncio.sleep(_settle_s)
                 else:
                     # Fallback if wl-copy unavailable in minimal environment
-                    resp = await self._rpc(
-                        {"op": "unicode", "text": text, "delay_ms": 18, "hold_ms": 16},
-                        timeout=max(8.0, len(text) * 0.05),
-                    )
-                    if resp is None or not resp.get("ok"):
-                        await self._wtype_fallback(["--", text])
+                    if self.is_x11:
+                        await self._run_xdotool(
+                            ["type", "--clearmodifiers", "--delay", "18", "--", text],
+                            timeout=max(8.0, len(text) * 0.05 + 5.0),
+                        )
+                    else:
+                        resp = await self._rpc(
+                            {"op": "unicode", "text": text, "delay_ms": 18, "hold_ms": 16},
+                            timeout=max(8.0, len(text) * 0.05),
+                        )
+                        if resp is None or not resp.get("ok"):
+                            await self._wtype_fallback(["--", text])
             except BaseException:
                 tier_failed = True
                 raise

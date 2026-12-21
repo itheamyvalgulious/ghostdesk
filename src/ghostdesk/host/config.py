@@ -8,6 +8,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import secrets
 import socket
@@ -15,9 +16,35 @@ import threading
 import tomllib
 from typing import Any
 
-VALID_GPU_MODES = ("intel", "nvidia", "wsl2", "cpu")
+VALID_GPU_MODES = ("intel", "nvidia", "hybrid", "wsl2", "cpu")
 VALID_RUNTIME_DRIVERS = ("auto", "podman_quadlet", "compose", "local")
+VALID_ENV_BACKENDS = ("sandbox", "host_x11", "host_wayland")
+HOST_ENV_BACKENDS = ("host_x11", "host_wayland")
+VALID_VNC_BACKENDS = ("", "auto", "x11vnc", "x0vncserver", "wayvnc", "custom")
+# Intranet penetration transport (`ghostdesk tunnel`); "" means no tunnel.
+# "cloudflare" is a named tunnel behind a DNS hostname the operator owns;
+# "cloudflare-quick" is the throwaway `*.trycloudflare.com` URL whose random
+# hostname changes whenever the service restarts.
+VALID_TUNNEL_MODES = ("", "tailscale", "cloudflare", "cloudflare-quick")
+# cloudflared transport to the Cloudflare edge; "" leaves the binary default
+# (cloudflared picks QUIC, then falls back to HTTP/2 on its own).
+VALID_TUNNEL_CF_PROTOCOLS = ("", "auto", "http2", "quic")
 ENV_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+
+
+def _pick_default_env(envs: dict[str, Any], preferred: str = "") -> str:
+    """Pick a valid `default_env` name without hardcoding `desktop10`.
+
+    Prefers `preferred` when it exists, then any host desktop env
+    (`host_x11` / `host_wayland`), else the first registered env.
+    """
+    pref = str(preferred or "").strip()
+    if pref and pref in envs:
+        return pref
+    for name, env in envs.items():
+        if str(getattr(env, "backend", "sandbox") or "sandbox") in HOST_ENV_BACKENDS:
+            return name
+    return next(iter(envs), "")
 
 
 def _parse_bool(val: Any, default: bool = False) -> bool:
@@ -56,10 +83,149 @@ def _parse_int_list(val: Any) -> list[int]:
 
 
 def _default_project_root() -> Path:
+    env_root = os.environ.get("GHOSTDESK_PROJECT_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser().resolve()
     candidate = Path(__file__).resolve().parents[3]
     if (candidate / "pyproject.toml").exists() or (candidate / "plan.md").exists():
         return candidate
     return Path.cwd()
+
+
+def resolve_config_path(config_path: str | Path | None = None) -> Path:
+    """Resolve the canonical GhostDesk config file path.
+
+    Precedence:
+    1. explicit `--config` argument
+    2. `GHOSTDESK_CONFIG` environment variable
+    3. `<project_root>/ghostdesk.toml` when it exists
+    4. legacy `<state_dir>/config.toml` when it exists
+    5. default save target `<project_root>/ghostdesk.toml`
+    """
+    explicit = str(config_path or "").strip()
+    if explicit:
+        return Path(explicit).expanduser()
+    env_cfg = os.environ.get("GHOSTDESK_CONFIG", "").strip()
+    if env_cfg:
+        return Path(env_cfg).expanduser()
+    project_root = _default_project_root()
+    root_toml = project_root / "ghostdesk.toml"
+    if root_toml.is_file():
+        return root_toml
+    legacy = _default_state_dir() / "config.toml"
+    if legacy.is_file():
+        return legacy
+    return root_toml
+
+
+def _is_root() -> bool:
+    """True when running as root (i.e. the usual `sudo ghostdesk ...` case)."""
+    try:
+        return os.geteuid() == 0
+    except AttributeError:  # pragma: no cover - non-POSIX
+        return False
+
+
+def _sudo_invoking_user() -> str:
+    """Name of the human behind `sudo`, or "" when not running under sudo.
+
+    `sudo` without `-E` resets `HOME` to `/root`, so every `~`-relative state
+    path would resolve into root's own tree and never see the operator's
+    config. Only trusted when we are actually root and `SUDO_USER` names a
+    real non-root account.
+    """
+    if not _is_root():
+        return ""
+    name = os.environ.get("SUDO_USER", "").strip()
+    return "" if not name or name == "root" else name
+
+
+def _default_state_dir() -> Path:
+    """Default state directory, `~/.local/share/ghostdesk` of the real user.
+
+    `GHOSTDESK_STATE_DIR` always wins. Under `sudo` (euid 0 with `SUDO_USER`)
+    the invoking user's home is used instead of root's, otherwise
+    `sudo ghostdesk ...` would read/write `/root/.local/share/ghostdesk`.
+    """
+    env_dir = os.environ.get("GHOSTDESK_STATE_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    sudo_user = _sudo_invoking_user()
+    if sudo_user:
+        try:
+            home = pwd.getpwnam(sudo_user).pw_dir
+        except KeyError:
+            home = ""
+        if home:
+            return Path(home) / ".local/share/ghostdesk"
+    return Path("~/.local/share/ghostdesk").expanduser()
+
+
+def _state_file_owner(target: Path) -> tuple[int, int] | None:
+    """`(uid, gid)` a state file written as root must end up owned by.
+
+    Prefers the file's current owner (a pre-existing user-owned config must
+    not turn `root:root` just because `sudo ghostdesk ...` rewrote it). For a
+    brand-new/root-owned file it falls back to the `SUDO_USER` account, but
+    only inside that user's home: a system-wide path such as
+    `/etc/ghostdesk/config.toml` must stay root-owned. Returns None when not
+    root / nothing to preserve.
+    """
+    if not _is_root():
+        return None
+    try:
+        st = target.stat()
+    except OSError:
+        st = None
+    else:
+        if st.st_uid != 0:
+            return (st.st_uid, st.st_gid)
+    sudo_user = _sudo_invoking_user()
+    if sudo_user:
+        try:
+            pw = pwd.getpwnam(sudo_user)
+        except KeyError:
+            return None
+        try:
+            home = Path(pw.pw_dir).resolve()
+            in_home = Path(target).expanduser().resolve().is_relative_to(home)
+        except (OSError, RuntimeError, ValueError):  # pragma: no cover - odd paths
+            in_home = False
+        return (pw.pw_uid, pw.pw_gid) if in_home else None
+    return None
+
+
+def _chown_posix(path: Path, owner: tuple[int, int] | None) -> bool:
+    """Best-effort `chown(path, owner)`; never raises, False when skipped/failed."""
+    if owner is None:
+        return False
+    try:
+        os.chown(path, owner[0], owner[1])
+        return True
+    except (OSError, NotImplementedError, AttributeError):  # pragma: no cover
+        return False
+
+
+def _mkdir_owned(path: Path, owner: tuple[int, int] | None) -> None:
+    """`mkdir(parents=True)` as root, handing every newly created dir to `owner`.
+
+    A state dir created under `sudo` would otherwise leave root-owned
+    directories in the operator's home, which their own later runs cannot
+    write into. Only directories this call actually creates are chowned.
+    """
+    if path.is_dir():
+        return
+    missing: list[Path] = []
+    probe = path
+    while not probe.exists():
+        missing.append(probe)
+        parent = probe.parent
+        if parent == probe:
+            break
+        probe = parent
+    path.mkdir(parents=True, exist_ok=True)
+    for created in reversed(missing):  # shallow -> deep
+        _chown_posix(created, owner)
 
 
 def _toml_value(value: Any) -> str:
@@ -182,13 +348,19 @@ def _config_file_lock(target: Path, *, exclusive: bool):
                 except OSError:
                     pass
         return
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_owner = _state_file_owner(lock_path)
+    _mkdir_owned(lock_path.parent, lock_owner)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         try:
             os.fchmod(fd, 0o600)
         except OSError:
             pass
+        if lock_owner is not None:
+            try:
+                os.fchown(fd, lock_owner[0], lock_owner[1])
+            except OSError:  # pragma: no cover - exotic filesystem
+                pass
         fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
         held_map[key] = {"fd": fd, "exclusive": bool(exclusive), "depth": 1}
         try:
@@ -224,6 +396,19 @@ class SandboxEnvConfig:
     name: str = "default"
     enabled: bool = True
     profile: str = "default"
+    # Where the environment lives: "sandbox" (container/local sway sandbox),
+    # "host_x11" (real host X11 desktop on `display`, e.g. :10) or
+    # "host_wayland" (real host Wayland compositor such as COSMIC).
+    backend: str = "sandbox"
+    display: str = ""
+    wayland_display: str = ""
+    xdg_runtime_dir: str = ""
+    xauthority: str = ""
+    # VNC server preference for host/wayland desktops: "" / "auto" /
+    # "x11vnc" / "x0vncserver" / "wayvnc" / "custom".
+    vnc_backend: str = ""
+    vnc_command: str = ""
+    protected: bool = False
     workspace_dir: Path | None = None
     daemon_host: str = "127.0.0.1"
     daemon_port: int = 44780
@@ -244,6 +429,30 @@ class SandboxEnvConfig:
 
     def __post_init__(self) -> None:
         self.allow_js_eval = _parse_bool(self.allow_js_eval, False)
+        self.backend = str(self.backend or "sandbox").strip().lower()
+        if self.backend not in VALID_ENV_BACKENDS:
+            raise ValueError(
+                f"Invalid backend={self.backend!r}; expected one of {VALID_ENV_BACKENDS}"
+            )
+        self.display = str(self.display or "").strip()
+        self.wayland_display = str(self.wayland_display or "").strip()
+        self.xdg_runtime_dir = str(self.xdg_runtime_dir or "").strip()
+        self.xauthority = str(self.xauthority or "").strip()
+        self.vnc_backend = str(self.vnc_backend or "").strip().lower()
+        if self.vnc_backend not in VALID_VNC_BACKENDS:
+            raise ValueError(
+                f"Invalid vnc_backend={self.vnc_backend!r}; expected one of {VALID_VNC_BACKENDS}"
+            )
+        self.vnc_command = str(self.vnc_command or "").strip()
+        self.protected = _parse_bool(self.protected, False)
+
+    @property
+    def effective_display(self) -> str:
+        return self.display
+
+    @property
+    def effective_wayland_display(self) -> str:
+        return self.wayland_display
 
 
     @property
@@ -265,16 +474,24 @@ class SandboxEnvConfig:
 class GhostDeskConfig:
     """Global Host Control Plane, OAuth 2.1 Gateway, and Sandbox Runtime configuration."""
 
-    state_dir: Path = field(
-        default_factory=lambda: Path(
-            os.environ.get("GHOSTDESK_STATE_DIR", "~/.local/share/ghostdesk")
-        ).expanduser()
-    )
+    state_dir: Path = field(default_factory=_default_state_dir)
     workspace_dir: Path | None = None
     profiles_dir: Path | None = None
 
     gateway_host: str = "127.0.0.1"
     gateway_port: int = 18080
+
+    # Tunnel intranet penetration (`ghostdesk tunnel ...`): Tailscale Funnel
+    # or Cloudflare Tunnel.
+    tunnel_mode: str = ""  # "" | "tailscale" | "cloudflare" | "cloudflare-quick"
+    tunnel_hostname: str = ""  # public DNS name, e.g. `host.tailnet-xxxx.ts.net`
+    # Proxy the tunnel service must use to reach its control plane (written
+    # into the systemd drop-in / unit environment; never a secret).
+    tunnel_proxy: str = ""
+    # Cloudflare named tunnel identity (`cloudflare` mode).
+    tunnel_cf_name: str = "ghostdesk"  # tunnel name in the Cloudflare account
+    tunnel_cf_id: str = ""  # tunnel UUID assigned by cloudflared
+    tunnel_cf_protocol: str = ""  # "" | "auto" | "http2" | "quic"
 
     daemon_host: str = "127.0.0.1"
     daemon_port: int = 44780
@@ -338,6 +555,22 @@ class GhostDeskConfig:
                 f"Invalid runtime_driver={self.runtime_driver!r}; expected one of {VALID_RUNTIME_DRIVERS}"
             )
 
+        self.tunnel_mode = str(self.tunnel_mode or "").strip().lower()
+        if self.tunnel_mode not in VALID_TUNNEL_MODES:
+            raise ValueError(
+                f"Invalid tunnel_mode={self.tunnel_mode!r}; expected one of {VALID_TUNNEL_MODES}"
+            )
+        self.tunnel_hostname = str(self.tunnel_hostname or "").strip().rstrip(".")
+        self.tunnel_proxy = str(self.tunnel_proxy or "").strip()
+        self.tunnel_cf_name = str(self.tunnel_cf_name or "").strip() or "ghostdesk"
+        self.tunnel_cf_id = str(self.tunnel_cf_id or "").strip()
+        self.tunnel_cf_protocol = str(self.tunnel_cf_protocol or "").strip().lower()
+        if self.tunnel_cf_protocol not in VALID_TUNNEL_CF_PROTOCOLS:
+            raise ValueError(
+                f"Invalid tunnel_cf_protocol={self.tunnel_cf_protocol!r}; "
+                f"expected one of {VALID_TUNNEL_CF_PROTOCOLS}"
+            )
+
         self.gateway_port = int(self.gateway_port)
         self.daemon_port = int(self.daemon_port)
         self.vnc_port = int(self.vnc_port)
@@ -361,22 +594,49 @@ class GhostDeskConfig:
         else:
             self.daemon_token = self._load_or_create_daemon_token()
 
-        if self.default_env not in self.envs:
-            self.envs[self.default_env] = SandboxEnvConfig(
-                name=self.default_env,
+        # Backwards-compatible fallback host environment: only synthesized
+        # when NO environments at all were configured (fresh config). Once a
+        # config defines any explicit `[envs.*]` table (e.g. a custom host
+        # desktop such as a COSMIC `host_wayland` env), nothing is injected --
+        # in particular a hardcoded `desktop10` never reappears alongside a
+        # user-configured host desktop.
+        # NOTE: no environment named `default` is fabricated here any more --
+        # an env literally named `default` is an ordinary, deletable sandbox
+        # env that is never resurrected on its own.
+        fabricated_desktop10 = False
+        if not self.envs:
+            desktop_daemon_port, desktop_vnc_port = self._desktop10_ports()
+            self.envs["desktop10"] = SandboxEnvConfig(
+                name="desktop10",
                 enabled=True,
-                profile=self.default_profile,
-                workspace_dir=self.workspace_dir,
+                profile="desktop10",
+                backend="host_x11",
+                display=":10",
+                protected=True,
+                workspace_dir=Path(
+                    os.environ.get("GHOSTDESK_DESKTOP10_WORKSPACE", str(Path.home()))
+                ).expanduser(),
                 daemon_host=self.daemon_host,
-                daemon_port=self.daemon_port,
+                daemon_port=desktop_daemon_port,
                 daemon_token=self.daemon_token,
                 vnc_host=self.vnc_host,
-                vnc_port=self.vnc_port,
-                gpu_mode=self.gpu_mode,
+                vnc_port=desktop_vnc_port,
+                gpu_mode="cpu",
                 resolution=self.resolution,
                 lang=self.lang,
                 tz=self.tz,
             )
+            fabricated_desktop10 = True
+
+        # `default_env` only ever names an env that actually exists: callers
+        # passing `env_name=None` must land on a real environment instead of
+        # crashing. A configured default that is missing from `envs` (fresh
+        # config, or a deleted default) falls back to a configured host
+        # desktop env if any, else to the first remaining env. `from_dict`
+        # restores an on-disk `default_env` that does exist.
+        if self.default_env not in self.envs:
+            self.default_env = _pick_default_env(self.envs, "")
+        self.__dict__["_fabricated_desktop10"] = fabricated_desktop10
 
         # Process-local RLock serialising envs snapshot swaps (reload) with
         # env reads (`get_env`); stored outside the dataclass fields so
@@ -404,7 +664,8 @@ class GhostDeskConfig:
                 existing = token_path.read_text(encoding="utf-8").strip()
                 if existing:
                     return existing
-            self.state_dir.mkdir(parents=True, exist_ok=True)
+            token_owner = _state_file_owner(token_path)
+            _mkdir_owned(self.state_dir, token_owner)
             # A known (legacy toml) token is solidified as-is so it
             # survives save() excluding secrets; only generate a fresh
             # token when no known token was provided.
@@ -429,6 +690,11 @@ class GhostDeskConfig:
                     os.fchmod(fp.fileno(), 0o600)
                 except OSError:
                     pass
+                if token_owner is not None:
+                    try:
+                        os.fchown(fp.fileno(), token_owner[0], token_owner[1])
+                    except OSError:  # pragma: no cover - exotic filesystem
+                        pass
                 fp.write(token_value + "\n")
                 fp.flush()
                 os.fsync(fp.fileno())
@@ -440,12 +706,15 @@ class GhostDeskConfig:
         """Ensure state, workspace (uploads/downloads/traces), and profiles directories exist."""
         assert self.workspace_dir is not None
         assert self.profiles_dir is not None
-        self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.workspace_dir.mkdir(parents=True, exist_ok=True)
-        (self.workspace_dir / "uploads").mkdir(parents=True, exist_ok=True)
-        (self.workspace_dir / "downloads").mkdir(parents=True, exist_ok=True)
-        (self.workspace_dir / "traces").mkdir(parents=True, exist_ok=True)
-        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        # Root (i.e. `sudo ghostdesk ...`) must not leave root-owned dirs in
+        # the operator's home: hand whatever this call creates to them.
+        owner = _state_file_owner(self.state_dir)
+        _mkdir_owned(self.state_dir, owner)
+        _mkdir_owned(self.workspace_dir, owner)
+        _mkdir_owned(self.workspace_dir / "uploads", owner)
+        _mkdir_owned(self.workspace_dir / "downloads", owner)
+        _mkdir_owned(self.workspace_dir / "traces", owner)
+        _mkdir_owned(self.profiles_dir, owner)
 
     @property
     def oauth_db_path(self) -> Path:
@@ -487,25 +756,9 @@ class GhostDeskConfig:
             if not env.daemon_token:
                 env.daemon_token = self.daemon_token
             return env
-        # Auto-materialize named environment if single-host setup uses custom env label
-        if target == "default":
-            env = SandboxEnvConfig(
-                name="default",
-                enabled=True,
-                profile=self.default_profile,
-                workspace_dir=self.workspace_dir,
-                daemon_host=self.daemon_host,
-                daemon_port=self.daemon_port,
-                daemon_token=self.daemon_token,
-                vnc_host=self.vnc_host,
-                vnc_port=self.vnc_port,
-                gpu_mode=self.gpu_mode,
-                resolution=self.resolution,
-                lang=self.lang,
-                tz=self.tz,
-            )
-            self.envs["default"] = env
-            return env
+        # No synthetic/default auto-materialisation: an env that is not in
+        # `cfg.envs` simply does not exist (create it via `env_create` /
+        # `ensure_env`).
         return None
 
     def ensure_env(self, env_name: str) -> SandboxEnvConfig:
@@ -527,6 +780,8 @@ class GhostDeskConfig:
             name=env_name,
             enabled=True,
             profile=env_name,
+            backend="sandbox",
+            protected=False,
             workspace_dir=ws,
             daemon_host=self.daemon_host,
             daemon_port=self.daemon_port,
@@ -553,6 +808,37 @@ class GhostDeskConfig:
             except OSError:
                 return False
         return True
+
+    def _desktop10_ports(self) -> tuple[int, int]:
+        """Allocate a non-colliding `(daemon_port, vnc_port)` pair for `desktop10`.
+
+        Never reuses the global single-host pair or a port any registered env
+        already claims, and prefers a free pair (bind probe) -- same口径 as
+        `allocate_ports`, which cannot be reused directly here because it
+        treats the global pair itself as free.
+        """
+        used: set[int] = {int(self.daemon_port), int(self.vnc_port)}
+        for env in self.envs.values():
+            used.update({int(env.daemon_port), int(env.vnc_port)})
+        for offset in range(1, 200):
+            daemon_port = int(self.daemon_port) + offset * 10
+            vnc_port = int(self.vnc_port) + offset * 10
+            if daemon_port > 65535 or vnc_port > 65535:
+                break
+            if daemon_port in used or vnc_port in used:
+                continue
+            if self._port_free(daemon_port) and self._port_free(vnc_port):
+                return daemon_port, vnc_port
+        # Never fail config load over port pressure: fall back to the next
+        # unused-by-config pair and let `driver.up` report a real bind error.
+        for offset in range(1, 200):
+            daemon_port = int(self.daemon_port) + offset * 10
+            vnc_port = int(self.vnc_port) + offset * 10
+            if daemon_port > 65535 or vnc_port > 65535:
+                break
+            if daemon_port not in used and vnc_port not in used:
+                return daemon_port, vnc_port
+        return int(self.daemon_port) + 10, int(self.vnc_port) + 10
 
     def allocate_ports(self) -> tuple[int, int]:
         """Pick a host-reachable `(daemon_port, vnc_port)` pair unused by config and kernel."""
@@ -675,6 +961,8 @@ class GhostDeskConfig:
             name=name,
             enabled=True,
             profile=profile or name,
+            backend="sandbox",
+            protected=False,
             workspace_dir=self.state_dir / "envs" / name / "workspace",
             daemon_host=self.daemon_host,
             daemon_port=int(daemon_port),
@@ -705,17 +993,31 @@ class GhostDeskConfig:
             return self._delete_env_locked(name)
 
     def _delete_env_locked(self, name: str) -> bool:
-        if name == self.default_env:
-            raise ValueError(f"Refusing to delete the default environment {name!r}")
         if name not in self.envs:
             return False
+        env = self.envs[name]
+        # Protection is driven solely by the explicit `protected` flag, never
+        # by the environment's literal name.
+        if bool(getattr(env, "protected", False)):
+            raise ValueError(f"Refusing to delete protected environment {name!r}.")
         self.envs.pop(name)
+        if self.default_env == name:
+            # Keep `default_env` pointing at an env that still exists.
+            self.default_env = _pick_default_env(self.envs, "")
         self.save()
         return True
 
     def _config_target(self, config_path: Path | str | None = None) -> Path:
-        raw = config_path or os.environ.get("GHOSTDESK_CONFIG") or (self.state_dir / "config.toml")
-        return Path(raw).expanduser()
+        raw = config_path or os.environ.get("GHOSTDESK_CONFIG") or ""
+        if raw:
+            return Path(raw).expanduser()
+        loaded_path = str(self.__dict__.get("_config_path") or "").strip()
+        if loaded_path:
+            return Path(loaded_path).expanduser()
+        # Directly constructed (programmatic/test) configs without a loaded
+        # path keep the historical `<state_dir>/config.toml` target so
+        # `cfg.save()` never writes into the repository's project-root file.
+        return self.state_dir / "config.toml"
 
     @contextmanager
     def locked(self, config_path: Path | str | None = None):
@@ -933,7 +1235,8 @@ class GhostDeskConfig:
 
     def _write_config_file(self, target: Path) -> Path:
         """Serialise current fields and atomically replace `target` (lock held)."""
-        target.parent.mkdir(parents=True, exist_ok=True)
+        owner = _state_file_owner(target)
+        _mkdir_owned(target.parent, owner)
 
         def _q(value: Any) -> str:
             return json.dumps(str(value), ensure_ascii=False)
@@ -952,6 +1255,12 @@ class GhostDeskConfig:
             f"project_root = {_path(self.project_root)}",
             f"gateway_host = {_q(self.gateway_host)}",
             f"gateway_port = {int(self.gateway_port)}",
+            f"tunnel_mode = {_q(self.tunnel_mode)}",
+            f"tunnel_hostname = {_q(self.tunnel_hostname)}",
+            f"tunnel_proxy = {_q(self.tunnel_proxy)}",
+            f"tunnel_cf_name = {_q(self.tunnel_cf_name)}",
+            f"tunnel_cf_id = {_q(self.tunnel_cf_id)}",
+            f"tunnel_cf_protocol = {_q(self.tunnel_cf_protocol)}",
             f"daemon_host = {_q(self.daemon_host)}",
             f"daemon_port = {int(self.daemon_port)}",
             f"vnc_host = {_q(self.vnc_host)}",
@@ -988,6 +1297,21 @@ class GhostDeskConfig:
             lines.append(f"[envs.{env.name}]")
             lines.append(f"enabled = {'true' if env.enabled else 'false'}")
             lines.append(f"profile = {_q(env.profile)}")
+            lines.append(f"backend = {_q(env.backend or 'sandbox')}")
+            if env.display:
+                lines.append(f"display = {_q(env.display)}")
+            if env.wayland_display:
+                lines.append(f"wayland_display = {_q(env.wayland_display)}")
+            if env.xdg_runtime_dir:
+                lines.append(f"xdg_runtime_dir = {_q(env.xdg_runtime_dir)}")
+            if env.xauthority:
+                lines.append(f"xauthority = {_q(env.xauthority)}")
+            if env.vnc_backend:
+                lines.append(f"vnc_backend = {_q(env.vnc_backend)}")
+            if env.vnc_command:
+                lines.append(f"vnc_command = {_q(env.vnc_command)}")
+            if env.protected:
+                lines.append("protected = true")
             if env.workspace_dir is not None:
                 lines.append(f"workspace_dir = {_q(str(env.workspace_dir))}")
             lines.append(f"daemon_host = {_q(env.daemon_host)}")
@@ -1024,9 +1348,16 @@ class GhostDeskConfig:
             except OSError:
                 pass
             with os.fdopen(fd, "w", encoding="utf-8") as fp:
+                try:
+                    os.fchmod(fp.fileno(), 0o600)
+                except OSError:
+                    pass
                 fp.write(content)
                 fp.flush()
                 os.fsync(fp.fileno())
+            # `sudo ghostdesk ...` must not leave a root-owned 0600 file in a
+            # user's state dir (their later non-sudo runs would get EACCES).
+            _chown_posix(tmp_path, owner)
             os.replace(tmp_path, target)
         except BaseException:
             try:
@@ -1063,6 +1394,11 @@ class GhostDeskConfig:
             data["allowed_localhost_ports"] = _parse_int_list(data["allowed_localhost_ports"])
 
         cfg = cls(**{k: v for k, v in data.items() if k in cls.__dataclass_fields__})
+        # Remember the configured default: `__post_init__` may have moved it
+        # because the on-disk envs table was not attached yet.
+        requested_default_env = str(data.get("default_env") or "").strip()
+        configured_envs = bool(raw_envs)
+        fabricated_desktop10 = bool(cfg.__dict__.get("_fabricated_desktop10"))
         for env_name, env_dict in raw_envs.items():
             if not isinstance(env_dict, dict):
                 continue
@@ -1085,6 +1421,14 @@ class GhostDeskConfig:
             ed.setdefault("resolution", cfg.resolution)
             ed.setdefault("lang", cfg.lang)
             ed.setdefault("tz", cfg.tz)
+            ed.setdefault("backend", "sandbox")
+            ed.setdefault("display", "")
+            ed.setdefault("wayland_display", "")
+            ed.setdefault("xdg_runtime_dir", "")
+            ed.setdefault("xauthority", "")
+            ed.setdefault("vnc_backend", "")
+            ed.setdefault("vnc_command", "")
+            ed.setdefault("protected", False)
             if "allow_js_eval" in ed:
                 ed["allow_js_eval"] = _parse_bool(ed["allow_js_eval"], False)
             env_obj = SandboxEnvConfig(
@@ -1098,6 +1442,26 @@ class GhostDeskConfig:
             if unknown_env:
                 env_obj.__dict__["_unknown_env_keys"] = unknown_env
             cfg.envs[env_name] = env_obj
+        if configured_envs and fabricated_desktop10 and "desktop10" not in raw_envs:
+            # `desktop10` was only the empty-config fallback; the on-disk envs
+            # table defines the real set (e.g. a custom host_wayland desktop).
+            cfg.envs.pop("desktop10", None)
+        elif fabricated_desktop10 and "desktop10" in cfg.envs:
+            # Keep the fallback port pair collision-free against loaded envs.
+            used_ports: set[int] = set()
+            for _n, _e in cfg.envs.items():
+                if _n == "desktop10":
+                    continue
+                used_ports.update({int(_e.daemon_port), int(_e.vnc_port)})
+            _d10 = cfg.envs["desktop10"]
+            if int(_d10.daemon_port) in used_ports or int(_d10.vnc_port) in used_ports:
+                _dp, _vp = cfg._desktop10_ports()
+                _d10.daemon_port = _dp
+                _d10.vnc_port = _vp
+        if requested_default_env and requested_default_env in cfg.envs:
+            cfg.default_env = requested_default_env
+        elif cfg.default_env not in cfg.envs:
+            cfg.default_env = _pick_default_env(cfg.envs, "")
         if unknown_top:
             cfg.__dict__["_unknown_config_keys"] = unknown_top
         cfg.__dict__["_reload_baseline"] = _snapshot_config(cfg)
@@ -1114,18 +1478,8 @@ def _load_config_and_raw(
     parsing the same file twice. The raw dict is the TOML data before any
     environment-variable overrides are merged in.
     """
-    state_dir = Path(
-        os.environ.get("GHOSTDESK_STATE_DIR", "~/.local/share/ghostdesk")
-    ).expanduser()
-
     toml_data: dict[str, Any] = {}
-    candidate_path: Path | None = None
-    if config_path is not None:
-        candidate_path = Path(config_path).expanduser()
-    elif os.environ.get("GHOSTDESK_CONFIG"):
-        candidate_path = Path(os.environ["GHOSTDESK_CONFIG"]).expanduser()
-    elif (state_dir / "config.toml").is_file():
-        candidate_path = state_dir / "config.toml"
+    candidate_path = resolve_config_path(config_path)
 
     if candidate_path is not None and candidate_path.is_file():
         with candidate_path.open("rb") as fp:
@@ -1145,6 +1499,12 @@ def _load_config_and_raw(
 
     str_env_map = {
         "GHOSTDESK_GATEWAY_HOST": "gateway_host",
+        "GHOSTDESK_TUNNEL_MODE": "tunnel_mode",
+        "GHOSTDESK_TUNNEL_HOSTNAME": "tunnel_hostname",
+        "GHOSTDESK_TUNNEL_PROXY": "tunnel_proxy",
+        "GHOSTDESK_TUNNEL_CF_NAME": "tunnel_cf_name",
+        "GHOSTDESK_TUNNEL_CF_ID": "tunnel_cf_id",
+        "GHOSTDESK_TUNNEL_CF_PROTOCOL": "tunnel_cf_protocol",
         "GHOSTDESK_DAEMON_HOST": "daemon_host",
         "GHOSTDESK_DAEMON_TOKEN": "daemon_token",
         "GHOSTDESK_VNC_HOST": "vnc_host",
@@ -1193,7 +1553,12 @@ def _load_config_and_raw(
             os.environ["GHOSTDESK_CHROME_RESTORE_ON_STARTUP"], False
         )
 
-    return GhostDeskConfig.from_dict(merged), dict(toml_data)
+    cfg_obj, _raw = GhostDeskConfig.from_dict(merged), dict(toml_data)
+    # Remember which file this instance was loaded from so save()/reload()
+    # write back to the same canonical config (--config > env > root toml >
+    # legacy state toml > root toml default target).
+    cfg_obj.__dict__["_config_path"] = str(candidate_path)
+    return cfg_obj, _raw
 
 
 def load_config(config_path: str | Path | None = None) -> GhostDeskConfig:
