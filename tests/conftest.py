@@ -603,7 +603,7 @@ def ghostdesk_live(
         time.sleep(0.1)
     assert gw_ready, "FastAPI Unified Gateway failed to start on ephemeral port"
 
-    client_id, client_secret = oauth.create_client(cfg, env_name="default", label="pytest-live")
+    client_id, client_secret = oauth.create_client(cfg, allowed_envs=["default"], label="pytest-live")
     tok_resp = httpx.post(
         f"{gateway_base}/oauth/token",
         data={

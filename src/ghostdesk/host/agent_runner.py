@@ -56,9 +56,11 @@ DEFAULT_SYSTEM_PROMPT = (
     "pre-filled input/textarea text, pass `clear_first=True` to `type`.\n"
     "5. Whenever visual layout, canvas rendering, or preview confirmation matters, call `screenshot` "
     "(or `observe` with `include_screenshot=True`) and inspect the returned live image pixels.\n"
-    "6. Error recovery & completion: on `503 env_offline`, call `env_select(..., lock_token=..., start_if_down=True)` once and retry; "
-    "on `504 action_timeout`, call `observe`/`screenshot` first and do NOT restart the environment; on `needs_human`, "
-    "wait for human takeover/handback on `/ui`. Verify downloads with `browser_downloads` before reporting completion, "
+    "6. Error recovery & completion: on `503 env_offline`, call `env_select(..., start_if_down=True)` once "
+    "(pass your existing `lock_token` only when renewing; `terminal_exec` is lock-free and needs none) and retry; "
+    "on `504 action_timeout`, call `observe`/`screenshot` first and do NOT restart the environment; `needs_human` is "
+    "triggered only via the `/ui` control button or explicit `request_human` (no automatic hand-back) — wait for human "
+    "takeover/handback on `/ui`. Verify downloads with `browser_downloads` before reporting completion, "
     "and never fabricate URLs, headlines, or filenames."
 )
 

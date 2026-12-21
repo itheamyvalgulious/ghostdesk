@@ -140,7 +140,8 @@ def _resolve_env_by_lock_token(
                 "error": "lock_token_required",
                 "hint": (
                     "Call env_select(env=..., agent_name=..., purpose=...) first and pass "
-                    "the returned lock_token in every tool call."
+                    "the returned lock_token on desktop/GUI/browser/locked tool calls "
+                    "(`terminal_exec` is lock-free and does not require a lock_token)."
                 ),
             },
             is_error=True,
@@ -181,6 +182,65 @@ def _resolve_env_by_lock_token(
     return target, None
 
 
+def _resolve_env_for_lock_free_tool(
+    cfg: GhostDeskConfig,
+    env_name: str | None,
+    *,
+    client_id: str | None = None,
+) -> tuple[SandboxEnvConfig | None, dict[str, Any] | None]:
+    """Resolve a target env for lock-free tools (e.g. `terminal_exec`).
+
+    Never acquires/requires an `env_lock` row and ignores a foreign holder's
+    desktop lock; it only enforces existence/enabled state, the caller's
+    OAuth `allowed_envs`, and refuses envs with an active stop/delete claim.
+    """
+    raw_name = str(env_name or "").strip().lower()
+    explicit = bool(raw_name)
+    name = raw_name or str(getattr(cfg, "default_env", "") or "").strip().lower()
+    if not name or (not explicit and name and cfg.get_env(name) is None and cfg.envs):
+        name = str(next(iter(cfg.envs))) if cfg.envs else ""
+    if not name:
+        return None, _text_block(
+            {
+                "error": "env_not_found",
+                "detail": "No target environment is configured.",
+                "hint": "Use env_list to see available environments or env_create to add one.",
+            },
+            is_error=True,
+        )
+    target = cfg.get_env(name)
+    if target is None or not target.enabled:
+        _try_reload_cfg(cfg)
+        target = cfg.get_env(name)
+    if target is None:
+        return None, _text_block(
+            {
+                "error": "env_not_found",
+                "detail": f"Unknown environment {name!r}",
+                "env": name,
+                "hint": "Use env_list to see available environments or env_create to add one.",
+            },
+            is_error=True,
+        )
+    if not target.enabled:
+        return None, _text_block(
+            {
+                "error": "env_disabled",
+                "detail": f"Environment {name!r} is disabled",
+                "env": name,
+                "hint": "Use env_list to see available environments or env_create to add one.",
+            },
+            is_error=True,
+        )
+    denied = _env_access_denied_block(cfg, client_id, name)
+    if denied is not None:
+        return None, denied
+    row = _env_lock.get_lock(cfg, name)
+    if row is not None and _env_lock.is_claim(row):
+        return None, _env_locked_block(name, row)
+    return target, None
+
+
 def _lock_payload(lock_res: dict[str, Any]) -> dict[str, Any]:
     return {
         "lock_token": lock_res.get("lock_token"),
@@ -190,6 +250,28 @@ def _lock_payload(lock_res: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _resolve_env_driver(cfg: GhostDeskConfig, env_name: str | None = None) -> Any:
+    """Resolve the driver for `env_name` (host_x11 -> `HostX11Driver`).
+
+    Calls `resolve_driver(cfg, env_name=...)` and tolerates 2-arg stubs
+    (legacy callers / tests) that only accept `(cfg, override)`.
+    """
+    import inspect
+
+    from .container import resolve_driver  # local import to avoid import cycle
+
+    try:
+        params = inspect.signature(resolve_driver).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_env_name = "env_name" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_env_name:
+        return resolve_driver(cfg, env_name=env_name)
+    return resolve_driver(cfg)
+
+
 def _client_allowed_profiles(
     cfg: GhostDeskConfig, client_id: str | None
 ) -> set[str] | None:
@@ -197,9 +279,8 @@ def _client_allowed_profiles(
 
     Shared by `profile_list` filtering, the `env_create` profile-hijack
     gate and the `session_snapshot` gate (single口径, R16): the profiles
-    used by envs in the client's `allowed_envs`, plus the synthetic
-    default profile whenever `default_env` itself is allowed (even if
-    that env has not been materialized into `cfg.envs` yet).
+    used by envs in the client's `allowed_envs`. There is no synthetic
+    default profile any more: only envs registered in `cfg.envs` count.
     """
     allowed = _oauth.client_allowed_envs(cfg, client_id)
     if allowed is None or _oauth.ALL_ENVS in allowed:
@@ -207,8 +288,6 @@ def _client_allowed_profiles(
     profiles = {
         str(item.profile) for item in cfg.envs.values() if item.name in allowed
     }
-    if cfg.default_env in allowed:
-        profiles.add(str(cfg.default_profile))
     return profiles
 
 
@@ -221,9 +300,8 @@ def _profile_occupancy(
     """Occupancy of one profile name: ``(occupants, disk_orphan, exists)``.
 
     Occupants are every registered env using the profile (optionally
-    excluding one env name, for `env_create`'s brand-new-env check) plus
-    the synthetic default env when it has not been materialized and the
-    target is the default profile. `disk_orphan` is a non-empty on-disk
+    excluding one env name, for `env_create`'s brand-new-env check).
+    `disk_orphan` is a non-empty on-disk
     profile dir with no occupant (env_delete preserves profiles, so a
     deleted env leaves its login-state dir behind); an uninspectable
     dir fails closed as an orphan. `exists` is whether the profile dir
@@ -235,13 +313,8 @@ def _profile_occupancy(
         for item in cfg.envs.values()
         if item.name != exclude_env_name and str(item.profile) == target_profile
     )
-    if (
-        cfg.default_env not in cfg.envs
-        and str(cfg.default_profile) == target_profile
-        and cfg.default_env not in occupants
-    ):
-        occupants.append(cfg.default_env)
-        occupants.sort()
+    # No synthetic-default occupant any more: `cfg.envs` is the single source
+    # of truth, a non-materialised env simply does not exist.
     # R23: a target that is not a single path component (contains `/`
     # or `\`, or is `.`/`..`/empty) is never a legitimate profile name:
     # `profiles_dir / target_profile` would escape the profiles root.
@@ -528,9 +601,7 @@ async def purge_env_runtime(
     driver: Any | None = None,
 ) -> dict[str, Any]:
     """Stop the container, remove its runtime unit, then revoke its OAuth/UI credentials."""
-    from .container import resolve_driver  # local import to avoid import cycle
-
-    active_driver = driver or resolve_driver(cfg)
+    active_driver = driver or _resolve_env_driver(cfg, env.name)
     down_res = await asyncio.to_thread(active_driver.down, env.name)
     out: dict[str, Any] = {
         "driver": active_driver.driver_name,
@@ -551,12 +622,14 @@ async def purge_env_runtime(
 async def handle_env_list(
     cfg: GhostDeskConfig, *, env_name: str, client_id: str | None = None
 ) -> dict[str, Any]:
-    from .container import resolve_driver  # local import to avoid import cycle
     from .container import _probe_daemon_health  # noqa: PLC0415
 
     # Read-only entry: refresh from disk once so externally added/deleted
     # envs are reflected; reload failure falls back to in-memory cfg.
     _try_reload_cfg(cfg)
+    # Global clients carry `env == ""` on their token; the reported "current"
+    # env then falls back to the configured default so driver lookups stay sane.
+    current = str(env_name or "").strip() or str(getattr(cfg, "default_env", "") or "")
     allowed = _oauth.client_allowed_envs(cfg, client_id)
     allowed_set = None if allowed is None else set(allowed)
     locks = {
@@ -568,6 +641,11 @@ async def handle_env_list(
     }
     envs_out: list[dict[str, Any]] = []
     clients = _oauth.list_clients(cfg)
+
+    def _binds(client: dict[str, Any], name: str) -> bool:
+        allowed_envs = client.get("allowed_envs") or []
+        return _oauth.ALL_ENVS in allowed_envs or name in allowed_envs
+
     for name, item in sorted(cfg.envs.items()):
         if (
             allowed_set is not None
@@ -582,6 +660,13 @@ async def handle_env_list(
                 "name": name,
                 "profile": item.profile,
                 "enabled": item.enabled,
+                "backend": str(getattr(item, "backend", "sandbox") or "sandbox"),
+                "display": str(getattr(item, "display", "") or ""),
+                "wayland_display": str(getattr(item, "wayland_display", "") or ""),
+                "xdg_runtime_dir": str(getattr(item, "xdg_runtime_dir", "") or ""),
+                "vnc_backend": str(getattr(item, "vnc_backend", "") or ""),
+                "protected": bool(getattr(item, "protected", False)),
+                "runtime_driver": _resolve_env_driver(cfg, name).driver_name,
                 "gpu_mode": item.gpu_mode,
                 "resolution": item.resolution,
                 "daemon_endpoint": f"{item.daemon_host}:{item.daemon_port}",
@@ -589,8 +674,8 @@ async def handle_env_list(
                 "daemon_online": health is not None,
                 "chrome_running": bool(health.get("chrome_running")) if health else None,
                 "control_mode": health.get("control_mode") if health else None,
-                "clients_bound": sum(1 for c in clients if c["env"] == name),
-                "is_current": name == env_name,
+                "clients_bound": sum(1 for c in clients if _binds(c, name)),
+                "is_current": name == current,
                 "allow_js_eval": True,  # deprecated恒true: no JS gate (see config.py)
                 "lock": locks.get(name),
             }
@@ -599,9 +684,9 @@ async def handle_env_list(
         {
             "environments": envs_out,
             "count": len(envs_out),
-            "current_env": env_name,
+            "current_env": current,
             "allowed_envs": allowed,
-            "runtime_driver": resolve_driver(cfg).driver_name,
+            "runtime_driver": _resolve_env_driver(cfg, current or None).driver_name,
         }
     )
 
@@ -610,7 +695,6 @@ async def handle_env_create(
     cfg: GhostDeskConfig, args: dict[str, Any], *, client_id: str | None = None
 ) -> dict[str, Any]:
     cid = _caller_client_id(client_id)
-    from .container import resolve_driver  # local import to avoid import cycle
 
     name = str(args.get("name") or "").strip().lower()
     if not name:
@@ -790,7 +874,7 @@ async def handle_env_create(
     if lock_res is not None:
         result.update(_lock_payload(lock_res))
     if start:
-        driver = resolve_driver(cfg)
+        driver = _resolve_env_driver(cfg, target.name)
         try:
             up_res = await asyncio.to_thread(driver.up, target.name)
         except Exception as exc:
@@ -878,7 +962,9 @@ async def handle_env_create(
                     )
                 )
     result["next_step"] = (
-        f"Pass the returned lock_token on tool calls (or call env_select with env={target.name!r}, agent_name, and purpose to acquire/renew a lock_token)."
+        f"Pass the returned lock_token on desktop/GUI/browser/locked tool calls "
+        f"(or call env_select with env={target.name!r}, agent_name, and purpose to acquire/renew a lock_token). "
+        f"`terminal_exec` is lock-free and accepts an optional env."
     )
     return _text_block(result, is_error=start and not result.get("started", True))
 
@@ -895,7 +981,7 @@ async def handle_env_select(
     probe_max_delay_sec: float = ENV_SELECT_PROBE_MAX_DELAY_SEC,
 ) -> dict[str, Any]:
     cid = _caller_client_id(client_id)
-    from .container import _probe_daemon_health, resolve_driver  # noqa: PLC0415
+    from .container import _probe_daemon_health  # noqa: PLC0415
 
     target_name = str(args.get("env") or "").strip().lower()
     if not target_name:
@@ -967,7 +1053,7 @@ async def handle_env_select(
     start_result: dict[str, Any] | None = None
     if health is None and bool(args.get("start_if_down", False)):
         try:
-            up_res = await asyncio.to_thread(resolve_driver(cfg).up, target_name)
+            up_res = await asyncio.to_thread(_resolve_env_driver(cfg, target_name).up, target_name)
         except Exception as exc:
             # Orphan-lock guard (R14): a raising `driver.up` previously
             # propagated with the just-acquired lock stranded (no token
@@ -1112,7 +1198,7 @@ async def handle_env_select(
             "started_now": started_now,
             "start_result": start_result,
             **_lock_payload(lock_res),
-            "usage": "Pass lock_token in every subsequent tool call to operate on this environment.",
+            "usage": "Pass lock_token in every subsequent desktop/GUI/browser/locked tool call to operate on this environment (`terminal_exec` is lock-free and accepts optional env).",
         }
     )
 
@@ -1173,7 +1259,6 @@ async def handle_env_stop(
     cfg: GhostDeskConfig, args: dict[str, Any], *, client_id: str | None = None
 ) -> dict[str, Any]:
     cid = _caller_client_id(client_id)
-    from .container import resolve_driver  # noqa: PLC0415
 
     target_name = str(args.get("env") or "").strip().lower()
     if not target_name:
@@ -1253,7 +1338,7 @@ async def handle_env_stop(
     lock_mode = str(begin_res.get("mode") or "held")
     claim_token = str(begin_res.get("claim_token") or "")
 
-    driver = resolve_driver(cfg)
+    driver = _resolve_env_driver(cfg, target_name)
     try:
         down_res = await asyncio.to_thread(driver.down, target_name)
     except Exception as exc:
@@ -1382,18 +1467,25 @@ async def handle_env_delete(
     reload_err = _reload_cfg_before_mutation(cfg)
     if reload_err is not None:
         return _text_block(reload_err, is_error=True)
-    if target_name == cfg.default_env:
-        return _text_block(
-            {
-                "error": "cannot_delete_default_env",
-                "env": target_name,
-                "hint": f"The default environment {cfg.default_env!r} cannot be deleted.",
-            },
-            is_error=True,
-        )
+    # Only `protected` envs (the built-in `desktop10` host env / any
+    # `host_x11` env) are undeletable; an env literally named `default` is an
+    # ordinary sandbox env and deletes like any other.
     target = cfg.get_env(target_name)
     if target is None:
         return _text_block({"error": f"Unknown environment {target_name!r}"}, is_error=True)
+    if bool(getattr(target, "protected", False)):
+        return _text_block(
+            {
+                "error": "cannot_delete_protected_env",
+                "env": target_name,
+                "protected": True,
+                "hint": (
+                    f"Environment {target_name!r} is protected and cannot be deleted. "
+                    "Stop it instead, or delete a regular environment."
+                ),
+            },
+            is_error=True,
+        )
 
     denied = _env_access_denied_block(cfg, client_id, target_name)
     if denied is not None:

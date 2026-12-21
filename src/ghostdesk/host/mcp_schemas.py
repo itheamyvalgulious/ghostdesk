@@ -539,10 +539,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "browser_open",
         "description": (
             "Launch/navigate real headed Google Chrome Stable (`stealth_cdp` pipe or `zero_cdp`) to `url`. "
-            "NetworkGuard blocks private/loopback targets by design: daemon/VNC ports and gateway `/oauth/*` or "
-            "`/mcp` paths are blocked, while GhostDesk `/ui` Web Console URLs on `gateway_port` are allowed when "
-            "`allow_gateway_ui=True`, and file:// is allowed only under /workspace — serve local fixtures "
-            "from /workspace (file_stage box=workspace) instead of /tmp or localhost debug ports."
+            "NetworkGuard blocks private LAN, link-local and cloud metadata targets by design (loopback/"
+            "localhost targets on any port and path are allowed); file:// is allowed only under /workspace."
         ),
         "inputSchema": _schema(
             {
@@ -677,13 +675,19 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute a sandboxed shell command inside `/workspace` (guarded by SafetyReviewer), "
             "or poll a background job by `job_id`. "
+            "Lock-free: does NOT require `env_select` or a `lock_token` and is not blocked by desktop "
+            "locks (another agent's env lock or human takeover); use `env` to pick the target environment "
+            "(defaults to `default_env`). "
             "Result keeps stdout and stderr as SEPARATE fields plus returncode: on failure read `stderr` "
             "(e.g. returncode 127 means command not found, named on stderr) — streams are never merged. "
-            "cwd is confined to /workspace; reading Chrome profile credential stores (Cookies/Login Data/Local State) "
-            "is blocked (single-shot block, no desktop lock triggered)."
+            "cwd is confined to /workspace."
         ),
         "inputSchema": _schema(
             {
+                "env": {
+                    "type": "string",
+                    "description": "Target environment name (defaults to `cfg.default_env` / first configured env).",
+                },
                 "command": {"type": "string"},
                 "argv": {"type": "array", "items": {"type": "string"}},
                 "cwd": {"type": "string", "description": "Working directory inside sandbox (default: /workspace)."},
@@ -732,12 +736,54 @@ TOOLS: list[dict[str, Any]] = [
             ["action"],
         ),
     },
+    {
+        "name": "file_transfer_token",
+        "description": (
+            "Mint a short-lived, strictly `/files/*`-scoped file transfer token (`gdf_...`) for one environment, so a "
+            "download accelerator or script never needs the master OAuth bearer token. The reply carries `base_url`, "
+            "endpoint URLs, the supported parallel protocols (`http-range-parallel` resumable download via "
+            "`Accept-Ranges`/`ETag`/`If-Range`; `multipart-chunk-parallel` upload via init/part/status/complete) and "
+            "ready-to-run `aria2c -x 16 -s 16`, `axel`/`curl` recipes. Tokens expire in `ttl_seconds` (60..3600, "
+            "default 900), can be limited to `scope=download|upload|read_write` and optionally pinned to one `box` "
+            "and one relative `path`. They are REFUSED by `/mcp` and `/api/ui/*` (401), so they are safe to hand to "
+            "aria2c, IDM or a teammate's shell."
+        ),
+        "inputSchema": _schema(
+            {
+                "env": {
+                    "type": "string",
+                    "description": "Environment to bind the token to (defaults to the current/locked env, then `cfg.default_env`). The caller's `allowed_envs` is enforced.",
+                },
+                "scope": {
+                    "type": "string",
+                    "enum": ["download", "upload", "read_write"],
+                    "description": "Capability scope (default: read_write). 'download' allows list/info/download; 'upload' allows init/part/status/complete/abort/upload; 'read_write' allows everything on /files/*.",
+                },
+                "box": {
+                    "type": "string",
+                    "enum": ["uploads", "downloads", "workspace"],
+                    "description": "Optional box restriction: requests for any other box get 403.",
+                },
+                "path": {
+                    "type": "string",
+                    "description": "Optional box-relative path restriction (exact path or subtree); requests outside it get 403.",
+                },
+                "ttl_seconds": {
+                    "type": "integer",
+                    "minimum": 60,
+                    "maximum": 3600,
+                    "description": "Token lifetime in seconds (default: 900, clamped to 60..3600).",
+                },
+            }
+        ),
+    },
     # --- HITL & Session ---
     {
         "name": "request_human",
         "description": (
-            "Trigger Human-in-the-Loop (`needs_human`) alert banner on Web Desktop Console (`/ui`) "
-            "for CAPTCHA/Turnstile, 2FA/Passkey, first-time login, or high-stakes confirmation."
+            "Trigger Human-in-the-Loop (`needs_human`) alert banner on Web Desktop Console (`/ui`) only when "
+            "you have tried to handle a task 3 consecutive times with no visible improvement, or the user asks "
+            "you to request a human in that situation. Use it as sparingly as possible to keep the user experience smooth."
         ),
         "inputSchema": _schema(
             {
@@ -761,7 +807,8 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Create a new isolated sandbox environment (separate container, Chrome profile, workspace, auto-assigned daemon/VNC ports) "
             "and optionally start it now. Pass `agent_name` + `purpose` together to take the exclusive lock before startup and receive "
-            "a one-time `lock_token` (pass this `lock_token` directly to subsequent operational tool calls without needing to call `env_select`). "
+            "a one-time `lock_token` (pass this `lock_token` on subsequent desktop/GUI/browser/locked operational tool calls without needing to call `env_select`; "
+            "`terminal_exec` is lock-free and only needs the optional `env`). "
             "On an already-existing env the caller must be within its `allowed_envs` (no auto-grant)."
         ),
         "inputSchema": _schema(
@@ -789,12 +836,13 @@ TOOLS: list[dict[str, Any]] = [
         "name": "env_select",
         "description": (
             "Take (or renew) the exclusive lock on `env`, optionally start it if down, and return a short "
-            "`lock_token`. Pass this `lock_token` as an argument in EVERY subsequent operational tool call "
-            "to route directly to `env` and prove exclusive ownership (multiple parallel agents can share one MCP connection). "
+            "`lock_token`. Pass this `lock_token` as an argument in EVERY subsequent desktop/GUI/browser "
+            "operational tool call to route directly to `env` and prove exclusive ownership (multiple parallel "
+            "agents can share one MCP connection). `terminal_exec` is lock-free and does not require this lock. "
             "`agent_name` + `purpose` are REQUIRED: another agent holding the lock returns error='env_locked' "
             "with `locked_by` and the container is NOT started. Renew by passing the original `lock_token` "
             "(`lock_ttl` seconds, max 86400). If any tool returns error='env_offline', call this once with "
-            "start_if_down=true (with your `lock_token`) and then retry the original call."
+            "start_if_down=true (pass your existing `lock_token` only when renewing) and then retry the original call."
         ),
         "inputSchema": _schema(
             {
@@ -849,14 +897,14 @@ TOOLS: list[dict[str, Any]] = [
         "description": (
             "Permanently delete an environment: stop container, remove Quadlet unit, revoke its OAuth/UI tokens, drop its lock and config, "
             "and delete its workspace only when it lives under state_dir/envs/<name>. Browser profile and `.snapshots` are preserved. "
-            "Refuses to delete the default environment; `confirm` must exactly equal `env`. "
+            "Refuses to delete protected environments (protected=true); `confirm` must exactly equal `env`. "
             "`lock_token` is REQUIRED when the environment is locked (only the current lock holder, presenting its token, may delete it); "
             "an unlocked environment may be deleted without a token — deletion atomically claims the env so a concurrent "
             "env_select cannot grab it mid-purge."
         ),
         "inputSchema": _schema(
             {
-                "env": {"type": "string", "description": "Environment to delete (must not be the default env)."},
+                "env": {"type": "string", "description": "Environment to delete (must not be protected)."},
                 "confirm": {"type": "string", "description": "Must exactly equal `env` to confirm the destructive action."},
                 "lock_token": {
                     "type": "string",
@@ -987,6 +1035,7 @@ ENV_MANAGEMENT_TOOLS = frozenset(
         "env_delete",
         "credential_list",
         "credential_manage",
+        "file_transfer_token",
     }
 )
 
@@ -994,8 +1043,9 @@ LOCK_TOKEN_SCHEMA: dict[str, Any] = {
     "type": "string",
     "description": (
         "Short lock_token returned by env_select (or env_create with agent_name+purpose). "
-        "Required on every operational tool call: routes directly to that locked environment "
-        "and proves exclusive ownership."
+        "Required on desktop/GUI/browser/locked operational tool calls (not on lock-free "
+        "`terminal_exec`, which accepts optional `env`): routes directly to that locked "
+        "environment and proves exclusive ownership."
     ),
 }
 
@@ -1004,7 +1054,20 @@ for _tool_def in TOOLS:
         continue
     _schema_obj = _tool_def["inputSchema"]
     _props = _schema_obj.setdefault("properties", {})
-    _props["lock_token"] = LOCK_TOKEN_SCHEMA
     _req = _schema_obj.setdefault("required", [])
+    if _tool_def["name"] == "terminal_exec":
+        # Environment exec is lock-free: keep `lock_token` as an optional
+        # routing/back-compat property but never require it.
+        _props["lock_token"] = {
+            "type": "string",
+            "description": (
+                "Optional lock_token from env_select. `terminal_exec` is lock-free and does not require "
+                "it; when provided it routes to the locked environment (validated like desktop tools)."
+            ),
+        }
+        if "lock_token" in _req:
+            _req.remove("lock_token")
+        continue
+    _props["lock_token"] = LOCK_TOKEN_SCHEMA
     if "lock_token" not in _req:
         _req.append("lock_token")

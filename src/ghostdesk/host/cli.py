@@ -5,18 +5,24 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
 import sys
 from typing import Any
 
 import uvicorn
 
-from . import oauth
+from . import oauth, tunnel
 from .config import (
     ENV_NAME_RE,
+    VALID_ENV_BACKENDS,
     VALID_GPU_MODES,
     VALID_RUNTIME_DRIVERS,
+    VALID_TUNNEL_CF_PROTOCOLS,
+    VALID_TUNNEL_MODES,
+    VALID_VNC_BACKENDS,
     SandboxEnvConfig,
     load_config,
+    resolve_config_path,
 )
 from .container import resolve_driver, run_system_doctor
 from .gateway import create_gateway_app
@@ -87,26 +93,169 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
     p_up.add_argument("--gpu", choices=VALID_GPU_MODES, default=None)
     p_up.add_argument("--port", type=int, default=None, help="Gateway port override")
-    p_up.add_argument("--env", default="default", help="Target sandbox environment name")
+    p_up.add_argument("--env", default="", help="Target environment name (default: the configured default env)")
 
     # ghostdesk down
     p_down = sub.add_parser("down", help="Stop the GhostDesk sandbox")
     p_down.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
-    p_down.add_argument("--env", default="default")
+    p_down.add_argument("--env", default="", help="Target environment name (default: the configured default env)")
 
     # ghostdesk status
     p_status = sub.add_parser("status", help="Inspect sandbox runtime and daemon health")
     p_status.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
-    p_status.add_argument("--env", default="default")
+    p_status.add_argument("--env", default="", help="Target environment name (default: the configured default env)")
 
     # ghostdesk gateway
     p_gw = sub.add_parser("gateway", help="Run the unified OAuth 2.1 MCP + Web Desktop Console FastAPI gateway")
     p_gw.add_argument("--host", default=None, help="Bind host (default 127.0.0.1)")
     p_gw.add_argument("--port", type=int, default=None, help="Bind port (default 18080)")
+    p_gw.add_argument(
+        "--ssl-certfile",
+        default=None,
+        help="Optional TLS certificate chain for direct HTTPS mode (requires --ssl-keyfile)",
+    )
+    p_gw.add_argument(
+        "--ssl-keyfile",
+        default=None,
+        help="Optional TLS private key for direct HTTPS mode (requires --ssl-certfile)",
+    )
+
+    # ghostdesk config {path,show}
+    p_config = sub.add_parser(
+        "config", help="Show the resolved config file path or the effective config"
+    )
+    p_config.add_argument("action", choices=("path", "show"), nargs="?", default="path")
+    p_config.add_argument("--json", action="store_true", help="Emit JSON for `path`")
+
+    # ghostdesk tunnel {config,cf-*,ts-*,status,uninstall}
+    p_tunnel = sub.add_parser(
+        "tunnel",
+        help="Expose the gateway publicly through Tailscale Funnel or Cloudflare Tunnel",
+    )
+    t_sub = p_tunnel.add_subparsers(dest="tunnel_action", required=True)
+    t_config = t_sub.add_parser(
+        "config",
+        help="Set the tunnel section of config.toml (no root needed); only given flags change",
+    )
+    t_config.add_argument(
+        "--mode",
+        choices=VALID_TUNNEL_MODES,
+        default=None,
+        help="Tunnel backend ('' disables it)",
+    )
+    t_config.add_argument("--hostname", default=None, help="Public DNS name, e.g. desk.example.com")
+    t_config.add_argument(
+        "--name", default=None, help="Cloudflare tunnel name in your account (default ghostdesk)"
+    )
+    t_config.add_argument(
+        "--protocol",
+        choices=VALID_TUNNEL_CF_PROTOCOLS,
+        default=None,
+        help="cloudflared transport ('' or auto = binary default)",
+    )
+    t_config.add_argument(
+        "--proxy", default=None, help="HTTP proxy for the tunnel service ('' clears it)"
+    )
+    t_cf_install = t_sub.add_parser(
+        "cf-install",
+        help="Install cloudflared from the official GitHub release .deb",
+    )
+    t_cf_install.add_argument(
+        "--proxy",
+        default="",
+        help="HTTP proxy for the download (default: config tunnel_proxy / env)",
+    )
+    t_cf_login = t_sub.add_parser(
+        "cf-login",
+        help="Authorize a Cloudflare account in the browser (interactive; writes ~/.cloudflared/cert.pem)",
+    )
+    t_cf_login.add_argument(
+        "--force", action="store_true", help="Re-authorize even when cert.pem already exists"
+    )
+    t_cf_setup = t_sub.add_parser(
+        "cf-setup",
+        help="Create/attach a named Cloudflare tunnel, route DNS and run it as a systemd unit",
+    )
+    t_cf_setup.add_argument(
+        "--hostname",
+        default=None,
+        help="Public hostname in your zone (default: config tunnel_hostname)",
+    )
+    t_cf_setup.add_argument(
+        "--name", default=None, help="Cloudflare tunnel name (default: config tunnel_cf_name)"
+    )
+    t_cf_setup.add_argument(
+        "--protocol",
+        choices=VALID_TUNNEL_CF_PROTOCOLS,
+        default=None,
+        help="cloudflared transport (default: config tunnel_cf_protocol)",
+    )
+    t_cf_setup.add_argument(
+        "--skip-dns",
+        action="store_true",
+        help="Do not create the DNS CNAME (route it yourself)",
+    )
+    t_cf_quick = t_sub.add_parser(
+        "cf-quick",
+        help="Run a throwaway *.trycloudflare.com tunnel (no owned domain needed)",
+    )
+    t_cf_quick.add_argument(
+        "--protocol",
+        choices=VALID_TUNNEL_CF_PROTOCOLS,
+        default=None,
+        help="cloudflared transport (default: config tunnel_cf_protocol)",
+    )
+    t_install = t_sub.add_parser(
+        "ts-install",
+        help="Install Tailscale from the Ubuntu apt repo and enable the tailscaled service",
+    )
+    t_install.add_argument(
+        "--proxy",
+        default="",
+        help="HTTP proxy for apt/curl and the tailscaled unit (default: config tunnel_proxy / env)",
+    )
+    t_up = t_sub.add_parser(
+        "ts-up",
+        help="Log this node into the tailnet (interactive; prints the browser auth URL)",
+    )
+    t_up.add_argument(
+        "--hostname",
+        default=tunnel.DEFAULT_HOSTNAME,
+        help=f"Tailnet node name (default {tunnel.DEFAULT_HOSTNAME})",
+    )
+    t_up.add_argument(
+        "--proxy",
+        default="",
+        help="HTTP proxy for tailscaled to reach the control plane (default: config tunnel_proxy / env)",
+    )
+    t_serve = t_sub.add_parser(
+        "ts-serve",
+        help="Enable Funnel to the local gateway port and print the public URL",
+    )
+    t_serve.add_argument(
+        "--port",
+        type=int,
+        default=0,
+        help="Local gateway port to expose (default: cfg.gateway_port)",
+    )
+    t_sub.add_parser(
+        "status",
+        help="Show tailscaled/cloudflared state, public URLs and service status",
+    )
+    t_uninstall = t_sub.add_parser(
+        "uninstall",
+        help="Stop the tunnel backend(s) and clear the tunnel settings",
+    )
+    t_uninstall.add_argument(
+        "--target",
+        choices=("all", "tailscale", "cloudflare"),
+        default="all",
+        help="Which tunnel backend to tear down (default all)",
+    )
 
     # ghostdesk ui
     p_ui = sub.add_parser("ui", help="Issue a one-time bootstrap token and print the authenticated /ui URL")
-    p_ui.add_argument("--env", default="default")
+    p_ui.add_argument("--env", default="", help="Target environment name (default: the configured default env)")
     p_ui.add_argument("--host", default=None)
     p_ui.add_argument("--port", type=int, default=None)
     p_ui.add_argument(
@@ -118,25 +267,48 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ui.add_argument("--json", action="store_true", help="Output JSON instead of plain URL")
 
-    # ghostdesk mcp-client {create,list,revoke}
-    p_mcp = sub.add_parser("mcp-client", help="Manage pre-issued environment-bound OAuth 2.1 MCP client credentials")
-    p_mcp.add_argument("action", choices=("create", "list", "revoke"))
-    p_mcp.add_argument("--env", default="default", help="Bound sandbox environment name")
+    # ghostdesk mcp-client {create,list,revoke,delete,prune}
+    p_mcp = sub.add_parser(
+        "mcp-client",
+        help="Manage global OAuth 2.1 MCP client credentials (all environments by default)",
+    )
+    p_mcp.add_argument("action", choices=("create", "list", "revoke", "delete", "prune"))
     p_mcp.add_argument(
         "--allow-env",
         default="",
-        help="Comma-separated environments visible to this client (default: only --env; use '*' for all)",
+        help=(
+            "Comma-separated environments visible to this client "
+            "(default: every environment, i.e. '*')"
+        ),
     )
     p_mcp.add_argument("--label", default="", help="Human-readable client label")
-    p_mcp.add_argument("--client-id", default="", help="Client ID to revoke (when action=revoke)")
-    p_mcp.add_argument("target_id", nargs="?", default="", help="Positional client_id for revoke")
+    p_mcp.add_argument(
+        "--redirect-uri",
+        action="append",
+        default=None,
+        help=(
+            "Registered redirect URI for action=create (repeatable): an exact URI "
+            "or an https://host/path/* prefix pattern"
+        ),
+    )
+    p_mcp.add_argument(
+        "--client-id", default="", help="Client ID for action=revoke/delete"
+    )
+    p_mcp.add_argument(
+        "--all",
+        action="store_true",
+        help="For action=list: include disabled/revoked clients (hidden by default)",
+    )
+    p_mcp.add_argument(
+        "target_id", nargs="?", default="", help="Positional client_id for revoke/delete"
+    )
 
-    # ghostdesk env {list,stop,delete,unlock}
+    # ghostdesk env {list,add,stop,delete,unlock}
     p_env = sub.add_parser(
         "env",
-        help="Host-side fallback environment governance (list/stop/delete/unlock)",
+        help="Host-side environment governance (list/add/stop/delete/unlock)",
     )
-    p_env.add_argument("action", choices=("list", "stop", "delete", "unlock"))
+    p_env.add_argument("action", choices=("list", "add", "stop", "delete", "unlock"))
     p_env.add_argument("name", nargs="?", default="", help="Target environment name")
     p_env.add_argument(
         "--confirm",
@@ -174,10 +346,61 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     p_env.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
+    p_env.add_argument(
+        "--backend",
+        choices=VALID_ENV_BACKENDS,
+        default=None,
+        help="For `env add`: sandbox | host_x11 | host_wayland (default sandbox)",
+    )
+    p_env.add_argument("--display", default=None, help="For `env add` host_x11: X display, e.g. :10")
+    p_env.add_argument(
+        "--wayland-display",
+        default=None,
+        help="For `env add` host_wayland: Wayland display name, e.g. wayland-1",
+    )
+    p_env.add_argument(
+        "--xdg-runtime-dir",
+        default=None,
+        help="For `env add`: XDG_RUNTIME_DIR (e.g. /run/user/1000)",
+    )
+    p_env.add_argument("--xauthority", default=None, help="For `env add`: XAUTHORITY file path")
+    p_env.add_argument(
+        "--vnc-backend",
+        choices=VALID_VNC_BACKENDS,
+        default=None,
+        help="For `env add`: auto | x11vnc | x0vncserver | wayvnc | custom",
+    )
+    p_env.add_argument(
+        "--vnc-command", default=None, help="For `env add`: custom VNC command override"
+    )
+    p_env.add_argument(
+        "--workspace", default=None, help="For `env add`: host workspace directory"
+    )
+    p_env.add_argument(
+        "--protected",
+        action="store_true",
+        help="For `env add`: mark the environment undeletable (protected)",
+    )
+    p_env.add_argument(
+        "--default",
+        dest="make_default",
+        action="store_true",
+        help="For `env add`: make the new environment the configured default_env",
+    )
+    p_env.add_argument("--profile", default=None, help="For `env add`: desktop profile name")
+    p_env.add_argument(
+        "--daemon-port", type=int, default=None, help="For `env add`: daemon port override"
+    )
+    p_env.add_argument(
+        "--vnc-port", type=int, default=None, help="For `env add`: VNC port override"
+    )
+    p_env.add_argument(
+        "--gpu-mode", choices=VALID_GPU_MODES, default=None, help="For `env add`: GPU mode"
+    )
 
     # ghostdesk mcp-stdio
     p_stdio = sub.add_parser("mcp-stdio", help="Run local Stdio JSON-RPC 2.0 MCP server")
-    p_stdio.add_argument("--env", default="default")
+    p_stdio.add_argument("--env", default="", help="Bound environment name (default: the configured default env)")
 
     # ghostdesk profile {list,create,clean-locks}
     p_prof = sub.add_parser("profile", help="Manage isolated browser/desktop profiles and Singleton locks")
@@ -204,7 +427,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_cred = sub.add_parser("cred", help="Manage cross-env reusable browser login credentials")
     p_cred.add_argument("action", choices=("list", "save", "apply", "update", "delete"))
     p_cred.add_argument("cred_id", nargs="?", default="", help="Credential ID (for apply/update/delete)")
-    p_cred.add_argument("--env", default="default", help="Target sandbox environment (for save/apply)")
+    p_cred.add_argument("--env", default="", help="Target environment (for save/apply; default: the configured default env)")
     p_cred.add_argument("--id", dest="cred_id_opt", default="", help="Credential ID (optional alternative to positional)")
     p_cred.add_argument("--title", default=None, help="Human-readable credential title")
     p_cred.add_argument("--site", default=None, help="Site URL")
@@ -224,7 +447,7 @@ def build_parser() -> argparse.ArgumentParser:
     # ghostdesk doctor
     p_doc = sub.add_parser("doctor", help="Run comprehensive host & sandbox readiness diagnostics")
     p_doc.add_argument("--driver", choices=VALID_RUNTIME_DRIVERS, default=None)
-    p_doc.add_argument("--env", default="default")
+    p_doc.add_argument("--env", default="", help="Target environment name (default: the configured default env)")
 
     # ghostdesk agent-run
     p_agent = sub.add_parser("agent-run", help="Run an OpenAI-compatible Multimodal/LLM Agent via OAuth 2.1 MCP")
@@ -232,7 +455,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_agent.add_argument("--api-base", required=True, help="OpenAI-compatible API base URL (e.g. https://.../api/v1)")
     p_agent.add_argument("--api-key", default="", help="API key (or set OPENAI_API_KEY)")
     p_agent.add_argument("--model", default="qwen", help="Model name (default: qwen)")
-    p_agent.add_argument("--env", default="default", help="Target sandbox environment")
+    p_agent.add_argument("--env", default="", help="Target environment (default: the configured default env)")
     p_agent.add_argument("--agent-name", default="cli-agent-run", help="Stable agent identity recorded on the env lock (default: cli-agent-run)")
     p_agent.add_argument("--purpose", default="", help="Human-readable lock purpose (default: 'CLI agent run: <prompt>')")
     p_agent.add_argument("--gateway-url", default="", help="Override gateway URL")
@@ -281,13 +504,6 @@ def _cli_delete_residual_workspace(
             "env": name,
             "error": "confirm_mismatch",
             "hint": "Pass --confirm <env> with exactly the same name.",
-        }
-    if name == cfg.default_env:
-        return {
-            "ok": False,
-            "env": name,
-            "error": "cannot_delete_default_env",
-            "hint": f"The default environment {cfg.default_env!r} cannot be deleted.",
         }
     env_root = cfg.state_dir / "envs" / name
     ws = env_root / "workspace"
@@ -364,63 +580,157 @@ def _cli_delete_residual_workspace(
     return out
 
 
+def _resolve_driver_for_env(
+    cfg: Any, override: str | None, env_name: str | None
+) -> Any:
+    """Call `resolve_driver(..., env_name=...)`, tolerating 2-arg test/legacy stubs."""
+    import inspect
+
+    try:
+        params = inspect.signature(resolve_driver).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_env_name = "env_name" in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    )
+    if accepts_env_name:
+        return resolve_driver(cfg, override=override, env_name=env_name)
+    return resolve_driver(cfg, override=override)
+
+
+def _env_arg(cfg: Any, raw: str | None) -> str:
+    """Resolve an optional `--env` argument to a concrete environment name.
+
+    An omitted `--env` lands on the configured default environment; no
+    environment named `default` is invented on the way.
+    """
+    name = str(raw or "").strip().lower()
+    return name or str(getattr(cfg, "default_env", "") or "")
+
+
 def _handle_up(cfg: Any, args: argparse.Namespace) -> int:
     if args.driver:
         cfg.runtime_driver = args.driver
+    env_name = _env_arg(cfg, args.env)
     if args.gpu:
         cfg.gpu_mode = args.gpu
-        env = cfg.ensure_env(args.env)
+        env = cfg.ensure_env(env_name)
         env.gpu_mode = args.gpu
     if args.port:
         cfg.gateway_port = args.port
-    drv = resolve_driver(cfg, override=args.driver)
-    result = drv.up(env_name=args.env)
+    drv = _resolve_driver_for_env(cfg, args.driver, env_name)
+    result = drv.up(env_name=env_name)
     _print_json(result)
     return 0 if result.get("ok") else 1
 
 
 def _handle_down(cfg: Any, args: argparse.Namespace) -> int:
-    drv = resolve_driver(cfg, override=args.driver)
-    result = drv.down(env_name=args.env)
+    env_name = _env_arg(cfg, args.env)
+    drv = _resolve_driver_for_env(cfg, args.driver, env_name)
+    result = drv.down(env_name=env_name)
     _print_json(result)
     return 0 if result.get("ok") else 1
 
 
 def _handle_status(cfg: Any, args: argparse.Namespace) -> int:
-    drv = resolve_driver(cfg, override=args.driver)
-    _print_json(drv.status(env_name=args.env))
+    env_name = _env_arg(cfg, args.env)
+    drv = _resolve_driver_for_env(cfg, args.driver, env_name)
+    _print_json(drv.status(env_name=env_name))
     return 0
 
 
 def _handle_gateway(cfg: Any, args: argparse.Namespace) -> int:
     host = args.host or cfg.gateway_host
     port = args.port or cfg.gateway_port
+    ssl_certfile = getattr(args, "ssl_certfile", None)
+    ssl_keyfile = getattr(args, "ssl_keyfile", None)
+    if bool(ssl_certfile) != bool(ssl_keyfile):
+        print("--ssl-certfile and --ssl-keyfile must be given together", file=sys.stderr)
+        return 1
     cfg.gateway_host = host
     cfg.gateway_port = port
+    scheme = "https" if ssl_certfile else "http"
     app = create_gateway_app(cfg)
-    print(f"GhostDesk gateway listening on http://{host}:{port}")
+    print(f"GhostDesk gateway listening on {scheme}://{host}:{port}")
     print(
-        f"  Web Console: http://{host}:{port}/ui "
+        f"  Web Console: {scheme}://{host}:{port}/ui "
         "(run `ghostdesk ui` on the host for the one-time bootstrap URL; "
         "bootstrap token expires in 600s, then a 12h HttpOnly session cookie)"
     )
-    print(f"  MCP endpoint: http://{host}:{port}/mcp")
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    print(f"  MCP endpoint: {scheme}://{host}:{port}/mcp")
+    uvicorn_kwargs: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "log_level": "info",
+        # Tailscale Funnel terminates TLS itself and proxies to the gateway
+        # over loopback, so X-Forwarded-Proto/Host/For from 127.0.0.1 are
+        # trustworthy; nothing else may spoof them.
+        "proxy_headers": True,
+        "forwarded_allow_ips": "127.0.0.1",
+    }
+    if ssl_certfile:
+        uvicorn_kwargs["ssl_certfile"] = ssl_certfile
+    if ssl_keyfile:
+        uvicorn_kwargs["ssl_keyfile"] = ssl_keyfile
+    uvicorn.run(app, **uvicorn_kwargs)
     return 0
+
+
+def _handle_tunnel(cfg: Any, args: argparse.Namespace) -> int:
+    action = args.tunnel_action
+    if action == "config":
+        return tunnel.configure_tunnel(
+            cfg,
+            mode=args.mode,
+            hostname=args.hostname,
+            name=args.name,
+            protocol=args.protocol,
+            proxy=args.proxy,
+        )
+    if action == "cf-install":
+        return tunnel.cf_install(cfg, proxy=args.proxy or "")
+    if action == "cf-login":
+        return tunnel.cf_login(cfg, force=bool(args.force))
+    if action == "cf-setup":
+        return tunnel.cf_setup(
+            cfg,
+            hostname=args.hostname,
+            name=args.name,
+            protocol=args.protocol,
+            skip_dns=bool(args.skip_dns),
+        )
+    if action == "cf-quick":
+        return tunnel.cf_quick(cfg, protocol=args.protocol)
+    if action == "ts-install":
+        return tunnel.ts_install(cfg, proxy=args.proxy or "")
+    if action == "ts-up":
+        return tunnel.ts_up(cfg, hostname=args.hostname or tunnel.DEFAULT_HOSTNAME, proxy=args.proxy or "")
+    if action == "ts-serve":
+        return tunnel.ts_serve(cfg, port=int(args.port or 0))
+    if action == "status":
+        return tunnel.tunnel_status(cfg)
+    if action == "uninstall":
+        target = getattr(args, "target", "all") or "all"
+        if target == "all":
+            # Backward-compatible single-argument call for existing callers.
+            return tunnel.tunnel_uninstall(cfg)
+        return tunnel.tunnel_uninstall(cfg, target=target)
+    return 1
 
 
 def _handle_ui(cfg: Any, args: argparse.Namespace) -> int:
     host = args.host or cfg.gateway_host
     port = args.port or cfg.gateway_port
+    env_name = _env_arg(cfg, args.env)
     try:
-        token = oauth.create_ui_bootstrap_token(cfg, env_name=args.env, ttl=args.ttl)
+        token = oauth.create_ui_bootstrap_token(cfg, env_name=env_name, ttl=args.ttl)
     except ValueError as exc:
         # R19: unknown --env is refused, never auto-created.
         _print_json(
             {
                 "ok": False,
                 "error": "unknown_env",
-                "env": args.env,
+                "env": env_name,
                 "detail": str(exc),
                 "hint": "Create the environment first (MCP env_create tool), then retry.",
             }
@@ -428,7 +738,7 @@ def _handle_ui(cfg: Any, args: argparse.Namespace) -> int:
         return 1
     url = f"http://{host}:{port}/ui?token={token}"
     if args.json:
-        _print_json({"env": args.env, "url": url, "expires_in": args.ttl})
+        _print_json({"env": env_name, "url": url, "expires_in": args.ttl})
     else:
         sys.stdout.write(url + "\n")
         sys.stdout.flush()
@@ -438,34 +748,31 @@ def _handle_ui(cfg: Any, args: argparse.Namespace) -> int:
 def _handle_mcp_client(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.action == "create":
         allowed = _parse_env_list(args.allow_env) or None
+        redirect_uris = [u.strip() for u in (getattr(args, "redirect_uri", None) or []) if u.strip()]
         try:
             cid, secret = oauth.create_client(
                 cfg,
-                env_name=args.env,
                 label=args.label,
                 allowed_envs=allowed,
+                redirect_uris=redirect_uris or None,
             )
         except ValueError as exc:
-            # R19: unknown --env is refused, never auto-created.
             _print_json(
                 {
                     "ok": False,
-                    "error": "unknown_env",
-                    "env": args.env,
+                    "error": "invalid_redirect_uri",
                     "detail": str(exc),
-                    "hint": "Create the environment first (MCP env_create tool), then retry.",
+                    "hint": "Wildcards are only allowed as an https://host/path/* prefix pattern.",
                 }
             )
             return 1
         _print_json(
             {
-                "env": args.env,
-                "label": args.label,
                 "client_id": cid,
                 "client_secret": secret,
-                # R23: mirror `oauth.create_client`'s final stored
-                # list (bound home env always first/included).
-                "allowed_envs": [args.env] + [a for a in (allowed or []) if a != args.env],
+                "label": args.label,
+                "allowed_envs": allowed if allowed is not None else ["*"],
+                "redirect_uris": redirect_uris,
                 "mcp_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/mcp",
                 "token_endpoint": f"http://{cfg.gateway_host}:{cfg.gateway_port}/oauth/token",
                 "note": "client_secret is shown ONLY once and stored solely as a salted SHA-256 hash.",
@@ -473,16 +780,22 @@ def _handle_mcp_client(cfg: Any, args: argparse.Namespace, parser: argparse.Argu
         )
         return 0
     if args.action == "list":
-        env_filter = None if args.env == "all" else args.env
-        _print_json({"clients": oauth.list_clients(cfg, env_name=env_filter)})
+        _print_json({"clients": oauth.list_clients(cfg, include_disabled=bool(args.all))})
         return 0
-    if args.action == "revoke":
+    if args.action in ("revoke", "delete"):
         cid = (args.client_id or args.target_id).strip()
         if not cid:
-            parser.error("mcp-client revoke requires --client-id <ID> or positional <ID>")
-        revoked = oauth.revoke_client(cfg, cid)
-        _print_json({"client_id": cid, "revoked": revoked})
-        return 0 if revoked else 1
+            parser.error(f"mcp-client {args.action} requires --client-id <ID> or positional <ID>")
+        if args.action == "revoke":
+            done = oauth.revoke_client(cfg, cid)
+            _print_json({"client_id": cid, "revoked": done})
+            return 0 if done else 1
+        done = oauth.delete_client(cfg, cid)
+        _print_json({"client_id": cid, "deleted": done})
+        return 0 if done else 1
+    if args.action == "prune":
+        _print_json({"pruned": oauth.prune_disabled_clients(cfg)})
+        return 0
     return 1
 
 
@@ -499,6 +812,12 @@ def _handle_env_list(cfg: Any, env_lock_mod: Any) -> int:
             "name": env.name,
             "enabled": env.enabled,
             "profile": env.profile,
+            "backend": str(getattr(env, "backend", "sandbox") or "sandbox"),
+            "display": str(getattr(env, "display", "") or ""),
+            "wayland_display": str(getattr(env, "wayland_display", "") or ""),
+            "xdg_runtime_dir": str(getattr(env, "xdg_runtime_dir", "") or ""),
+            "vnc_backend": str(getattr(env, "vnc_backend", "") or ""),
+            "protected": bool(getattr(env, "protected", False)),
             "gpu_mode": env.gpu_mode,
             "daemon_endpoint": f"{env.daemon_host}:{env.daemon_port}",
             "vnc_port": env.vnc_port,
@@ -533,7 +852,7 @@ def _handle_env_stop(
     #   claim_token for a `--claim-token` retry.
     # - --force -> stop and force-release whatever row exists.
     cli_client_id = "local-stdio"
-    drv = resolve_driver(cfg, override=args.driver)
+    drv = _resolve_driver_for_env(cfg, args.driver, name)
     row_before = env_lock_mod.get_lock(cfg, name)
     was_locked_before = row_before is not None
     was_real_lock = was_locked_before and not env_lock_mod.is_claim(row_before)
@@ -715,13 +1034,15 @@ def _handle_env_delete(
             }
         )
         return 1
-    if name == cfg.default_env:
+    if bool(getattr(target, "protected", False)):
         _print_json(
             {
                 "ok": False,
                 "env": name,
-                "error": "cannot_delete_default_env",
-                "hint": f"The default environment {cfg.default_env!r} cannot be deleted.",
+                "error": "cannot_delete_protected_env",
+                "hint": (
+                    f"Environment {name!r} is protected and cannot be deleted."
+                ),
             }
         )
         return 1
@@ -760,7 +1081,7 @@ def _handle_env_delete(
             "was_locked": bool(was_locked),
         }
         try:
-            drv = resolve_driver(cfg, override=args.driver) if args.driver else None
+            drv = _resolve_driver_for_env(cfg, args.driver, name) if args.driver else None
             try:
                 purge = await purge_env_runtime(cfg, target, driver=drv)
             except asyncio.CancelledError:
@@ -837,6 +1158,185 @@ def _handle_env_delete(
     return 0 if res.get("ok") else 1
 
 
+def _handle_env_add(
+    cfg: Any,
+    args: argparse.Namespace,
+    name: str,
+) -> int:
+    if not ENV_NAME_RE.fullmatch(name):
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "invalid_env_name",
+                "hint": "Environment names must match [a-z0-9][a-z0-9_-]{0,31}.",
+            }
+        )
+        return 1
+    backend = str(getattr(args, "backend", None) or "sandbox").strip().lower()
+    if backend not in VALID_ENV_BACKENDS:
+        _print_json(
+            {
+                "ok": False,
+                "env": name,
+                "error": "invalid_backend",
+                "hint": f"backend must be one of {VALID_ENV_BACKENDS}",
+            }
+        )
+        return 1
+    with cfg.locked():
+        cfg.reload()
+        if name in cfg.envs:
+            _print_json(
+                {
+                    "ok": False,
+                    "env": name,
+                    "error": "env_exists",
+                    "hint": f"Environment {name!r} already exists; delete it first or use another name.",
+                }
+            )
+            return 1
+        from ..text_sanitize import validate_slug  # noqa: PLC0415
+
+        try:
+            profile = validate_slug(
+                str(getattr(args, "profile", None) or name).strip() or name,
+                kind="profile",
+            )
+        except ValueError as exc:
+            _print_json(
+                {
+                    "ok": False,
+                    "env": name,
+                    "error": "invalid_profile",
+                    "hint": str(exc),
+                }
+            )
+            return 1
+        daemon_port = getattr(args, "daemon_port", None)
+        vnc_port = getattr(args, "vnc_port", None)
+        if daemon_port is None or vnc_port is None:
+            auto_daemon, auto_vnc = cfg.allocate_ports()
+            daemon_port = daemon_port or auto_daemon
+            vnc_port = vnc_port or auto_vnc
+        for port in (int(daemon_port), int(vnc_port)):
+            if not (1024 <= port <= 65535):
+                _print_json(
+                    {
+                        "ok": False,
+                        "env": name,
+                        "error": "invalid_port",
+                        "hint": f"Port {port} out of range",
+                    }
+                )
+                return 1
+        workspace_raw = str(getattr(args, "workspace", None) or "").strip()
+        if workspace_raw:
+            workspace_dir = Path(workspace_raw).expanduser().resolve()
+        elif backend in ("host_x11", "host_wayland"):
+            workspace_dir = Path.home()
+        else:
+            workspace_dir = cfg.state_dir / "envs" / name / "workspace"
+        if backend == "sandbox":
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+        gpu_mode = getattr(args, "gpu_mode", None) or (
+            "cpu" if backend in ("host_x11", "host_wayland") else cfg.gpu_mode
+        )
+        env = SandboxEnvConfig(
+            name=name,
+            enabled=True,
+            profile=profile,
+            backend=backend,
+            display=str(getattr(args, "display", None) or "").strip(),
+            wayland_display=str(getattr(args, "wayland_display", None) or "").strip(),
+            xdg_runtime_dir=str(getattr(args, "xdg_runtime_dir", None) or "").strip(),
+            xauthority=str(getattr(args, "xauthority", None) or "").strip(),
+            vnc_backend=str(getattr(args, "vnc_backend", None) or "").strip(),
+            vnc_command=str(getattr(args, "vnc_command", None) or "").strip(),
+            protected=bool(getattr(args, "protected", False)),
+            workspace_dir=workspace_dir,
+            daemon_host=cfg.daemon_host,
+            daemon_port=int(daemon_port),
+            daemon_token=cfg.daemon_token,
+            vnc_host=cfg.vnc_host,
+            vnc_port=int(vnc_port),
+            gpu_mode=gpu_mode,
+            resolution=cfg.resolution,
+            lang=cfg.lang,
+            tz=cfg.tz,
+        )
+        if env.profile:
+            if cfg.profiles_dir is not None:
+                profiles_root = cfg.profiles_dir.resolve()
+                candidate = (profiles_root / env.profile).resolve()
+                if candidate != profiles_root and candidate.is_relative_to(profiles_root):
+                    candidate.mkdir(parents=True, exist_ok=True)
+        cfg.envs[name] = env
+        if bool(getattr(args, "make_default", False)) or cfg.default_env not in cfg.envs:
+            cfg.default_env = name
+        saved_path = cfg.save()
+    env_out = {
+        "name": env.name,
+        "enabled": env.enabled,
+        "profile": env.profile,
+        "backend": env.backend,
+        "display": env.display,
+        "wayland_display": env.wayland_display,
+        "xdg_runtime_dir": env.xdg_runtime_dir,
+        "xauthority": env.xauthority,
+        "vnc_backend": env.vnc_backend,
+        "vnc_command": env.vnc_command,
+        "protected": env.protected,
+        "workspace_dir": str(env.workspace_dir) if env.workspace_dir else "",
+        "daemon_port": env.daemon_port,
+        "vnc_port": env.vnc_port,
+        "gpu_mode": env.gpu_mode,
+    }
+    _print_json(
+        {
+            "ok": True,
+            "created": True,
+            "env": env_out,
+            "default_env": cfg.default_env,
+            "config_path": str(saved_path),
+        }
+    )
+    return 0
+
+
+def _handle_config(cfg: Any, args: argparse.Namespace) -> int:
+    action = getattr(args, "config_action", None) or getattr(args, "action", "path")
+    if action == "show":
+        payload: dict[str, Any] = {
+            "config_path": str(cfg._config_target()),
+            "state_dir": str(cfg.state_dir),
+            "workspace_dir": str(cfg.workspace_dir) if cfg.workspace_dir else "",
+            "project_root": str(cfg.project_root),
+            "gateway_host": cfg.gateway_host,
+            "gateway_port": cfg.gateway_port,
+            "default_env": cfg.default_env,
+            "runtime_driver": cfg.runtime_driver,
+            "gpu_mode": cfg.gpu_mode,
+            "envs": {
+                name: {
+                    k: v
+                    for k, v in env.to_dict().items()
+                    if k != "daemon_token"
+                }
+                for name, env in sorted(cfg.envs.items())
+            },
+        }
+        _print_json(payload)
+        return 0
+    path = resolve_config_path(getattr(args, "config", None))
+    if getattr(args, "json", False):
+        _print_json({"config_path": str(path)})
+    else:
+        sys.stdout.write(str(path) + "\n")
+        sys.stdout.flush()
+    return 0
+
+
 def _handle_env(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     from . import env_lock
 
@@ -847,6 +1347,9 @@ def _handle_env(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentPar
 
     if not name:
         parser.error(f"env {action} requires an environment name")
+
+    if action == "add":
+        return _handle_env_add(cfg, args, name)
 
     # R20 path-traversal guard (stop/delete): validate the name before
     # any lookup or `state_dir/envs/<name>` path splice.
@@ -902,7 +1405,7 @@ def _handle_env(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentPar
 
 
 def _handle_mcp_stdio(cfg: Any, args: argparse.Namespace) -> int:
-    asyncio.run(run_stdio_server(cfg, env_name=args.env))
+    asyncio.run(run_stdio_server(cfg, env_name=_env_arg(cfg, args.env)))
     return 0
 
 
@@ -1003,9 +1506,10 @@ def _handle_cred(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentPa
         _print_json({"ok": deleted, "deleted": deleted, "credential_id": cred_id})
         return 0 if deleted else 1
 
-    target_env = cfg.get_env(args.env)
+    cred_env_name = _env_arg(cfg, args.env)
+    target_env = cfg.get_env(cred_env_name)
     if target_env is None:
-        _print_json({"ok": False, "env": args.env, "error": "unknown_env"})
+        _print_json({"ok": False, "env": cred_env_name, "error": "unknown_env"})
         return 1
 
     headers = {"X-GhostDesk-Token": target_env.daemon_token}
@@ -1149,8 +1653,9 @@ def _handle_cred(cfg: Any, args: argparse.Namespace, parser: argparse.ArgumentPa
 
 
 def _handle_doctor(cfg: Any, args: argparse.Namespace) -> int:
-    drv = resolve_driver(cfg, override=args.driver) if args.driver else None
-    report = run_system_doctor(cfg, env_name=args.env, driver=drv)
+    env_name = _env_arg(cfg, args.env)
+    drv = _resolve_driver_for_env(cfg, args.driver, env_name) if args.driver else None
+    report = run_system_doctor(cfg, env_name=env_name, driver=drv)
     _print_json(report)
     return 0 if report.get("ok") else 1
 
@@ -1164,20 +1669,22 @@ def _handle_agent_run(cfg: Any, args: argparse.Namespace, parser: argparse.Argum
     if not api_key:
         parser.error("agent-run requires --api-key or OPENAI_API_KEY")
     gw_url = args.gateway_url or f"http://{cfg.gateway_host}:{cfg.gateway_port}"
-    env_name = str(args.env or "").strip() or "default"
+    env_name = _env_arg(cfg, args.env)
     agent_name = str(args.agent_name or "").strip() or "cli-agent-run"
     purpose = str(args.purpose or "").strip() or f"CLI agent run: {args.prompt[:160]}"
     try:
-        cid, csec = oauth.create_client(cfg, env_name=env_name, label="cli-agent-run")
+        cid, csec = oauth.create_client(
+            cfg, label="cli-agent-run", allowed_envs=[env_name]
+        )
     except ValueError as exc:
-        # R19: unknown --env is refused, never auto-created.
+        # Redirect-pattern validation is the only ValueError `create_client`
+        # raises; surface it instead of a traceback.
         _print_json(
             {
                 "ok": False,
-                "error": "unknown_env",
-                "env": env_name,
+                "error": "invalid_redirect_uri",
                 "detail": str(exc),
-                "hint": "Create the environment first (MCP env_create tool), then retry.",
+                "hint": "Wildcards are only allowed as an https://host/path/* prefix pattern.",
             }
         )
         return 1
@@ -1230,8 +1737,10 @@ def main(argv: list[str] | None = None) -> int:
         "down": lambda: _handle_down(cfg, args),
         "status": lambda: _handle_status(cfg, args),
         "gateway": lambda: _handle_gateway(cfg, args),
+        "tunnel": lambda: _handle_tunnel(cfg, args),
         "ui": lambda: _handle_ui(cfg, args),
         "mcp-client": lambda: _handle_mcp_client(cfg, args, parser),
+        "config": lambda: _handle_config(cfg, args),
         "env": lambda: _handle_env(cfg, args, parser),
         "mcp-stdio": lambda: _handle_mcp_stdio(cfg, args),
         "profile": lambda: _handle_profile(cfg, args),

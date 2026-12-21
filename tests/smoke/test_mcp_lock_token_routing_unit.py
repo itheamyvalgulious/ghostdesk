@@ -67,7 +67,7 @@ def _rpc_call(client: TestClient, token: str, tool_name: str, args: dict[str, An
     return json.loads(text), bool(result.get("isError", False))
 
 
-def test_schemas_require_lock_token_on_all_operational_tools() -> None:
+def test_schemas_require_lock_token_on_desktop_tools_and_terminal_exec_lock_free() -> None:
     for tool in TOOLS:
         name = tool["name"]
         props = tool["inputSchema"]["properties"]
@@ -75,6 +75,10 @@ def test_schemas_require_lock_token_on_all_operational_tools() -> None:
         if name in ENV_MANAGEMENT_TOOLS:
             if name == "env_select":
                 assert "ttl" not in props
+        elif name == "terminal_exec":
+            assert "lock_token" in props, "terminal_exec lock_token should stay optional"
+            assert "lock_token" not in req, "terminal_exec must not require lock_token"
+            assert "env" in props, "terminal_exec should accept an optional env"
         else:
             assert "lock_token" in props, f"{name} missing lock_token property"
             assert "lock_token" in req, f"{name} missing lock_token in required"
@@ -84,10 +88,10 @@ def test_parallel_subagents_sharing_single_bearer_route_independently_via_short_
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cfg = _cfg_with_two_envs(tmp_path)
-    cid, _ = oauth.create_client(cfg, env_name="default", label="opencode", allowed_envs=["*"])
+    cid, _ = oauth.create_client(cfg, label="opencode", allowed_envs=["*"])
     shared_bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
 
-    cid_other, _ = oauth.create_client(cfg, env_name="default", label="other", allowed_envs=["*"])
+    cid_other, _ = oauth.create_client(cfg, label="other", allowed_envs=["*"])
     other_bearer, _ = oauth.issue_token(cfg, {"client_id": cid_other, "env": "default"}, ttl=3600)
 
     seen_calls: list[tuple[str, int, str, dict[str, Any] | None]] = []
@@ -164,3 +168,142 @@ def test_parallel_subagents_sharing_single_bearer_route_independently_via_short_
         assert err_ua is False and u_a["released"] is True
         assert err_ub is False and u_b["released"] is True
         assert env_lock.get_lock_by_token(cfg, tok_a) is None
+
+
+def _fake_daemon_recorder() -> tuple[list[tuple[str, Any]], Any]:
+    calls: list[tuple[str, Any]] = []
+
+    async def _fake_daemon(env, method, path, json_body=None, timeout=65.0, client=None):
+        calls.append((env.name, path))
+        return {"ok": True, "stdout": f"ran-on-{env.name}", "stderr": "", "returncode": 0}
+
+    return calls, _fake_daemon
+
+
+def test_terminal_exec_lock_free_without_token_routes_by_env_and_acquires_no_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _cfg_with_two_envs(tmp_path)
+    cid, _ = oauth.create_client(cfg, label="opencode", allowed_envs=["*"])
+    bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
+    calls, fake_daemon = _fake_daemon_recorder()
+    monkeypatch.setattr(mcp_tools, "_daemon_request", fake_daemon)
+
+    app = create_gateway_app(cfg)
+    with TestClient(app) as client:
+        default_res, err = _rpc_call(client, bearer, "terminal_exec", {"command": "echo hi"})
+        assert err is False and default_res["ok"] is True
+        assert calls[-1] == ("default", "/desktop/terminal_exec")
+        assert env_lock.get_lock(cfg, "default") is None
+
+        explicit_res, err = _rpc_call(
+            client, bearer, "terminal_exec", {"command": "echo hi", "env": "worker2"}
+        )
+        assert err is False and explicit_res["ok"] is True
+        assert calls[-1] == ("worker2", "/desktop/terminal_exec")
+        assert env_lock.get_lock(cfg, "worker2") is None
+        assert env_lock.list_locks(cfg) == []
+
+
+def test_terminal_exec_lock_free_succeeds_while_another_agent_holds_desktop_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _cfg_with_two_envs(tmp_path)
+    cid, _ = oauth.create_client(cfg, label="opencode", allowed_envs=["*"])
+    bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
+    calls, fake_daemon = _fake_daemon_recorder()
+    monkeypatch.setattr(mcp_tools, "_daemon_request", fake_daemon)
+
+    acquired = env_lock.acquire(
+        cfg, "default", "agent-holder", "agent-A", "holding desktop", lock_token="holder-lock-token"
+    )
+    assert acquired["ok"] is True
+
+    app = create_gateway_app(cfg)
+    with TestClient(app) as client:
+        res, err = _rpc_call(client, bearer, "terminal_exec", {"command": "echo hi"})
+        assert err is False and res["ok"] is True
+        assert calls[-1] == ("default", "/desktop/terminal_exec")
+        row = env_lock.get_lock(cfg, "default")
+        assert row is not None and row["client_id"] == "agent-holder"
+        assert len(env_lock.list_locks(cfg)) == 1
+
+
+def test_terminal_exec_lock_free_enforces_allowed_envs_unknown_and_delete_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _cfg_with_two_envs(tmp_path)
+    cid, _ = oauth.create_client(cfg, label="restricted", allowed_envs=["default"])
+    bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
+    calls, fake_daemon = _fake_daemon_recorder()
+    monkeypatch.setattr(mcp_tools, "_daemon_request", fake_daemon)
+
+    app = create_gateway_app(cfg)
+    with TestClient(app) as client:
+        denied, err = _rpc_call(
+            client, bearer, "terminal_exec", {"command": "echo hi", "env": "worker2"}
+        )
+        assert err is True and denied["error"] == "env_not_allowed"
+        assert calls == []
+
+        unknown, err = _rpc_call(
+            client, bearer, "terminal_exec", {"command": "echo hi", "env": "nope"}
+        )
+        assert err is True and unknown["error"] in {"env_not_found", "env_not_allowed"}
+        assert calls == []
+
+        claim = env_lock.begin_delete(cfg, "default", "deleter")
+        assert claim["ok"] is True
+        claimed, err = _rpc_call(client, bearer, "terminal_exec", {"command": "echo hi"})
+        assert err is True and claimed["error"] == "env_locked"
+        assert calls == []
+
+
+def test_terminal_exec_with_lock_token_still_routes_and_desktop_tools_stay_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = _cfg_with_two_envs(tmp_path)
+    cid, _ = oauth.create_client(cfg, label="opencode", allowed_envs=["*"])
+    bearer, _ = oauth.issue_token(cfg, {"client_id": cid, "env": "default"}, ttl=3600)
+    other_cid, _ = oauth.create_client(cfg, label="other", allowed_envs=["*"])
+    other_bearer, _ = oauth.issue_token(cfg, {"client_id": other_cid, "env": "default"}, ttl=3600)
+    calls, fake_daemon = _fake_daemon_recorder()
+    monkeypatch.setattr(mcp_tools, "_daemon_request", fake_daemon)
+    monkeypatch.setattr(
+        container_mod,
+        "_probe_daemon_health",
+        lambda env, timeout=1.5: {"ok": True, "control_mode": "ai_auto"},
+    )
+
+    app = create_gateway_app(cfg)
+    with TestClient(app) as client:
+        sel, err = _rpc_call(
+            client,
+            bearer,
+            "env_select",
+            {"env": "worker2", "agent_name": "agent-a", "purpose": "task"},
+        )
+        assert err is False, sel
+        tok = sel["lock_token"]
+
+        res, err = _rpc_call(
+            client, bearer, "terminal_exec", {"command": "echo hi", "lock_token": tok}
+        )
+        assert err is False and res["ok"] is True
+        assert calls[-1] == ("worker2", "/desktop/terminal_exec")
+
+        for tool, args in [
+            ("click", {"x": 1, "y": 1}),
+            ("screenshot", {}),
+            ("browser_open", {"url": "https://example.com"}),
+            ("observe", {"mode": "auto"}),
+        ]:
+            unlocked, err = _rpc_call(client, bearer, tool, args)
+            assert err is True and unlocked["error"] == "lock_token_required", (tool, unlocked)
+            foreign, err = _rpc_call(client, other_bearer, tool, {**args, "lock_token": tok})
+            assert err is True and foreign["error"] == "lock_not_owned", (tool, foreign)
+
+        unlocked_term, err = _rpc_call(
+            client, other_bearer, "terminal_exec", {"command": "echo hi", "env": "worker2"}
+        )
+        assert err is False and unlocked_term["ok"] is True

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Request, Response
@@ -11,17 +12,7 @@ from fastapi.responses import JSONResponse
 
 router = APIRouter()
 
-_EXEMPT_TOOLS = ("env_list", "env_select", "env_unlock")
-
-
-def _peek_tool_names(payload: Any) -> list[str]:
-    items = payload if isinstance(payload, list) else [payload]
-    names: list[str] = []
-    for item in items:
-        if isinstance(item, dict) and str(item.get("method") or "") == "tools/call":
-            params = item.get("params") if isinstance(item.get("params"), dict) else {}
-            names.append(str(params.get("name") or ""))
-    return names
+logger = logging.getLogger(__name__)
 
 
 @router.get("/mcp")
@@ -44,9 +35,8 @@ async def mcp_post(request: Request) -> Response:
     if tok_info is None:
         return _gw._mcp_unauthorized(request, "invalid_token")
 
-    env_name = str(tok_info["env"])
-    # R19 bound-env-deadlock escape: `env_list` / `env_select` / `env_unlock`
-    # must stay reachable when the bound env was deleted or disabled.
+    client_id = str(tok_info["client_id"])
+    token_env = str(tok_info.get("env") or "")
     body = await request.body()
     parse_failed = object()
     try:
@@ -54,15 +44,20 @@ async def mcp_post(request: Request) -> Response:
     except Exception:
         msg_peek = parse_failed
 
-    peeked_names = _peek_tool_names(msg_peek)
-    bound_env_exempt = bool(peeked_names) and all(n in _EXEMPT_TOOLS for n in peeked_names)
-
     try:
         await asyncio.to_thread(c.reload)
         _gw._sync_reviewers_after_reload(request.app, c)
     except Exception:
-        if not bound_env_exempt:
-            return _gw._mcp_unauthorized(request, "invalid_token")
+        # Refreshing config from disk is a freshness step, not part of
+        # authentication: the Bearer token is already verified here and the
+        # process still holds a valid in-memory config (it booted from one).
+        # An unreadable or corrupt config.toml must therefore degrade to that
+        # in-memory snapshot instead of surfacing as `401 invalid_token` --
+        # otherwise a local file-permission problem looks like a rejected
+        # OAuth token and the MCP client aborts the whole connection.
+        logger.warning(
+            "config reload failed for /mcp; serving from in-memory config", exc_info=True
+        )
 
     if msg_peek is parse_failed:
         return JSONResponse(
@@ -71,9 +66,20 @@ async def mcp_post(request: Request) -> Response:
         )
     msg = msg_peek
 
+    # Global clients issue tokens with `env == ""`; resolve them to an env the
+    # client can actually reach (configured default first, else its allow-list)
+    # so an operational call never silently targets a denied env.
+    env_name = token_env
+    if not env_name:
+        env_name = str(c.default_env or "")
+        allowed = _gw.oauth.client_allowed_envs(c, client_id)
+        if allowed and _gw.oauth.ALL_ENVS not in allowed and env_name not in allowed:
+            env_name = next(
+                (name for name in allowed if c.get_env(name) is not None), env_name
+            )
+
     reviewer = _gw._get_reviewer(request.app, env_name)
     daemon_client = getattr(request.app.state, "daemon_client", None)
-    client_id = str(tok_info["client_id"])
 
     async def _dispatch_one(item: dict[str, Any]) -> dict[str, Any] | None:
         resp = await _gw.handle_jsonrpc_message(

@@ -10,12 +10,11 @@ from pathlib import Path
 import re
 import shutil
 import sys
-import time
 from typing import Any
 
 import httpx
 
-from ..models import UIElement, VerifyResult, sniff_file_mime as _sniff_file_mime
+from ..models import UIElement, sniff_file_mime as _sniff_file_mime
 from ..text_sanitize import MAX_STAGE_BYTES, resolve_confined_workspace_path
 from .config import GhostDeskConfig, SandboxEnvConfig
 from . import env_lock as _env_lock
@@ -26,6 +25,7 @@ from .mcp_cred_tools import (
     handle_credential_manage,
     handle_credential_save,
 )
+from .mcp_file_tools import handle_file_transfer_token
 from .profiles import ProfileManager
 from .reviewer import SafetyReviewer
 
@@ -79,6 +79,7 @@ from .mcp_env_tools import (
     _reload_cfg_before_mutation,
     _removable_env_workspace,
     _resolve_env_by_lock_token,
+    _resolve_env_for_lock_free_tool,
     _try_reload_cfg,
     _verify_env_lock_atomically,
     handle_env_create,
@@ -98,8 +99,9 @@ MCP_SERVER_INSTRUCTIONS = (
     "GhostDesk Computer Use MCP server.\n"
     "1. Environment lock & routing: Call `env_list` then `env_select(env, agent_name, purpose, start_if_down=true)` "
     "to lock the environment and obtain a short `lock_token`. Pass `lock_token` as an argument in EVERY subsequent "
-    "operational tool call (`observe`, `click`, `browser_*`, etc.) to route directly to that environment — parallel "
-    "agents sharing one MCP connection stay isolated via their respective `lock_token`. "
+    "desktop/GUI/browser operational tool call (`observe`, `click`, `browser_*`, etc.) to route directly to that "
+    "environment — parallel agents sharing one MCP connection stay isolated via their respective `lock_token`. "
+    "`terminal_exec` is lock-free (no `env_select`/`lock_token` required; pass optional `env` to choose the target). "
     "Release with `env_unlock(env, lock_token)` or `env_stop` when done.\n"
     "2. Perception & retrieval: Follow `Perceive -> Ground (@eN) -> Act -> Verify`. "
     "Use `observe(mode='markdown')` with `offset`/`max_chars` to read long pages/windows, "
@@ -112,9 +114,11 @@ MCP_SERVER_INSTRUCTIONS = (
     "and `browser_eval` for direct isolated-world JS.\n"
     "4. Reusable browser credentials: Use `credential_list` to discover saved site logins, `credential_apply` to inject "
     "into a locked env (without exposing raw cookies), and `credential_save` to salvage logins before `env_delete`.\n"
-    "5. Error recovery: `503 env_offline` -> call `env_select(..., lock_token=..., start_if_down=true)` once and retry. "
+    "5. Error recovery: `503 env_offline` -> call `env_select(..., start_if_down=true)` once, then retry "
+    "(pass your existing `lock_token` only when renewing; lock-free `terminal_exec` needs none). "
     "`504 action_timeout` -> daemon is still online; call `observe`/`screenshot` first and do NOT restart. "
-    "`needs_human` -> wait for human takeover/handback on `/ui`, do NOT restart."
+    "`needs_human` is triggered only by the `/ui` control button or explicit `request_human` (no automatic hand-back): "
+    "wait for human takeover/handback on `/ui`, do NOT restart."
 )
 
 
@@ -142,7 +146,11 @@ async def _daemon_request(
             "env": env.name,
             "endpoint": path,
             "detail": _scrub_token_text(str(exc), env.daemon_token)[:300],
-            "hint": f"Call env_select(env={env.name}, agent_name=..., purpose=..., lock_token=<your_lock_token>, start_if_down=true) or run `ghostdesk up --env {env.name}` on the host, then retry.",
+            "hint": (
+                f"Call env_select(env={env.name}, agent_name=..., purpose=..., start_if_down=true) "
+                f"(pass your existing lock_token only when renewing; lock-free `terminal_exec` needs none) "
+                f"or run `ghostdesk up --env {env.name}` on the host, then retry."
+            ),
             "_http_error": 503,
         }
     except (httpx.ReadTimeout, httpx.WriteTimeout, httpx.PoolTimeout) as exc:
@@ -422,7 +430,12 @@ async def _review_and_handle_verdict(
     daemon_client: httpx.AsyncClient | None = None,
     step_index: int | None = None,
 ) -> dict[str, Any] | None:
-    """Run `SafetyReviewer.review` and render a structured block/needs_human response if rejected."""
+    """Run `SafetyReviewer.review` and render a structured block response if rejected.
+
+    Only single-shot `block` is handled here. The reviewer never triggers an
+    automatic hand-back to a human; hand-back only happens via `/api/ui/control`
+    or the explicit `request_human` MCP tool.
+    """
     decision = await reviewer.review(tool_name, args)
     if decision.verdict == "block":
         # Block is single-shot: never flips the desktop into needs_human.
@@ -440,54 +453,6 @@ async def _review_and_handle_verdict(
             payload["step"] = step_index
             payload["reason"] = decision.reason
         return _text_block(payload, is_error=True)
-
-    if decision.verdict == "needs_human":
-        lock_origin = f"reviewer:{decision.rule_id}"
-        _prev_since = reviewer.desktop_lock_state().get("locked_since")
-        locked_since = float(_prev_since) if _prev_since else time.time()
-        try:
-            await _daemon_request(
-                env,
-                "POST",
-                "/control",
-                {
-                    "mode": "needs_human",
-                    "reason": decision.reason,
-                    "origin": lock_origin,
-                    "locked_since": locked_since,
-                },
-                timeout=2.5,
-                client=daemon_client,
-            )
-        except Exception:
-            pass
-        reviewer.note_desktop_lock(lock_origin)
-        payload = {
-            "status": "needs_human",
-            "needs_human": True,
-            "control_mode": "needs_human",
-            "reason": decision.reason,
-            "rule_id": decision.rule_id,
-            "steering_prompt": decision.steering_prompt,
-            "desktop_lock_triggered": True,
-            "lock_origin": lock_origin,
-            "locked_since": locked_since,
-            "unlock_hint": (
-                "A human must take over on /ui (takeover) and click [Hand back to AI] before "
-                "agent actions resume; do not restart the environment."
-            ),
-        }
-        if step_index is not None:
-            payload["step"] = step_index
-        else:
-            payload["verify"] = VerifyResult(
-                settled=True,
-                changed=False,
-                warnings=[decision.reason],
-                needs_human=True,
-                needs_human_reason=decision.reason,
-            ).to_dict()
-        return _text_block(payload, is_error=False)
 
     return None
 
@@ -531,6 +496,10 @@ async def _dispatch_env_management_tool(
         return await handle_credential_list(cfg, args)
     if tool_name == "credential_manage":
         return await handle_credential_manage(cfg, args)
+    if tool_name == "file_transfer_token":
+        return await handle_file_transfer_token(
+            cfg, args, env_name=env_name, client_id=client_id
+        )
     return None
 
 
@@ -1091,7 +1060,20 @@ async def _dispatch_mcp_tool_inner(
         return env_res, None
 
     raw_lock_token = str(args.pop("lock_token", "") or "").strip()
-    env, lock_err = _resolve_env_by_lock_token(cfg, raw_lock_token, client_id=client_id)
+    if tool_name == "terminal_exec":
+        if raw_lock_token:
+            env, lock_err = _resolve_env_by_lock_token(
+                cfg, raw_lock_token, client_id=client_id
+            )
+        else:
+            # `terminal_exec` is lock-free: resolve by explicit `env` (or the
+            # configured default) without acquiring/requiring an env lock.
+            env, lock_err = _resolve_env_for_lock_free_tool(
+                cfg, args.get("env"), client_id=client_id
+            )
+        args.pop("env", None)
+    else:
+        env, lock_err = _resolve_env_by_lock_token(cfg, raw_lock_token, client_id=client_id)
     if lock_err is not None:
         return lock_err, None
     assert env is not None
@@ -1260,7 +1242,8 @@ def _stdio_next_env_name(
     actual result carries start/lock semantics (`started` true, or a
     pre-acquired `lock_token`); a create-only result leaves routing put. A
     successful `env_delete` of the current env falls back to the configured
-    `default_env`. Env-management tools themselves are unaffected: dispatch
+    `default_env` (normally the built-in `desktop10`). Env-management tools
+    themselves are unaffected: dispatch
     admits them regardless of the bound env (see the top gate there).
     """
     if not isinstance(msg, dict) or str(msg.get("method") or "") != "tools/call":
@@ -1280,18 +1263,19 @@ def _stdio_next_env_name(
     if tool_name == "env_delete" and payload.get("ok") and payload.get("deleted"):
         deleted_env = target_env or str((params.get("arguments") or {}).get("env") or "").strip().lower()
         if deleted_env and deleted_env == current_env:
-            return str(cfg.default_env or "default")
+            return str(cfg.default_env or "desktop10")
         return current_env
     return current_env
 
 
-async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "default") -> None:
+async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "") -> None:
     """Run newline-delimited JSON-RPC 2.0 MCP server over `sys.stdin` / `sys.stdout`."""
     cfg.ensure_dirs()
+    env_name = str(env_name or "").strip() or str(cfg.default_env or "")
     # Routing/startup path (R17): never forge a missing env with the
     # default ports via `ensure_env`. The bound env must already exist
-    # (create it with env_create / the host CLI first); only the
-    # auto-materialized default env is always present.
+    # (create it with env_create / the host CLI first); the only env that is
+    # always present is the built-in `desktop10` host environment.
     if cfg.get_env(env_name) is None:
         raise ValueError(
             f"Unknown environment {env_name!r}: create it first (env_create / host CLI), "
@@ -1310,7 +1294,7 @@ async def run_stdio_server(cfg: GhostDeskConfig, env_name: str = "default") -> N
         return rev
 
     loop = asyncio.get_running_loop()
-    current_env = str(env_name or cfg.default_env or "default")
+    current_env = str(env_name or cfg.default_env or "desktop10")
 
     async with httpx.AsyncClient(timeout=65.0) as daemon_client:
         while True:

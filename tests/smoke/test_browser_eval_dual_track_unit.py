@@ -508,7 +508,7 @@ def _locked_host_cfg__phase3(tmp_path: Path, *, allow_js_eval: bool = False):
     env = cfg.get_env("default")
     assert env is not None
     env.allow_js_eval = allow_js_eval
-    client_id, _secret = oauth.create_client(cfg, env_name="default", label="phase3-test")
+    client_id, _secret = oauth.create_client(cfg, allowed_envs=["default"], label="phase3-test")
     acquired = host_env_lock.acquire(cfg, "default", client_id, "agent-test", "unit test")
     assert acquired.get("ok") is True
     return cfg, client_id, acquired["lock_token"]
@@ -1145,10 +1145,10 @@ class _ReverseDelayBoxCDP__r17e:
     """Box fake whose completion order reverses call order (larger bid first)."""
 
     BOXES = {
-        60: [100, 200, 400, 200],  # sub owner content origin (100, 200)
-        61: [10, 20, 300, 150],    # sub2 owner content origin (10, 20) local
-        62: [100, 200, 400, 600],  # sub doc border at accumulated origin
-        63: [0, 0, 300, 400],      # sub2 doc border away from accumulated
+        60: [100, 200, 400, 200], # sub owner content origin (100, 200)
+        61: [10, 20, 300, 150],   # sub2 owner content origin (10, 20) local
+        62: [100, 200, 400, 600], # sub doc border at accumulated origin
+        63: [0, 0, 300, 400],     # sub2 doc border away from accumulated
     }
 
     def __init__(self) -> None:

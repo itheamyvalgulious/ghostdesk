@@ -72,9 +72,12 @@ CREATE TABLE IF NOT EXISTS env_locks (
 - **身份边界**：锁身份以 OAuth `client_id` 为准（stdio 记为 `local-stdio`），`agent_name` 仅作展示用途；约定每 agent 分配独立 `mcp-client`。
 
 ### 1.2 OAuth 可见范围（[oauth.py](file:///home/ithea/projects/ghostdesk/src/ghostdesk/host/oauth.py)）
-- `mcp_clients` 表新增 `allowed_envs TEXT`（JSON 数组），启动时经 `PRAGMA table_info` 自动 `ALTER TABLE` 迁移，老行默认 `[env]`。
+- 客户端默认**全局/环境无关**：`mcp_clients.env` 存空串，`allowed_envs` 默认 `["*"]`（所有环境），不再绑定 home env，`client_id` 形如 `gd-xxxxxxxxxxxx`。
+- `allowed_envs TEXT`（JSON 数组）显式传入时按原样去重保存（不做 home env 注入）；启动时经 `PRAGMA table_info` 自动 `ALTER TABLE` 迁移，老行仍按 `[env]` 解释。
+- `redirect_uris` 支持精确 URI 及安全前缀通配 `https://host/path/*`（host 不得含通配、无 query/fragment/`..`，匹配时要求同 scheme=https、同 netloc 且路径前缀命中），用于 `https://oauth-redirect.googleusercontent.com/r/*` 等云端回调。
+- `list_clients` 默认只返回启用中的客户端（`include_disabled=True` 才含已 revoke 行）；新增 `delete_client`（永久删除，拒绝 `local-stdio`）与 `prune_disabled_clients`（批量清理 disabled 行及其 tokens/codes/refresh）。
 - 新增 `revoke_env_credentials(cfg, env)`：撤销该 env 的 `mcp_tokens`、`oauth_codes`、refresh 及 `ui_tokens/ui_sessions`。
-- CLI `mcp-client create` 增加 `--allow-env a,b`（缺省仅 home env）。
+- CLI `mcp-client {create,list,revoke,delete,prune}`：`create` 用可选 `--allow-env a,b`（省略即 `["*"]`）与可重复 `--redirect-uri`；`list --all` 才显示 disabled；移除 `--env`。
 
 ### 1.3 MCP 环境工具契约（[mcp_tools.py](file:///home/ithea/projects/ghostdesk/src/ghostdesk/host/mcp_tools.py)）
 
@@ -192,7 +195,7 @@ CREATE TABLE IF NOT EXISTS env_locks (
    - 动态超时：`type(strategy="key")` 按 `max(65, len(text)*0.35 + 15)`，`batch_actions` 按 `max(90, len(steps)*4 + 20)`。
 2. **安全拦截分层，消除「连带锁死」**（[reviewer.py](file:///home/ithea/projects/ghostdesk/src/ghostdesk/host/reviewer.py#L363-L375), [mcp_tools.py](file:///home/ithea/projects/ghostdesk/src/ghostdesk/host/mcp_tools.py#L1021-L1064)）：
    - `CREDENTIAL_STORE_ACCESS`（`terminal_exec` 碰 Chrome `Cookies/Login Data/Local State`）由 `needs_human` 改为 **`verdict="block"`**——拒掉该次命令并给出 `steering_prompt`，**不触发桌面级 `needs_human` 锁**；
-   - 桌面 `ActionLock` 记录 `lock_origin` 与 `locked_since`；当确实因 CAPTCHA/2FA/支付确认处于 `needs_human` 锁态时，后续被拒操作显式返回 `desktop_locked_by_previous_event: true`、`lock_origin` 与解锁指引，彻底消除排障误导。
+   - 桌面 `ActionLock` 记录 `lock_origin` 与 `locked_since`；当因人工协助请求或高危确认处于 `needs_human` 锁态时，后续被拒操作显式返回 `desktop_locked_by_previous_event: true`、`lock_origin` 与解锁指引，彻底消除排障误导。
 3. **优雅关机与窗口稳定**：
    - [image/entrypoint.sh](file:///home/ithea/projects/ghostdesk/image/entrypoint.sh#L89-L106)：`SIGTERM → SIGKILL` 宽限由 `0.5s` 升至**最长 16s 轮询等待**（部署侧 `TimeoutStopSec`/`stop_grace_period` 已对齐 25s），保障 Chrome SQLite/LevelDB 刷盘；[image/chrome-policy.json](file:///home/ithea/projects/ghostdesk/image/chrome-policy.json) 支持通过环境变量/配置可选启用 `RestoreOnStartup=1`。
    - [image/sway.conf.tmpl](file:///home/ithea/projects/ghostdesk/image/sway.conf.tmpl)：增加 `for_window [app_id="foot"] floating enable, resize set 900 600`，避免终端将 Chrome 挤到左半屏导致视口与坐标基准跳变。

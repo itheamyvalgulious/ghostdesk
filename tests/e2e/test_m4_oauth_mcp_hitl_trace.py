@@ -20,6 +20,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import re
 import secrets
 import shutil
 import subprocess
@@ -59,46 +60,46 @@ def test_m4_full_oauth21_pkce_rotation_cross_env_and_mcp_jsonrpc(ghostdesk_live:
     assert set(asm["grant_types_supported"]) >= {"authorization_code", "refresh_token", "client_credentials"}
 
     # 3. PKCE S256 authorization_code flow
-    cid, csecret = oauth.create_client(ghostdesk_live.cfg, env_name="default", label="m4-pkce-client")
+    redirect_uri = "https://claude.ai/api/mcp/auth_callback"
+    # Hardened OAuth: a non-loopback callback URI must be registered on the
+    # client; clients that register none may only use loopback callbacks.
+    cid, csecret = oauth.create_client(
+        ghostdesk_live.cfg,
+        allowed_envs=["default"], label="m4-pkce-client",
+        redirect_uris=[redirect_uri],
+    )
     code_verifier = secrets.token_urlsafe(48)
     code_challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(code_verifier.encode("utf-8")).digest())
         .rstrip(b"=")
         .decode("ascii")
     )
-    redirect_uri = "https://claude.ai/api/mcp/auth_callback"
     state_nonce = secrets.token_hex(12)
+    authorize_params = {
+        "response_type": "code",
+        "client_id": cid,
+        "redirect_uri": redirect_uri,
+        "code_challenge": code_challenge,
+        "code_challenge_method": "S256",
+        "state": state_nonce,
+        "scope": "mcp",
+    }
 
-    r_consent = httpx.get(
-        f"{gw}/oauth/authorize",
-        params={
-            "response_type": "code",
-            "client_id": cid,
-            "redirect_uri": redirect_uri,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-            "state": state_nonce,
-            "scope": "mcp",
-        },
-        timeout=5.0,
-    )
-    assert r_consent.status_code == 200 and "同意授权" in r_consent.text
+    # Consent GET + approval POST share one httpx.Client so the HttpOnly
+    # `ghostdesk_oauth_csrf` cookie survives, and the hidden form field must
+    # match it (CSRF double-submit).
+    with httpx.Client(base_url=gw, timeout=5.0) as consent_client:
+        r_consent = consent_client.get("/oauth/authorize", params=authorize_params)
+        assert r_consent.status_code == 200 and "同意授权" in r_consent.text
+        csrf_match = re.search(r'name="csrf_token" value="([^"]+)"', r_consent.text)
+        assert csrf_match is not None, "consent form is missing the hidden csrf_token field"
+        assert oauth.OAUTH_CSRF_COOKIE in consent_client.cookies
 
-    r_approve = httpx.post(
-        f"{gw}/oauth/authorize",
-        data={
-            "response_type": "code",
-            "client_id": cid,
-            "redirect_uri": redirect_uri,
-            "code_challenge": code_challenge,
-            "code_challenge_method": "S256",
-            "state": state_nonce,
-            "scope": "mcp",
-            "approve": "1",
-        },
-        follow_redirects=False,
-        timeout=5.0,
-    )
+        r_approve = consent_client.post(
+            "/oauth/authorize",
+            data={**authorize_params, "approve": "1", "csrf_token": csrf_match.group(1)},
+            follow_redirects=False,
+        )
     assert r_approve.status_code == 302
     loc = urlparse(r_approve.headers["location"])
     loc_qs = parse_qs(loc.query)
@@ -187,7 +188,7 @@ def test_m4_full_oauth21_pkce_rotation_cross_env_and_mcp_jsonrpc(ghostdesk_live:
     # R19: oauth issuance no longer auto-creates a missing env; create the
     # tenant env explicitly first (it is disabled right after, below).
     ghostdesk_live.cfg.create_env("other_tenant")
-    other_cid, other_secret = oauth.create_client(ghostdesk_live.cfg, env_name="other_tenant", label="isolated")
+    other_cid, other_secret = oauth.create_client(ghostdesk_live.cfg, allowed_envs=["other_tenant"], label="isolated")
     ghostdesk_live.cfg.envs["other_tenant"].enabled = False
     r_other_tok = httpx.post(
         f"{gw}/oauth/token",
@@ -200,8 +201,26 @@ def test_m4_full_oauth21_pkce_rotation_cross_env_and_mcp_jsonrpc(ghostdesk_live:
     )
     assert r_other_tok.status_code == 200
     other_access = r_other_tok.json()["access_token"]
-    r_cross_mcp = ghostdesk_live.mcp_rpc("tools/list", token=other_access)
-    assert r_cross_mcp.status_code == 401, "Disabled/unprovisioned cross-env token must be rejected on /mcp"
+    # Clients are environment-agnostic (tokens carry no bound env); isolation is
+    # enforced per-client via `allowed_envs`. The isolated client may only touch
+    # its own env, so a foreign env is refused by the files bridge, and its own
+    # env is unprovisioned/disabled.
+    r_cross_files = httpx.get(
+        f"{gw}/files/list",
+        params={"path": ".", "env": ghostdesk_live.cfg.default_env},
+        headers={"Authorization": f"Bearer {other_access}"},
+        timeout=5.0,
+    )
+    assert r_cross_files.status_code == 403, (
+        "foreign env outside allowed_envs must be rejected by the files bridge"
+    )
+    r_own_files = httpx.get(
+        f"{gw}/files/list",
+        params={"path": ".", "env": "other_tenant"},
+        headers={"Authorization": f"Bearer {other_access}"},
+        timeout=5.0,
+    )
+    assert r_own_files.status_code == 404, "disabled/unprovisioned env must not be served"
 
     # Also verify clientA cannot rotate clientB's refresh token
     r_cross_refresh = httpx.post(
@@ -281,7 +300,8 @@ def test_m4_mcp_closed_loop_token_budget_and_hitl_2fa_takeover_resume(
     assert click_res["verify"]["settled"] is True
     assert click_res["verify"]["changed"] is True
 
-    # 3. Navigate to malicious_injection.html -> 2FA challenge triggers needs_human=True
+    # 3. Navigate to malicious_injection.html, then the agent explicitly
+    #    requests a human (auto CAPTCHA/2FA detection is removed).
     chall_url = ghostdesk_live.fixtures.url("malicious_injection.html", probe_sync=True)
     ghostdesk_live.mcp_call_json(
         "browser_open",
@@ -291,6 +311,11 @@ def test_m4_mcp_closed_loop_token_budget_and_hitl_2fa_takeover_resume(
         lambda r: r.get("path") == "/malicious_injection.html",
         timeout=6.0,
     )
+    rh_res = ghostdesk_live.mcp_call_json(
+        "request_human",
+        {"reason": "2FA challenge requires human operator", "blocking": False},
+    )
+    assert rh_res.get("status") == "needs_human"
 
     obs_2fa = ghostdesk_live.mcp_call("observe", {"mode": "browser"})
     obs_2fa_text = obs_2fa["content"][0]["text"]
